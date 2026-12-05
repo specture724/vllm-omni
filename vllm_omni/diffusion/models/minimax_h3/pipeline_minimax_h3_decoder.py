@@ -142,9 +142,11 @@ class MiniMaxH3DecoderPipeline(
 
     @torch.no_grad()
     def forward(self, request: DiffusionRequestBatch) -> DiffusionOutput:
+        """Decode paired stage latents and release storage between outputs."""
         if len(request.prompts) != 1:
             raise OmniClientError("MiniMax H3 decoder supports one request at a time")
         payload = request.prompts[0]["additional_information"]["minimax_h3_decode"]
+        self._release_stage_outputs = len(payload["video_latents"]) > 1
         videos, audios = [], []
         frame_counts = []
         for video_latent, audio_latent in zip(payload["video_latents"], payload["audio_latents"], strict=True):

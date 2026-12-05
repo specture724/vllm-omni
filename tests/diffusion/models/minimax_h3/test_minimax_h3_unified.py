@@ -99,6 +99,7 @@ def test_unified_output_release_does_not_depend_on_legacy_offloader_hooks(monkey
     pipeline = MiniMaxH3Pipeline.__new__(MiniMaxH3Pipeline)
     nn.Module.__init__(pipeline)
     pipeline._unified_weights = True
+    pipeline._release_stage_outputs = True
     pipeline._model_cpu_offload_modules = []
     monkeypatch.setattr(pipeline, "_is_output_owner_rank", lambda: False)
     output = pipeline._offload_model_cpu_stage_output(torch.ones(2, 3, dtype=torch.uint8))

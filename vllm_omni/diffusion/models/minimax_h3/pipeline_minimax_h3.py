@@ -2427,7 +2427,10 @@ class MiniMaxH3Pipeline(
         only after ``_prepare_minimax_h3_video_output`` has quantized it, so the
         early D2H copy carries ``uint8`` frames rather than the decoded floats.
         """
-        if not getattr(self, "_unified_weights", False) and not getattr(self, "_model_cpu_offload_modules", None):
+        if getattr(self, "_unified_weights", False):
+            if not getattr(self, "_release_stage_outputs", False):
+                return tensor
+        elif not getattr(self, "_model_cpu_offload_modules", None):
             return tensor
         if self._is_output_owner_rank():
             return tensor.cpu()
@@ -4941,6 +4944,7 @@ class MiniMaxH3Pipeline(
 
     @torch.no_grad()
     def forward(self, request: DiffusionRequestBatch) -> DiffusionOutput:
+        """Generate each requested seed and release earlier decoded outputs."""
         if len(request.prompts) != 1:
             raise OmniClientError("MiniMax H3 supports one request at a time")
         check_request_cancellation()
@@ -4951,6 +4955,7 @@ class MiniMaxH3Pipeline(
         check_request_cancellation()
         denoise_kwargs = self._denoise_kwargs(context)
         num_outputs = context["num_outputs"]
+        self._release_stage_outputs = num_outputs > 1
         upscale_target = context.get("latent_upscale")
         latent_refine = context.get("latent_refine")
         height, width = _minimax_h3_output_canvas(context, upscale_target)
@@ -5368,6 +5373,7 @@ class MiniMaxH3Pipeline(
     def post_decode(self, state: StepRequestState, **kwargs: Any) -> DiffusionOutput:
         """Unpack the denoised rows and run the joint video/audio VAE decode."""
         del kwargs
+        self._release_stage_outputs = False
         shape = state.extra[_STEP_SHAPE]
         video_latent, audio_latent = self._unpack_denoised_rows(
             state.extra[_STEP_BRANCH],

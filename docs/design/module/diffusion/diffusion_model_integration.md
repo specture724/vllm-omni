@@ -157,8 +157,10 @@ encoder-only construction explicitly uses FP32. Unified writes preserve that
 rounding rather than directly copying FP32 source bytes into final storage. DiT FP32
 exceptions retain the native writer's validation. Unified media preparation
 uses `execution_device()` and does not cast the whole VAE or install its
-private legacy stagers. Returned decoded tensors are staged to CPU before
-the next output's denoise pass, independently of legacy offloader hooks.
+private legacy stagers. For requests with multiple outputs, returned decoded
+tensors are staged to CPU before the next output's denoise pass, independently
+of legacy offloader hooks. Single-output and stepwise requests retain their
+outputs; each output entry point resets this decision for the current request.
 
 The initial native unified profile requires eager FL2VA, dense weights and
 `cache_config.minimax_h3_adaln_cache=false`. Use the release's `FL2VA` directory
