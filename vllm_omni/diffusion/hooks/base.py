@@ -322,7 +322,6 @@ class HookRegistry:
             else:
                 output = self.module._omni_original_forward(*args, **kwargs)  # type: ignore[attr-defined]
             for hook in reversed(hooks):
-                # Post-forward owns its cleanup once it starts.
                 pending -= 1
                 output = hook.post_forward(self.module, output)
             return output

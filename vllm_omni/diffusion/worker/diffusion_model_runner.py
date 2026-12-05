@@ -1142,16 +1142,29 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             AttentionScheduleTrace() if summary_enabled and (attention_schedule or sigma_schedule) else None
         )
 
-        # Use no_grad() for HSDP compatibility, inference_mode() otherwise for
-        # better perf. HSDP2's fully_shard pre-forward hooks need tensor version
-        # counters, which inference tensors do not track.
-        use_hsdp = od_config.parallel_config.use_hsdp
-        use_distributed_offload = resolve_offload_strategy(self.od_config) in (
-            OffloadStrategy.DISTRIBUTED_LAYER_WISE,
-            OffloadStrategy.SUBMODULE,
-        )
-        grad_context = torch.no_grad() if (use_hsdp or use_distributed_offload) else torch.inference_mode()
-        with grad_context:
+        from vllm_omni.diffusion.weight_management.errors import RuntimeFault
+        from vllm_omni.diffusion.weight_management.startup import is_unified
+
+        execution_context: AbstractContextManager[None] = nullcontext()
+        grad_context: AbstractContextManager[None]
+        if is_unified(self.od_config):
+            handle = getattr(self, "weight_stack", None)
+            runtime = handle.runtime if handle is not None else None
+            if runtime is None:
+                raise RuntimeFault("unified execution requires a committed runtime")
+            execution_context = runtime.execution()
+            grad_context = runtime.grad_mode()
+        else:
+            # Use no_grad() for HSDP compatibility, inference_mode() otherwise for
+            # better perf. HSDP2's fully_shard pre-forward hooks need tensor version
+            # counters, which inference tensors do not track.
+            use_hsdp = od_config.parallel_config.use_hsdp
+            use_distributed_offload = resolve_offload_strategy(self.od_config) in (
+                OffloadStrategy.DISTRIBUTED_LAYER_WISE,
+                OffloadStrategy.SUBMODULE,
+            )
+            grad_context = torch.no_grad() if (use_hsdp or use_distributed_offload) else torch.inference_mode()
+        with execution_context, grad_context:
             for req in reqs:
                 self._prepare_request_for_forward(
                     req,
@@ -1952,9 +1965,22 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
     ) -> BatchRunnerOutput:
         """Run the denoise step after metadata admission and row installation."""
 
-        use_hsdp = self.od_config.parallel_config.use_hsdp
-        grad_context = torch.no_grad() if use_hsdp else torch.inference_mode()
-        with grad_context:
+        from vllm_omni.diffusion.weight_management.errors import RuntimeFault
+        from vllm_omni.diffusion.weight_management.startup import is_unified
+
+        execution_context: AbstractContextManager[None] = nullcontext()
+        grad_context: AbstractContextManager[None]
+        if is_unified(self.od_config):
+            handle = getattr(self, "weight_stack", None)
+            runtime = handle.runtime if handle is not None else None
+            if runtime is None:
+                raise RuntimeFault("unified execution requires a committed runtime")
+            execution_context = runtime.execution()
+            grad_context = runtime.grad_mode()
+        else:
+            use_hsdp = self.od_config.parallel_config.use_hsdp
+            grad_context = torch.no_grad() if use_hsdp else torch.inference_mode()
+        with execution_context, grad_context:
             pipeline = self.pipeline
             assert pipeline is not None, "Model not loaded. Call load_model() first."
             had_active_states = bool(self.state_cache)

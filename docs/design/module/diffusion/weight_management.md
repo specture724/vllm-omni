@@ -399,6 +399,11 @@ No rings, AllGather, registration fast path or compilation are supplied.
 `offload/test_module_runtime.py` exercises real CPU forwards, nested failures,
 cache-hook composition, role transitions, thread ownership and sleep/wake.
 
+Runner C17 enters execution and gradient contexts before request/step preparation,
+cache work and pipeline calls. The same paths serve memory profiling.
+`offload/test_runner_scope.py` invokes managed CPU modules in preparation and
+cache callbacks and verifies exceptional/early-return scope release.
+
 ## Basic unified activation
 
 `--weight-backend unified --diffusion-offload module` selects module

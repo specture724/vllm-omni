@@ -30,6 +30,7 @@ validation_paths:
   - tests/diffusion/hooks/test_hook_registry.py
   - tests/diffusion/hooks/test_hook_exceptions.py
   - tests/diffusion/weight_management/offload/test_module_runtime.py
+  - tests/diffusion/weight_management/offload/test_runner_scope.py
   - tests/diffusion/test_diffusion_engine.py
   - tests/diffusion/test_diffusion_engine_cleanup.py
   - tests/diffusion/test_diffusion_engine_dummy_run.py
@@ -100,6 +101,12 @@ The unified module Offloader uses this exit path to balance nested Unit depth
 without taking over an existing cache `new_forward`. Its runtime owns the
 execution thread and serializes use, sleep and teardown. The detailed weight
 ownership contract is in [Weight management](weight_management.md).
+
+Request and stepwise runner execution enter the committed unified runtime's
+execution and gradient contexts before request preparation, cache refresh and
+pipeline calls. Profiling uses these same request/stepwise methods. Legacy
+execution retains its HSDP/distributed-offload gradient-mode selection. C17
+registers both coexistence sites without expanding frozen allowlists.
 
 The stage owns `DiffusionEngine` and a `DiffusionExecutor` backend. The inline
 stage client keeps that stack in the caller process; a process-backed stage
