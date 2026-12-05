@@ -100,7 +100,21 @@ def write_native_vae(
     *,
     load_dtypes: Mapping[str, torch.dtype] | None = None,
 ) -> set[str]:
-    """Preserve native load-time rounding before writing final VAE tensors once."""
+    """Write every native VAE parameter and persistent buffer exactly once.
+
+    Args:
+        module: Constructed native VAE subtree receiving the checkpoint tensors.
+        weights: Named source tensors using canonical destination names or released
+            ``weight_g``/``weight_v`` names for parametrized convolution weights.
+        load_dtypes: Optional rounding dtypes keyed by canonical destination names
+            after weight-normalization names have been normalized.
+
+    Returns:
+        The canonical destination names written into ``module``.
+
+    Raises:
+        ValueError: A destination is missing, duplicated or unexpected.
+    """
     tensors = _native_tensors(module)
     written: set[str] = set()
     for name, tensor in weights:

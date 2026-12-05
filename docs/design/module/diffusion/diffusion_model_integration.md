@@ -161,14 +161,41 @@ private legacy stagers. Returned decoded tensors are staged to CPU before
 the next output's denoise pass, independently of legacy offloader hooks.
 
 The initial native unified profile requires eager FL2VA, dense weights and
-`cache_config.minimax_h3_adaln_cache=false`. Modular releases, adapters,
+`cache_config.minimax_h3_adaln_cache=false`. Use the release's `FL2VA` directory
+for the single-stage public entry point:
+
+```python
+from vllm_omni.entrypoints.omni import Omni
+
+omni = Omni(
+    model="/path/to/MiniMax-H3/FL2VA",
+    model_class_name="MiniMaxH3Pipeline",
+    task_type="fl2va",
+    num_gpus=1,
+    tensor_parallel_size=1,
+    text_encoder_tp_size=1,
+    dtype="bfloat16",
+    trust_remote_code=True,
+    enforce_eager=True,
+    weight_backend="unified",
+    diffusion_offload="module",
+    cache_backend="none",
+    cache_config={"minimax_h3_adaln_cache": False},
+    pin_cpu_memory=False,
+)
+```
+
+`module` stages text encoders and DiT while VAEs remain resident; `none` keeps
+all weights resident. Legacy remains the default. Modular releases, adapters,
 quantization, optional sidecars, ControlNet and learned/replacement decoders
-are rejected before their tensor reads. Legacy defaults and loading paths
-remain available. This construction contract does not establish full-model
-inference or GPU offload parity. The native-source tests in
+are rejected before their tensor reads. This profile makes no performance or
+quality claim. Module-offload acceptance is separate from resident inference.
+
+The CPU fixture tests in
 `tests/diffusion/models/minimax_h3/test_minimax_h3_unified.py` accept an explicit
 metadata/source snapshot through `MINIMAX_H3_NATIVE_FIXTURE` and generate small
-native safetensors locally; they do not download model payloads.
+native safetensors locally; they do not download model payloads or establish
+full-model GPU offload parity.
 
 ## HunyuanImage3 AR KV token identity
 
