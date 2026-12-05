@@ -194,3 +194,25 @@ Policy selection, transfer Units and compile setup remain unavailable until thei
 own RFC units. Real host storage and overlay wrapper attachment are supplied by
 later Loader/HWM units. This foundation changes no legacy defaults or support
 claims; CPU telemetry substitutes do not establish native memory-pool behavior.
+
+## Basic module offload policy
+
+`policy.py` defines frozen, picklable policy and selection values without
+importing legacy offload, concrete weight managers or mutable configuration.
+`parse_policy_choice()` currently accepts `none` and `module`. The module
+preset selects DiT, text-encoder and image-encoder roles with rank-local
+transfer and ignores absent roles. Advanced presets and custom policy
+documents raise an explicit `ConfigError`; their parser, canonical JSON and
+legacy translation remain deferred.
+
+`resolve_selection()` preserves component declaration order. Exact names
+replace role settings, null excludes before HSDP validation, and strict local
+misses are returned for later replica-wide confirmation. Selected HSDP
+components, named components with role `other`, and advanced settings are
+rejected. Selection retains the published resident-count mapping but basic
+module offload produces no resident block counts. These pure APIs do not
+activate offload or change legacy configuration behavior.
+
+`policy/test_policy_parse.py` and `policy/test_resolve_selection.py` cover the
+basic choices, explicit unsupported-feature errors, selection and worker
+serialization on CPU. Full RFC #9878 unit 05-1 remains incomplete.
