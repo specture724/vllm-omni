@@ -9,6 +9,7 @@ import sys
 from typing import TYPE_CHECKING
 
 from ..errors import ConfigError, LifecycleError, StackUnavailableError
+from .admission import admit_private
 from .election import Election, ElectionRecord, SharePlan
 from .layout import HostLayout, build_layout
 from .local_storage import PrivateHostStorage
@@ -100,6 +101,15 @@ class HostWeightManagerImpl:
         storage = PrivateHostStorage(layout)
         self._allocated = True
         return storage
+
+    def admit(self, topology: Topology, share_plan: SharePlan, elections: Elections, layout: HostLayout) -> None:
+        """Admit all colocated private demand using only collected observations."""
+        if layout is not self._require_layout() or elections.local is not self._election:
+            raise LifecycleError("host admission does not match confirmed layout and election")
+        if self._admitted:
+            raise LifecycleError("host capacity already admitted")
+        admit_private(topology, elections.records)
+        self._admitted = True
 
 
 def create_host_weight_manager(ctx: StartupContext) -> HostWeightManagerImpl:

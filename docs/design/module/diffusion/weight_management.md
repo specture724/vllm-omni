@@ -277,6 +277,12 @@ tensor retains its mapping until its final owner releases it. Calls after close
 or from a forked child fail. Finalization replacements are unsupported in this
 native profile and fail in preflight before any mapping is allocated.
 
+Private admission sums every colocated rank's mapping, staging and transient
+demand against the minimum topology/election capacity observation on that
+machine. It runs before allocation and does not reread system state. Missing
+observations produce a warning. Allocation requires the admitted layout and
+election and succeeds at most once per manager.
+
 ## Unified resident Offloader
 
 `offload/` implements no-policy planning and the resident transaction (RFC #9877,
