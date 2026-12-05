@@ -6,8 +6,9 @@ import fcntl
 import mmap
 import os
 import warnings
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
+from typing import Literal
 
 import pytest
 import safetensors.torch
@@ -25,6 +26,39 @@ from vllm_omni.diffusion.weight_management.loader.loader import UnifiedLoader
 from vllm_omni.diffusion.weight_management.startup import clear_process_weight_stack, set_process_weight_stack
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
+
+
+@dataclass(frozen=True)
+class ShardedUnitRequest:
+    unit_id: str
+    component: str
+    backend: Literal["sharded"]
+    tensors: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ShardedComponentRequest:
+    component: str
+    group_size: int
+    group_index: int
+    cold_start: Literal["thin"]
+
+
+@dataclass(frozen=True)
+class ShardedHostRequest:
+    units: tuple[ShardedUnitRequest, ...]
+    sharded: dict[str, ShardedComponentRequest]
+    staging_bytes: int = 512 * 1024**2
+    transient_bytes: int = 0
+    shapes_final: bool = True
+
+
+class ShardedPlan:
+    def host_request(self) -> ShardedHostRequest:
+        return ShardedHostRequest(
+            units=(ShardedUnitRequest("dit", "dit", "sharded", ("part.weight", "part.qkv")),),
+            sharded={"dit": ShardedComponentRequest("dit", 1, 0, "thin")},
+        )
 
 
 class SpecialParameter(nn.Parameter):
@@ -523,9 +557,7 @@ def test_shared_meta_targets_still_require_complete_observed_writes(native, monk
 
 
 def test_sharded_meta_provenance_and_eval_placeholders_restore_actual_bindings(native, monkeypatch):
-    request = SimpleNamespace(units=(SimpleNamespace(backend="sharded", tensors=("part.weight", "part.qkv")),))
-    plan = SimpleNamespace(host_request=lambda: request)
-    loader, model, preflight, storage, transaction, _ = native(plan=plan)
+    loader, model, preflight, storage, transaction, _ = native(plan=ShardedPlan())
     entry = next(entry for entry in preflight.expected_manifest.entries if entry.name == "part.weight")
     storage.views[entry.name] = torch.empty_strided(entry.shape, entry.stride, dtype=entry.dtype, device="meta")
     parameter = model.part.weight
@@ -610,8 +642,7 @@ def test_rebound_storage_write_is_guarded_before_touching_readonly_pages(native,
 
 @pytest.mark.parametrize("change_layout", [False, True])
 def test_sharded_eval_failure_restores_placeholder_then_original_bindings(native, monkeypatch, change_layout):
-    request = SimpleNamespace(units=(SimpleNamespace(backend="sharded", tensors=("part.weight", "part.qkv")),))
-    loader, model, _, storage, transaction, _ = native(plan=SimpleNamespace(host_request=lambda: request))
+    loader, model, _, storage, transaction, _ = native(plan=ShardedPlan())
     parameter, buffer = model.part.weight, model.part.scale
 
     def evaluate():
