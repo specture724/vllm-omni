@@ -190,8 +190,8 @@ Execution, sleep and close share a nonblocking lock; local exceptions and cleanu
 start no collectives. `offload/test_plan_none.py`, `test_transaction.py`,
 `test_guard.py` and `test_dependencies.py` cover these contracts on CPU.
 
-Policy selection, transfer Units and compile setup remain unavailable until their
-own RFC units. Real host storage and overlay wrapper attachment are supplied by
+Transfer execution and compile setup remain unavailable until their own RFC
+units. Real host storage and overlay wrapper attachment are supplied by
 later Loader/HWM units. This foundation changes no legacy defaults or support
 claims; CPU telemetry substitutes do not establish native memory-pool behavior.
 
@@ -216,3 +216,27 @@ activate offload or change legacy configuration behavior.
 `policy/test_policy_parse.py` and `policy/test_resolve_selection.py` cover the
 basic choices, explicit unsupported-feature errors, selection and worker
 serialization on CPU. Full RFC #9878 unit 05-1 remains incomplete.
+
+## Module placement planning
+
+`offload/planner.py` implements the module/rank-local subset of RFC #9877 unit
+04-3 through the existing placement plan. Selection uses the pure policy helper
+in declaration order. Each selected component has one canonical MODULE/USE Unit,
+with dtype-grouped, 256-byte-aligned device demand. Persistent buffers, fixed
+overlays and quantized outputs follow their owner; source-backed data tensors
+remain resident. Alias names resolve to their canonical placement. Cross-component
+aliases fail when either component can be offloaded.
+
+The local role table controls yielding. Encoders can coexist; DiT use yields
+encoders, and encoder use yields DiT. Unselected VAE components remain resident
+and never evict other components. A Unit with no local evictor becomes permanent
+device placement and logs `no_yielding_component`. Evictors without movable Units
+become hook-only triggers. Strict unmatched selectors remain deferred to point 1.
+
+Offloader-owned frozen host-request records describe canonical local Units,
+two 256 MiB staging buffers when Units exist, and quantization transient demand.
+Planning reads no free-memory telemetry, allocates no tensors, mutates no model
+and installs no hooks. `offload/test_planner_module.py` covers these contracts.
+Nonempty Units still fail explicitly at preparation until module transfers and
+runtime hooks land. Discovery, layer/group partitioning, rings, AllGather,
+structured events and compilation remain outside this slice.

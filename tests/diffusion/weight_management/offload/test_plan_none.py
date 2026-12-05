@@ -90,13 +90,11 @@ def test_spans_aliases_hsdp_overlays_and_transients(resident):
         request.sharded["wrong"] = object()
 
 
-def test_incomplete_catalog_and_future_features_fail_explicitly(resident):
+def test_incomplete_catalog_and_compile_fail_explicitly(resident):
     r = resident
     catalog = ComponentCatalog({}, (), ownership_violations=("missing ownership",), dtype_violations=("wrong dtype",))
     with pytest.raises(PlanningError, match="missing ownership[\\s\\S]*wrong dtype"):
         r.offloader.plan(catalog, topology(), None)
-    with pytest.raises(StackUnavailableError, match="04-3"):
-        r.offloader.plan(r.catalog, topology(), object())
     with pytest.raises(StackUnavailableError, match="04-8"):
         r.offloader.setup_compile(r.model, r.catalog, object())
 

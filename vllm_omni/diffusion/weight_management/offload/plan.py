@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Immutable placement metadata and the resident plan's lifecycle checks."""
+"""Immutable resident/module placement metadata and lifecycle checks."""
 
 from __future__ import annotations
 
@@ -126,10 +126,20 @@ class TensorPlacement:
 
 
 @dataclass(frozen=True)
-class _ResidentHostRequest:
-    """Structural empty HostRequest before the host request implementation exists."""
+class _HostUnitRequest:
+    """Canonical component tensors assigned to one private host Unit."""
 
-    units: tuple[()]
+    unit_id: str
+    component: str
+    backend: Literal["local"]
+    tensors: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class _HostRequest:
+    """Offloader-owned values satisfying the structural host request contract."""
+
+    units: tuple[_HostUnitRequest, ...]
     sharded: Mapping[str, NoReturn]
     staging_bytes: int
     transient_bytes: int
@@ -138,7 +148,7 @@ class _ResidentHostRequest:
 
 @dataclass(frozen=True)
 class PlacementPlan:
-    """Resident placement snapshot, mutable only for one-time group confirmation."""
+    """Placement snapshot, mutable only for one-time group confirmation."""
 
     components: Mapping[str, ComponentPlacement]
     units: Mapping[str, Unit]
@@ -152,7 +162,8 @@ class PlacementPlan:
     _catalog: ComponentCatalog = field(repr=False)
     _tensors: Mapping[str, TensorDecl] = field(repr=False)
     _placements: Mapping[str, TensorPlacement] = field(repr=False)
-    _request: _ResidentHostRequest = field(repr=False)
+    _request: _HostRequest = field(repr=False)
+    _unmatched: frozenset[str] = field(default=frozenset(), repr=False)
     _bound: bool = field(default=False, init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -167,8 +178,8 @@ class PlacementPlan:
         except KeyError as exc:
             raise LifecycleError("unknown placement tensor", where=tensor_name) from exc
 
-    def host_request(self) -> _ResidentHostRequest:
-        """Return the no-Unit host request with quantization transient metadata."""
+    def host_request(self) -> _HostRequest:
+        """Return private host Units and bounded staging/transient demand."""
         return self._request
 
     def collective_signature(self) -> dict[str, str]:
@@ -176,11 +187,11 @@ class PlacementPlan:
         return {}
 
     def unmatched_policy_keys(self) -> frozenset[str]:
-        """Return no unmatched keys when no policy was selected."""
-        return frozenset()
+        """Return local strict misses for replica-wide point-1 confirmation."""
+        return self._unmatched
 
     def bind_groups(self, groups: AllGatherGroups) -> None:
-        """Confirm the plan once, without group lookups for resident tensors."""
+        """Confirm the plan once, without groups for rank-local placement."""
         if self._bound:
             raise LifecycleError("placement groups already bound")
         object.__setattr__(self, "_bound", True)
@@ -197,7 +208,7 @@ class PlacementPlan:
         return frozenset()
 
     def describe(self) -> tuple[()]:
-        """Return no policy or Unit events for a resident plan."""
+        """Return no structured events before the policy event schema is supplied."""
         return ()
 
 
