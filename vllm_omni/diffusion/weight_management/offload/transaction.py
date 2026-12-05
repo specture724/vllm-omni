@@ -25,6 +25,7 @@ from vllm_omni.diffusion.weight_management.interfaces import HostStorage, Startu
 from vllm_omni.diffusion.weight_management.offload.guard import install_guard, owned_modules
 from vllm_omni.diffusion.weight_management.offload.hooks import install_hooks
 from vllm_omni.diffusion.weight_management.offload.plan import PlacementPlan, storage_span
+from vllm_omni.diffusion.weight_management.offload.registration import commit_registration, prepare_registration
 from vllm_omni.diffusion.weight_management.offload.runtime import UnifiedOffloadRuntime
 from vllm_omni.diffusion.weight_management.offload.transfer import ModuleTransfer
 from vllm_omni.diffusion.weight_management.startup import ResourceKind, ResourceLedger
@@ -153,6 +154,7 @@ def prepare_resident(
     transfer: ModuleTransfer | None = None
     host_cleanups: list[_HostSlotCleanup] = []
     try:
+        support, staging = prepare_registration(plan, current_omni_platform)
         owned = owned_modules(model, plan._catalog)
         buffers = _unsourced_buffers(owned, plan)
         unsourced = sum(storage_span(tuple(t.shape), t.dtype, tuple(t.stride())) for t, _ in buffers.values())
@@ -176,7 +178,7 @@ def prepare_resident(
                 fix="reduce the model recipe or select an offload policy",
             )
         if plan.units:
-            transfer = ModuleTransfer(ctx, plan)
+            transfer = ModuleTransfer(ctx, plan, staging=staging)
             ledger.register(transfer, ResourceKind.INFLIGHT, transfer.close)
             for declared in plan._tensors.values():
                 if plan.placement(declared.name).residency == "host":
@@ -200,7 +202,7 @@ def prepare_resident(
                 for module, name in bindings:
                     rollback.append((module, name, original))
                     module._buffers[name] = tensor
-        transaction = UnifiedLoadTransaction(ctx, plan, owned, slots, ledger, storage, transfer)
+        transaction = UnifiedLoadTransaction(ctx, plan, owned, slots, ledger, storage, transfer, support)
         ledger.register(storage, ResourceKind.HOST_STORAGE, storage.close)
         for cleanup in host_cleanups:
             cleanup.owned = True
@@ -235,6 +237,7 @@ class UnifiedLoadTransaction:
         ledger: ResourceLedger,
         storage: HostStorage,
         transfer: ModuleTransfer | None,
+        registration_support: tuple[bool, bool],
     ) -> None:
         """Retain only resources already acquired by resident preparation."""
         self._ctx = ctx
@@ -245,6 +248,7 @@ class UnifiedLoadTransaction:
         self._state = _State.OPEN
         self._storage: HostStorage | None = storage
         self._transfer = transfer
+        self._registration_support = registration_support
         self._host_keys = {
             alias: tensor.name
             for tensor in plan._tensors.values()
@@ -322,11 +326,59 @@ class UnifiedLoadTransaction:
                                 raise CommitError("live alias storage mismatch", where=name)
                             canonical = tensor
 
+    def _before_register(self) -> None:
+        """Inject failure immediately before acquiring a native registration."""
+        if self._ctx.faults is not None:
+            self._ctx.faults.hit("offload_commit_register", self._ctx.rank)
+
+    def _register(self, manifest: _FinalManifest) -> frozenset[str]:
+        """Register validated sealed sources and allocate staging for final fallback Units."""
+        if self._transfer is None:
+            return frozenset()
+        assert self._storage is not None
+        ranges = (
+            {unit_id: self._storage.ranges(unit) for unit_id, unit in self._plan.units.items()}
+            if self._plan.pin_cpu_memory
+            else {}
+        )
+        sources = (
+            {
+                unit_id: tuple(
+                    (
+                        manifest.live(name)[0].data_ptr(),
+                        storage_span(
+                            tuple(manifest.live(name)[0].shape),
+                            manifest.live(name)[0].dtype,
+                            tuple(manifest.live(name)[0].stride()),
+                        ),
+                    )
+                    for name in unit.tensors
+                )
+                for unit_id, unit in self._plan.units.items()
+            }
+            if self._plan.pin_cpu_memory
+            else {}
+        )
+        result = commit_registration(
+            self._plan,
+            ranges,
+            sources,
+            self._registration_support,
+            self._ledger,
+            current_omni_platform,
+            self._before_register,
+        )
+        registered_units = result.registered_units
+        if registered_units != frozenset(self._plan.units):
+            self._transfer.ensure_staging()
+        return registered_units
+
     def commit(self, final_manifest: _FinalManifest) -> UnifiedOffloadRuntime:
         """Publish validated residency/guards, then transfer the ledger last."""
         self._require_open()
         try:
             self._validate(final_manifest)
+            registered_units = self._register(final_manifest)
             runtime = UnifiedOffloadRuntime(self._plan, self._transfer)
             if self._transfer is not None:
                 self._ledger.register(runtime, ResourceKind.INFLIGHT, self._transfer.drain)
@@ -364,7 +416,7 @@ class UnifiedLoadTransaction:
                 )
                 self._ledger.register(module, ResourceKind.HOOKS, restore)
             if self._transfer is not None:
-                self._transfer.bind(final_manifest.live)
+                self._transfer.bind(final_manifest.live, registered_units)
             if self._plan.units or self._plan.triggers:
                 install_hooks(pipeline_of(self._plan._catalog), self._plan, runtime, self._ledger, self._ctx)
             self._owned = ()

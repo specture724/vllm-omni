@@ -765,7 +765,7 @@ The public none/module activation gate and legacy default remain unchanged.
 Ring execution, AllGather execution, and ordered encoder participation belong to
 later runtime units; these CPU tests make no service or performance claim.
 
-`offload/transfer.py` supplies the private staged-transfer primitive for 04-5.
+`offload/transfer.py` supplies rank-local registered and staged transfers for 04-5.
 It captures detached final host views before rebinding live tensors to empty
 execution-device placeholders. A Unit uses one allocation and the same typed
 extent layout as planning. Two shared CPU chunks bound copy memory; pinned
@@ -793,6 +793,34 @@ preparation entry point commits automatic use/trigger hooks.
 targets, sealed-source commit, malformed manifests and fault/abort cleanup on
 CPU with telemetry substitutes; native hardware proof remains separate.
 
+`offload/registration.py` adds the registration bridge from RFC #9877 unit
+04-5. Preparation queries platform capabilities only for pinned host Units and
+uses a conservative component/dtype estimate without requesting unsealed ranges.
+It allocates two bounded staging buffers when currently needed. HWM admission
+continues to reserve their full capacity, including possible late fallback.
+
+Commit validates final ranges and live source coverage, aligns within mapping
+bounds, and admits complete Units in registration order against the union of
+unique mapped bytes. Zero limits are unlimited. Unsupported access modes and
+Units exceeding the limit use staging. Each successful interval enters the
+existing resource ledger before first/last-page verification. Failed intervals
+stage every touching Unit; successful intervals survive only while another
+fully registered Unit needs them. Unregister failures fail commit and retain
+ledger responsibility for abort. Malformed metadata never becomes a fallback.
+Late fallback allocates staging before publishing residency or hooks.
+
+Registered Units copy retained final host storage spans nonblocking on the
+compute stream. Adjacent host/device spans coalesce; strided layouts and aliases
+retain their planned views. Staged Units keep the existing alternating bounded
+chunks and completion waits. Close drains device work before unregistering and
+detaches live views before releasing host storage. Per-Unit transfer logs report
+`registered` or `staging` and `limit`, `unsupported`, `failed`, or `pin_disabled`;
+registered-byte accounting counts only surviving intervals. The CPU cases in
+`offload/test_registration_transaction.py` exercise limits, shared pages,
+fallback, corrupt sources and ownership using small actual Linux mappings.
+This bridge does not provide fixed rings, shard slots, AllGather or overlap
+scheduling and does not complete the remaining work in RFC 04-5.
+
 `offload/hooks.py` uses the existing HookRegistry without replacing cache
 `new_forward` implementations. Unit roots and direct tensor owners enter a
 nested use depth; normal and exceptional exits balance that depth. Hook-only
@@ -806,7 +834,7 @@ yields local Units and retains sealed host bytes for a later request. Sleep
 yields Units before allocator sleep; wake permits fresh copies. Close drains
 copies and compute before dropping device storage, removes owned hooks/guards
 and closes host storage locally. Capture cannot load or yield managed Units.
-No rings, AllGather, registration fast path or compilation are supplied.
+No rings, AllGather or compilation are supplied.
 `offload/test_module_runtime.py` exercises real CPU forwards, nested failures,
 cache-hook composition, role transitions, thread ownership and sleep/wake.
 
@@ -819,12 +847,11 @@ cache callbacks and verifies exceptional/early-return scope release.
 
 `--weight-backend unified --diffusion-offload module` selects module
 offload of DiT and text/image encoders with admitted CPU storage and rank-local
-staged copies. Eligible colocated replicas share sealed local weights; private
+registered copies when supported, with bounded staging fallback. Eligible colocated replicas share sealed local weights; private
 fallback remains available. VAEs stay resident. `none` or an omitted preset keeps weights
 resident. Python, CLI and stage configuration preserve the preset through the
 same engine projection as the stack selector. Legacy remains the default and
 keeps its existing offload options. New module presets require unified; legacy
 offload flags remain rejected in unified. Advanced presets, custom policies,
-shard execution, quantization gates and registration fast paths remain
-outside this profile. Native-extension forks that bypass Python's hooks remain
+shard execution and quantization gates remain outside this profile. Native-extension forks that bypass Python's hooks remain
 unsupported.

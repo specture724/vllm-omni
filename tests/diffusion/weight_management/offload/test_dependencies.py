@@ -28,7 +28,14 @@ FORBIDDEN = (
 def test_offloader_source_imports_do_not_reach_loader_host_legacy_or_cache():
     violations = []
     for path in OFFLOAD.glob("*.py"):
-        for node in ast.walk(ast.parse(path.read_text())):
+        tree = ast.parse(path.read_text())
+        typing_nodes = {
+            id(child)
+            for guard in ast.walk(tree)
+            if isinstance(guard, ast.If) and isinstance(guard.test, ast.Name) and guard.test.id == "TYPE_CHECKING"
+            for child in ast.walk(guard)
+        }
+        for node in ast.walk(tree):
             if not isinstance(node, (ast.Import, ast.ImportFrom)):
                 continue
             if (
@@ -43,6 +50,8 @@ def test_offloader_source_imports_do_not_reach_loader_host_legacy_or_cache():
             elif isinstance(node, ast.ImportFrom):
                 names = [node.module or ""]
             for name in names:
+                if id(node) in typing_nodes and name == "vllm_omni.diffusion.weight_management.host.local_storage":
+                    continue
                 if any(name == prefix or name.startswith(prefix + ".") for prefix in FORBIDDEN):
                     violations.append(f"{path.name}:{node.lineno} imports {name}")
     assert violations == []

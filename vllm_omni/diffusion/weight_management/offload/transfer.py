@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Bounded staged copies and live bindings for private rank-local module Units."""
+"""Registered or bounded staged copies and live bindings for rank-local Units."""
 
 from __future__ import annotations
 
@@ -83,18 +83,20 @@ class _UnitState:
 class ModuleTransfer:
     """Own shared staging and lazily allocated module storage without writeback."""
 
-    def __init__(self, ctx: StartupContext, plan: PlacementPlan) -> None:
-        """Allocate only the admitted staging budget and zero-byte placeholders."""
+    def __init__(self, ctx: StartupContext, plan: PlacementPlan, *, staging: bool = True) -> None:
+        """Prepare Unit storage; allocate admitted staging only when currently needed."""
         self._ctx = ctx
         self._plan = plan
         self._ledger = ResourceLedger()
         self._closed = False
         self._bound = False
+        self._registered_units: frozenset[str] = frozenset()
         self._position = 0
         self._staging: list[_Stage] = []
         self._bindings: dict[str, _Binding] = {}
         self._units: dict[str, _UnitState] = {}
         self._placeholders: dict[torch.dtype, torch.Tensor] = {}
+        self._ledger.register(self, ResourceKind.INFLIGHT, self.drain)
         try:
             for unit in plan.units.values():
                 layout, size = unit_layout(tuple(plan._tensors[name] for name in unit.tensors))
@@ -103,16 +105,8 @@ class ModuleTransfer:
                 state = _UnitState(unit, layout)
                 self._units[unit.unit_id] = state
                 self._ledger.register(state, ResourceKind.DEVICE, state.close)
-            for _ in range(2):
-                stage = _Stage()
-                self._staging.append(stage)
-                self._ledger.register(stage, ResourceKind.INFLIGHT, stage.close)
-                stage.buffer = torch.empty(
-                    plan.host_request().staging_bytes // 2,
-                    dtype=torch.uint8,
-                    device="cpu",
-                    pin_memory=plan.pin_cpu_memory,
-                )
+            if staging:
+                self.ensure_staging()
         except BaseException:
             try:
                 self.close()
@@ -120,16 +114,37 @@ class ModuleTransfer:
                 logger.exception("module transfer preparation cleanup failed")
             raise
 
+    def ensure_staging(self) -> None:
+        """Allocate two bounded buffers once; partial failure remains ledger-owned."""
+        self._require_live()
+        if self._staging:
+            return
+        for _ in range(2):
+            stage = _Stage()
+            self._staging.append(stage)
+            self._ledger.register(stage, ResourceKind.INFLIGHT, stage.close)
+            stage.buffer = torch.empty(
+                self._plan.host_request().staging_bytes // 2,
+                dtype=torch.uint8,
+                device="cpu",
+                pin_memory=self._plan.pin_cpu_memory,
+            )
+
     def _require_live(self) -> None:
         """Reject operations after terminal cleanup."""
         if self._closed:
             raise LifecycleError("module transfer is closed")
 
-    def bind(self, live: Callable[[str], tuple[torch.Tensor, ...]]) -> None:
+    def bind(
+        self,
+        live: Callable[[str], tuple[torch.Tensor, ...]],
+        registered_units: frozenset[str] = frozenset(),
+    ) -> None:
         """Capture sealed final host views before publishing execution-device placeholders."""
         self._require_live()
         if self._bound:
             raise LifecycleError("module transfer bindings already committed")
+        self._registered_units = registered_units
         source = None
         try:
             for state in self._units.values():
@@ -189,8 +204,36 @@ class ModuleTransfer:
         finally:
             state.close()
 
+    def _copy_registered(self, state: _UnitState) -> None:
+        """Coalesce adjacent host/device byte spans and enqueue nonblocking copies."""
+        spans: list[tuple[torch.Tensor, int]] = []
+        source = raw = previous = None
+        try:
+            assert state.buffer is not None
+            for extent, offset in state.layout:
+                source = self._bindings[extent.name].source
+                assert source is not None
+                raw = source.as_strided((extent.nbytes // extent.dtype.itemsize,), (1,)).view(torch.uint8)
+                if not extent.nbytes:
+                    continue
+                if spans:
+                    previous, start = spans[-1]
+                    if (
+                        previous.untyped_storage().data_ptr() == raw.untyped_storage().data_ptr()
+                        and previous.data_ptr() + previous.numel() == raw.data_ptr()
+                        and start + previous.numel() == offset
+                    ):
+                        spans[-1] = (previous.as_strided((previous.numel() + raw.numel(),), (1,)), start)
+                        continue
+                spans.append((raw, offset))
+            for raw, offset in spans:
+                state.buffer.narrow(0, offset, raw.numel()).copy_(raw, non_blocking=True)
+        finally:
+            spans.clear()
+            source = raw = previous = None
+
     def load(self, unit_id: str) -> None:
-        """Copy a complete Unit through bounded CPU chunks before exposing its views."""
+        """Copy retained host spans directly or through bounded chunks on the compute stream."""
         state = self._unit(unit_id)
         if state.buffer is not None:
             return
@@ -203,32 +246,35 @@ class ModuleTransfer:
                     .view(extent.dtype)
                     .as_strided(extent.shape, extent.stride)
                 )
-            for extent, _ in state.layout:
-                source = self._bindings[extent.name].source
-                assert source is not None
-                raw = source.as_strided((extent.nbytes // extent.dtype.itemsize,), (1,)).view(torch.uint8)
-                target = (
-                    state.views[extent.name]
-                    .as_strided((extent.nbytes // extent.dtype.itemsize,), (1,))
-                    .view(torch.uint8)
-                )
-                for start in range(0, extent.nbytes, self._plan.host_request().staging_bytes // 2):
-                    stage = self._staging[self._position % 2]
-                    stage.wait()
-                    assert stage.buffer is not None
-                    size = min(stage.buffer.numel(), extent.nbytes - start)
-                    chunk, incoming, outgoing = (
-                        stage.buffer[:size],
-                        raw[start : start + size],
-                        target[start : start + size],
+            if unit_id in self._registered_units:
+                self._copy_registered(state)
+            else:
+                for extent, _ in state.layout:
+                    source = self._bindings[extent.name].source
+                    assert source is not None
+                    raw = source.as_strided((extent.nbytes // extent.dtype.itemsize,), (1,)).view(torch.uint8)
+                    target = (
+                        state.views[extent.name]
+                        .as_strided((extent.nbytes // extent.dtype.itemsize,), (1,))
+                        .view(torch.uint8)
                     )
-                    chunk.copy_(incoming)
-                    outgoing.copy_(chunk, non_blocking=self._plan.pin_cpu_memory)
-                    if self._plan.pin_cpu_memory:
-                        stage.event = current_omni_platform.record_device_event()
-                        if stage.event is None:
-                            current_omni_platform.synchronize()
-                    self._position += 1
+                    for start in range(0, extent.nbytes, self._plan.host_request().staging_bytes // 2):
+                        stage = self._staging[self._position % 2]
+                        stage.wait()
+                        assert stage.buffer is not None
+                        size = min(stage.buffer.numel(), extent.nbytes - start)
+                        chunk, incoming, outgoing = (
+                            stage.buffer[:size],
+                            raw[start : start + size],
+                            target[start : start + size],
+                        )
+                        chunk.copy_(incoming)
+                        outgoing.copy_(chunk, non_blocking=self._plan.pin_cpu_memory)
+                        if self._plan.pin_cpu_memory:
+                            stage.event = current_omni_platform.record_device_event()
+                            if stage.event is None:
+                                current_omni_platform.synchronize()
+                        self._position += 1
             self._wait()
             for name in state.unit.tensors:
                 for tensor in self._bindings[name].targets:
@@ -263,10 +309,10 @@ class ModuleTransfer:
         """Drain and release all local allocations once, even after partial binding."""
         if self._closed:
             return
-        self._closed = True
         try:
             self._ledger.close()
         finally:
+            self._closed = True
             self._bindings.clear()
             self._units.clear()
             self._staging.clear()

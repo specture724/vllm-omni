@@ -30,6 +30,7 @@ def transfer_case():
     model.text = nn.Linear(3, 2, bias=False)
     model.text.tie = model.text.weight
     model.text.register_buffer("strided", torch.arange(20, dtype=torch.float32).as_strided((2, 3), (8, 2)))
+    model.text.register_buffer("transposed", torch.arange(12, dtype=torch.float32).reshape(4, 3).T)
     model.dit = nn.Linear(2, 3, bias=False)
     declare_components(model, (ComponentDecl("text", "text_encoder", "text"), ComponentDecl("dit", "dit", "dit")))
     catalog = build_catalog(model)
@@ -250,4 +251,18 @@ def test_close_attempts_all_cleanup_after_event_wait_failure(transfer_case):
     assert isinstance(caught.value.__cause__, ValueError)
     assert calls == [1, 0] and all(ref() is None for ref in buffers)
     assert all(tensors[0].numel() == 0 for tensors in case.refs.values())
+    case.transfer.close()
+
+
+@pytest.mark.parametrize("registered", [False, True])
+def test_transfer_preserves_transposed_storage_span(transfer_case, registered):
+    """Both transfer paths copy storage bytes without making transposed views contiguous."""
+    case = transfer_case
+    selected = frozenset({"text/module"}) if registered else frozenset()
+    expected = case.expected["text.transposed"]
+    stride = case.model.text.transposed.stride()
+    case.transfer.bind(case.refs.__getitem__, selected)
+    case.transfer.load("text/module")
+    assert torch.equal(case.model.text.transposed, expected)
+    assert case.model.text.transposed.stride() == stride == (1, 3)
     case.transfer.close()
