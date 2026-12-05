@@ -13,7 +13,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import cast
 
-HWM_PROTOCOL_VERSION = 2
+HWM_PROTOCOL_VERSION = 1
 MAX_PACKET_BYTES = 64 * 1024
 MAX_PACKET_FDS = 64
 _MESSAGE_FIELDS = {
