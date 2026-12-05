@@ -100,7 +100,7 @@ def _merge(intervals: Sequence[_Interval]) -> tuple[_Interval, ...]:
     return tuple(merged)
 
 
-def _normalize(
+def validate_ranges(
     ranges_by_unit: Mapping[str, Sequence[MemoryRange]],
     sources_by_unit: Mapping[str, Sequence[tuple[int, int]]],
 ) -> dict[str, tuple[_Interval, ...]]:
@@ -158,7 +158,7 @@ def commit_registration(
     Only platform capability/register/verification failures permit staging. Rollback
     and metadata failures propagate to the transaction while preserving ownership.
     """
-    normalized = _normalize(ranges_by_unit, sources_by_unit) if plan.pin_cpu_memory else {}
+    normalized = validate_ranges(ranges_by_unit, sources_by_unit) if plan.pin_cpu_memory else {}
     selected: tuple[_Interval, ...] = ()
     direct: set[str] = set()
     reasons: dict[str, str] = {}

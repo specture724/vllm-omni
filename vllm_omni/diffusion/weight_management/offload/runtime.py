@@ -13,12 +13,12 @@ from typing import TYPE_CHECKING
 import torch
 
 from vllm_omni.diffusion.weight_management.errors import RuntimeFault
-from vllm_omni.diffusion.weight_management.offload.plan import PlacementPlan
 from vllm_omni.diffusion.weight_management.startup import ResourceLedger
 from vllm_omni.platforms import current_omni_platform
 
 if TYPE_CHECKING:
-    from vllm_omni.diffusion.weight_management.offload.transfer import ModuleTransfer
+    from vllm_omni.diffusion.weight_management.offload.plan import PlacementPlan
+    from vllm_omni.diffusion.weight_management.offload.transfer import UnitTransfer
 
 logger = logging.getLogger(__name__)
 
@@ -26,7 +26,7 @@ logger = logging.getLogger(__name__)
 class UnifiedOffloadRuntime:
     """Own a transferred ledger and permit one local operation at a time."""
 
-    def __init__(self, plan: PlacementPlan, transfer: ModuleTransfer | None = None) -> None:
+    def __init__(self, plan: PlacementPlan, transfer: UnitTransfer | None = None) -> None:
         """Prepare runtime state before the transaction transfers its ledger."""
         self._ledger: ResourceLedger | None = None
         self._lock = Lock()
@@ -39,9 +39,11 @@ class UnifiedOffloadRuntime:
         self._depths = {unit_id: 0 for unit_id in plan.units}
 
     def grad_mode(self) -> AbstractContextManager[None]:
-        """Preserve HSDP version counters; use inference mode for other module paths."""
+        """Preserve ring/HSDP version counters; use inference mode for module paths."""
         return (
-            torch.no_grad() if any(c.hsdp_managed for c in self._plan.components.values()) else torch.inference_mode()
+            torch.no_grad()
+            if self._plan.rings or any(c.hsdp_managed for c in self._plan.components.values())
+            else torch.inference_mode()
         )
 
     def _require_execution(self, component: str, path: str) -> None:

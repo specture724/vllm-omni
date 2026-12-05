@@ -21,11 +21,23 @@ from vllm_omni.diffusion.weight_management.policy import HostPolicy, parse_polic
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
 
+def prepare_transfer(ctx, plan):
+    from vllm_omni.diffusion.weight_management.offload.transfer import UnitTransfer
+
+    service = UnitTransfer(ctx, plan)
+    try:
+        service.prepare_fixed()
+        service.prepare_copies(staging=True)
+        service.prepare_views()
+    except BaseException:
+        service.close()
+        raise
+    return service
+
+
 @pytest.fixture
 def transfer_case():
     """Bind real CPU tensors while shrinking only the planned staging budget."""
-    from vllm_omni.diffusion.weight_management.offload.transfer import ModuleTransfer
-
     model = nn.Module()
     model.text = nn.Linear(3, 2, bias=False)
     model.text.tie = model.text.weight
@@ -43,7 +55,7 @@ def transfer_case():
     refs.update({name: (tensor,) for name, tensor in model.named_buffers(remove_duplicate=False)})
     expected = {name: tensor[0].clone().detach() for name, tensor in refs.items()}
     identities = {name: id(tensor[0]) for name, tensor in refs.items()}
-    transfer = ModuleTransfer(ctx, plan)
+    transfer = prepare_transfer(ctx, plan)
     return SimpleNamespace(
         model=model, ctx=ctx, plan=plan, refs=refs, expected=expected, identities=identities, transfer=transfer
     )
@@ -140,7 +152,7 @@ def test_pinned_staging_waits_before_reuse_and_publication(transfer_case, monkey
     monkeypatch.setattr(
         module, "current_omni_platform", SimpleNamespace(record_device_event=record, synchronize=lambda: None)
     )
-    service = module.ModuleTransfer(case.ctx, plan)
+    service = prepare_transfer(case.ctx, plan)
     service.bind(case.refs.__getitem__)
     service.load("text/module")
     first_reuse = [i for i, event in enumerate(events) if event == ("fill", 0)][1]
@@ -202,8 +214,6 @@ def test_transfer_lifecycle_rejects_unbound_unknown_and_duplicate_bind(transfer_
 
 def test_partial_staging_allocation_is_released_with_exception_retained(transfer_case, monkeypatch):
     """A second-buffer failure cannot strand the first pinned/staging allocation."""
-    from vllm_omni.diffusion.weight_management.offload.transfer import ModuleTransfer
-
     case = transfer_case
     case.transfer.close()
     allocate = torch.empty
@@ -220,7 +230,7 @@ def test_partial_staging_allocation_is_released_with_exception_retained(transfer
 
     monkeypatch.setattr(torch, "empty", empty)
     with pytest.raises(ValueError, match="second staging") as caught:
-        ModuleTransfer(case.ctx, case.plan)
+        prepare_transfer(case.ctx, case.plan)
     assert caught.value and acquired and acquired[0]() is None
 
 
@@ -249,7 +259,7 @@ def test_close_attempts_all_cleanup_after_event_wait_failure(transfer_case):
     with pytest.raises(LifecycleError) as caught:
         case.transfer.close()
     assert isinstance(caught.value.__cause__, ValueError)
-    assert calls == [1, 0] and all(ref() is None for ref in buffers)
+    assert sorted(calls) == [0, 1] and all(ref() is None for ref in buffers)
     assert all(tensors[0].numel() == 0 for tensors in case.refs.values())
     case.transfer.close()
 

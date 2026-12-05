@@ -530,8 +530,8 @@ slots, or component reservation bytes. Individual tensors may grow within those
 aggregate limits and the admitted transient-byte bound. New virtual reservations
 receive only owned intervals from the final live tensors. Copying avoids a second
 full physical model. Live canonical and alias objects rebind before old pages are
-discarded. Actual ring admission and final device-view rebuilding remain Offloader
-integration work.
+discarded. Offloader commit rechecks ring, shard-slot and use demand, then
+rebuilds final device views over the prepared fixed allocations.
 
 `host/test_shard_storage.py` checks real Linux residency and private bytes, zero
 readback, partial and duplicate notifications, global threshold reclamation,
@@ -848,7 +848,8 @@ The public none/module activation gate and legacy default remain unchanged.
 Ring execution, AllGather execution, and ordered encoder participation belong to
 later runtime units; these CPU tests make no service or performance claim.
 
-`offload/transfer.py` supplies rank-local registered and staged transfers for 04-5.
+`offload/transfer.py` supplies `UnitTransfer`, fixed Unit records, and rank-local
+registered and staged transfers for 04-5.
 It captures detached final host views before rebinding live tensors to empty
 execution-device placeholders. A Unit uses one allocation and the same typed
 extent layout as planning. Two shared CPU chunks bound copy memory; pinned
@@ -901,8 +902,48 @@ detaches live views before releasing host storage. Per-Unit transfer logs report
 registered-byte accounting counts only surviving intervals. The CPU cases in
 `offload/test_registration_transaction.py` exercise limits, shared pages,
 fallback, corrupt sources and ownership using small actual Linux mappings.
-This bridge does not provide fixed rings, shard slots, AllGather or overlap
-scheduling and does not complete the remaining work in RFC 04-5.
+Preparation also allocates one fixed buffer per present Transport ring, two
+AllGather shard slots, and one int64 order receive buffer per AllGather component
+in `slots()`. Capacity admission adds eight permanent bytes for each AllGather
+Unit order tensor beyond the pure plan demand. Each ring holds its largest two Units, or its sole Unit. HEAD starts
+at zero; TAIL ends at the ring buffer end. Typed views share these addresses.
+Overlays, moved unsourced nonpersistent buffers and fixed per-AllGather-Unit
+order tensors use `weights()`. Unsourced HSDP buffers remain with their owner.
+The transaction prepares slots, overlays, copy resources, unsourced buffers,
+and typed views in that order. Normal tensors and version counters survive
+outer inference/no-grad contexts because fixed allocation and view construction
+explicitly disable those modes, restoring the caller's mode afterward.
+
+Before point 2, preparation validates canonical host-request coverage against
+placement and Units. Writable `HostStorage.view()` access requires the later
+`connect_writer()` phase. Shared waiters can have metadata-only targets before
+that barrier. Preparation does not connect waiters or read payloads. `target()`
+resolves actual canonical views only during the connected Loader phase.
+
+Commit permits planned sharded meta targets. Declared final replacements rebuild
+rank-local and shared flattened layouts. Ring top-two demand, maximum shard-slot
+demand and service-use demand must fit their original admission. Successful
+rebuilds keep fixed backing addresses. Rank-local records retain detached final
+host views. AllGather records retain zero-copy uint8 views of owned sealed ranges,
+one per positive dtype group, after validating exact counts, lengths, flatten
+order and mapping bounds. They do not read full meta or outside-shard tensors.
+
+The existing transaction ledger owns fixed buffers, streams/events, order
+tensors, registrations, staging and placeholder actions together. It drains work,
+removes hooks, releases device resources, unregisters intervals, releases staging,
+rebinds placeholders, and closes host storage in `ResourceKind` order. Preparation
+failure restores original unsourced buffer bindings and leaves storage with the
+caller. Commit failure retains transaction ownership until explicit abort.
+`offload/test_fixed_transaction.py` and `offload/test_fixed_commit.py` check fixed
+layouts, owned shard records,
+replacement admission, gradient-mode boundaries and failure/close ownership.
+`UnitTransfer.copy_into(unit_id, destination, stream=...)` enqueues the actual
+registered or bounded staged bytes into a ring-position Unit byte slice or a
+shard-slot buffer. It uses final record offsets, preserves live placeholders,
+and leaves readiness and scheduling to its caller. Use-triggered loading reuses
+this primitive before waiting and rebinding its live tensors.
+Ring scheduling and AllGather execution remain RFC 04-6 and 04-7. The current
+runtime rejects their execution explicitly; advanced configuration remains gated.
 
 `offload/hooks.py` uses the existing HookRegistry without replacing cache
 `new_forward` implementations. Unit roots and direct tensor owners enter a
@@ -917,7 +958,7 @@ yields local Units and retains sealed host bytes for a later request. Sleep
 yields Units before allocator sleep; wake permits fresh copies. Close drains
 copies and compute before dropping device storage, removes owned hooks/guards
 and closes host storage locally. Capture cannot load or yield managed Units.
-No rings, AllGather or compilation are supplied.
+Ring scheduling, AllGather execution and compilation are not supplied.
 `offload/test_module_runtime.py` exercises real CPU forwards, nested failures,
 cache-hook composition, role transitions, thread ownership and sleep/wake.
 

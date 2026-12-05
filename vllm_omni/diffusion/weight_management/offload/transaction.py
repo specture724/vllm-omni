@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Resident admission and single-owner materialization/commit transaction."""
+"""Prepare and commit fixed transport resources with single-owner host storage."""
 
 from __future__ import annotations
 
 import enum
 import logging
-from dataclasses import dataclass
+from contextlib import nullcontext
+from dataclasses import dataclass, replace
 from functools import partial
 from operator import attrgetter
 from typing import Protocol
@@ -24,10 +25,10 @@ from vllm_omni.diffusion.weight_management.errors import (
 from vllm_omni.diffusion.weight_management.interfaces import HostStorage, StartupContext
 from vllm_omni.diffusion.weight_management.offload.guard import install_guard, owned_modules
 from vllm_omni.diffusion.weight_management.offload.hooks import install_hooks
-from vllm_omni.diffusion.weight_management.offload.plan import PlacementPlan, storage_span
+from vllm_omni.diffusion.weight_management.offload.plan import PlacementPlan, Transport, storage_span
 from vllm_omni.diffusion.weight_management.offload.registration import commit_registration, prepare_registration
 from vllm_omni.diffusion.weight_management.offload.runtime import UnifiedOffloadRuntime
-from vllm_omni.diffusion.weight_management.offload.transfer import ModuleTransfer
+from vllm_omni.diffusion.weight_management.offload.transfer import UnitTransfer
 from vllm_omni.diffusion.weight_management.startup import ResourceKind, ResourceLedger
 from vllm_omni.platforms import current_omni_platform
 
@@ -35,7 +36,7 @@ logger = logging.getLogger(__name__)
 
 
 class _FinalEntry(Protocol):
-    """Final manifest fields read by resident validation."""
+    """Final manifest fields read by placement validation."""
 
     @property
     def name(self) -> str:
@@ -117,7 +118,7 @@ class _HostSlotCleanup:
         tensor = module._parameters.get(self.key)
         if tensor is None:
             tensor = module._buffers.get(self.key)
-        if tensor is not None and not tensor.is_meta:
+        if tensor is not None and not tensor.is_meta and tensor.numel():
             tensor.data = torch.empty(0, dtype=tensor.dtype, device=self.device)
 
 
@@ -137,6 +138,34 @@ def _unsourced_buffers(
     return buffers
 
 
+def _validate_host_request(plan: PlacementPlan) -> None:
+    """Require exact canonical host Unit coverage before acquiring resources.
+
+    Writable views become accessible only after point 2 and connect_writer;
+    target() resolves those actual views during the Loader phase.
+    """
+    requested = []
+    ids = [request.unit_id for request in plan.host_request().units]
+    if len(ids) != len(set(ids)) or set(ids) != set(plan.units):
+        raise PrepareError("host request Unit coverage differs from placement")
+    for request in plan.host_request().units:
+        unit = plan.units.get(request.unit_id)
+        if unit is None or request.tensors != unit.tensors or request.component != unit.component:
+            raise PrepareError("host request differs from transfer Units", where=request.unit_id)
+        for name in request.tensors:
+            placement = plan.placement(name)
+            if (
+                placement.residency != "host"
+                or placement.unit_id != request.unit_id
+                or placement.backend != request.backend
+            ):
+                raise PrepareError("host request placement mismatch", where=name)
+            requested.append(name)
+    expected = {name for name in plan._tensors if plan.placement(name).residency == "host"}
+    if len(requested) != len(set(requested)) or set(requested) != expected:
+        raise PrepareError("host request canonical tensor coverage differs from placement")
+
+
 def prepare_resident(
     ctx: StartupContext,
     model: nn.Module,
@@ -151,14 +180,16 @@ def prepare_resident(
     moved: dict[int, torch.Tensor] = {}
     rollback: list[tuple[nn.Module, str, torch.Tensor]] = []
     tensor: torch.Tensor | None = None
-    transfer: ModuleTransfer | None = None
+    transfer: UnitTransfer | None = None
     host_cleanups: list[_HostSlotCleanup] = []
     try:
+        _validate_host_request(plan)
         support, staging = prepare_registration(plan, current_omni_platform)
         owned = owned_modules(model, plan._catalog)
         buffers = _unsourced_buffers(owned, plan)
         unsourced = sum(storage_span(tuple(t.shape), t.dtype, tuple(t.stride())) for t, _ in buffers.values())
         demand = plan.device_demand
+        permanent_extra = sum(unit.transport is Transport.ALLGATHER for unit in plan.units.values()) * 8
         total = (
             demand.resident_bytes
             + demand.overlay_bytes
@@ -166,6 +197,7 @@ def prepare_resident(
             + demand.shard_slot_bytes
             + max(demand.write_transient_bytes, demand.service_use_bytes)
             + unsourced
+            + permanent_extra
         )
         current_omni_platform.empty_cache()
         free = current_omni_platform.get_free_memory(ctx.device)
@@ -174,12 +206,12 @@ def prepare_resident(
                 f"device capacity exceeded: resident={demand.resident_bytes}, overlay={demand.overlay_bytes}, "
                 f"ring={demand.ring_bytes}, shard_slot={demand.shard_slot_bytes}, "
                 f"write_transient={demand.write_transient_bytes}, service_use={demand.service_use_bytes}, "
-                f"unsourced={unsourced}, total={total}, free={free}",
+                f"unsourced={unsourced}, permanent_extra={permanent_extra}, total={total}, free={free}",
                 fix="reduce the model recipe or select an offload policy",
             )
         if plan.units:
-            transfer = ModuleTransfer(ctx, plan, staging=staging)
-            ledger.register(transfer, ResourceKind.INFLIGHT, transfer.close)
+            transfer = UnitTransfer(ctx, plan, ledger=ledger)
+            transfer.prepare_fixed()
             for declared in plan._tensors.values():
                 if plan.placement(declared.name).residency == "host":
                     for name in (declared.name, *declared.aliases):
@@ -188,13 +220,16 @@ def prepare_resident(
                         cleanup = _HostSlotCleanup(module, slot_key, ctx.device)
                         host_cleanups.append(cleanup)
                         ledger.register(cleanup, ResourceKind.PLACEHOLDER, cleanup.close)
-        with ctx.memory_pools.weights():
+        with ctx.memory_pools.weights() if plan._catalog.overlay_slots else nullcontext():
             for slot in plan._catalog.overlay_slots:
                 if ctx.faults is not None:
                     ctx.faults.hit("offload_prepare_slots", ctx.rank)
                 tensor = torch.zeros(slot.shape, dtype=slot.dtype, device=ctx.device)
                 slots[slot.name] = tensor
                 ledger.register(tensor, ResourceKind.DEVICE, partial(slots.pop, slot.name, None))
+        if transfer is not None:
+            transfer.prepare_copies(staging=staging)
+        with ctx.memory_pools.weights():
             for key, (original, bindings) in buffers.items():
                 tensor = original.to(device=ctx.device, copy=True)
                 moved[key] = tensor
@@ -202,6 +237,8 @@ def prepare_resident(
                 for module, name in bindings:
                     rollback.append((module, name, original))
                     module._buffers[name] = tensor
+        if transfer is not None:
+            transfer.prepare_views()
         transaction = UnifiedLoadTransaction(ctx, plan, owned, slots, ledger, storage, transfer, support)
         ledger.register(storage, ResourceKind.HOST_STORAGE, storage.close)
         for cleanup in host_cleanups:
@@ -236,7 +273,7 @@ class UnifiedLoadTransaction:
         slots: dict[str, torch.Tensor],
         ledger: ResourceLedger,
         storage: HostStorage,
-        transfer: ModuleTransfer | None,
+        transfer: UnitTransfer | None,
         registration_support: tuple[bool, bool],
     ) -> None:
         """Retain only resources already acquired by resident preparation."""
@@ -292,11 +329,13 @@ class UnifiedLoadTransaction:
                     "residency": residency,
                     "storage_key": declared.name if residency == "host" else None,
                 }
-                if residency == "host" or declared.name not in catalog_entry.finalize_replaced:
+                if declared.name not in catalog_entry.finalize_replaced:
                     expected.update(shape=declared.shape, dtype=declared.dtype, stride=declared.stride)
                 for field, value in expected.items():
                     if getattr(entry, field) != value:
                         raise CommitError(f"manifest {field} mismatch", where=declared.name)
+                if len(entry.shape) != len(entry.stride) or any(value < 0 for value in (*entry.shape, *entry.stride)):
+                    raise CommitError("invalid final shape/stride", where=declared.name)
                 canonical: torch.Tensor | None = None
                 for name in (declared.name, *declared.aliases):
                     try:
@@ -317,10 +356,17 @@ class UnifiedLoadTransaction:
                                 raise CommitError(f"live {field} mismatch", where=name)
                         if not catalog_entry.hsdp_managed:
                             device = torch.device("cpu") if residency == "host" else self._ctx.device
-                            if tensor.is_meta or tensor.device != device:
+                            sharded = self._plan.placement(declared.name).transport is Transport.ALLGATHER
+                            if tensor.is_meta and not sharded or not tensor.is_meta and tensor.device != device:
                                 raise CommitError("live device mismatch", where=name)
+                            if tensor.is_meta:
+                                if canonical is not None and canonical is not tensor:
+                                    raise CommitError("live meta alias identity mismatch", where=name)
+                                canonical = tensor
+                                continue
                             if canonical is not None and (
-                                tensor.untyped_storage().data_ptr() != canonical.untyped_storage().data_ptr()
+                                canonical.is_meta
+                                or tensor.untyped_storage().data_ptr() != canonical.untyped_storage().data_ptr()
                                 or tensor.storage_offset() != canonical.storage_offset()
                             ):
                                 raise CommitError("live alias storage mismatch", where=name)
@@ -331,19 +377,22 @@ class UnifiedLoadTransaction:
         if self._ctx.faults is not None:
             self._ctx.faults.hit("offload_commit_register", self._ctx.rank)
 
-    def _register(self, manifest: _FinalManifest) -> frozenset[str]:
-        """Register validated sealed sources and allocate staging for final fallback Units."""
+    def _register(self, manifest: _FinalManifest) -> tuple[frozenset[str], dict[str, tuple[torch.Tensor, ...]]]:
+        """Validate/register sealed sources and allocate staging for final fallback Units."""
         if self._transfer is None:
-            return frozenset()
+            return frozenset(), {}
         assert self._storage is not None
-        ranges = (
-            {unit_id: self._storage.ranges(unit) for unit_id, unit in self._plan.units.items()}
-            if self._plan.pin_cpu_memory
-            else {}
-        )
-        sources = (
-            {
-                unit_id: tuple(
+        ranges = {
+            unit_id: self._storage.ranges(unit)
+            for unit_id, unit in self._plan.units.items()
+            if self._plan.pin_cpu_memory or unit.transport is Transport.ALLGATHER
+        }
+        shards = self._transfer.shard_sources(ranges)
+        sources = {
+            unit_id: (
+                tuple((tensor.data_ptr(), tensor.numel()) for tensor in shards[unit_id])
+                if unit.transport is Transport.ALLGATHER
+                else tuple(
                     (
                         manifest.live(name)[0].data_ptr(),
                         storage_span(
@@ -354,11 +403,10 @@ class UnifiedLoadTransaction:
                     )
                     for name in unit.tensors
                 )
-                for unit_id, unit in self._plan.units.items()
-            }
+            )
+            for unit_id, unit in self._plan.units.items()
             if self._plan.pin_cpu_memory
-            else {}
-        )
+        }
         result = commit_registration(
             self._plan,
             ranges,
@@ -371,24 +419,23 @@ class UnifiedLoadTransaction:
         registered_units = result.registered_units
         if registered_units != frozenset(self._plan.units):
             self._transfer.ensure_staging()
-        return registered_units
+        return registered_units, shards
 
     def commit(self, final_manifest: _FinalManifest) -> UnifiedOffloadRuntime:
         """Publish validated residency/guards, then transfer the ledger last."""
         self._require_open()
         try:
             self._validate(final_manifest)
-            registered_units = self._register(final_manifest)
-            runtime = UnifiedOffloadRuntime(self._plan, self._transfer)
             if self._transfer is not None:
-                self._ledger.register(runtime, ResourceKind.INFLIGHT, self._transfer.drain)
-            for name, tensor in tuple(self._slots.items()):
-                self._plan._catalog.bind_overlay_slot(name, tensor)
-                self._ledger.hand_over(tensor)
-                del self._slots[name]
-            for name, placement in self._plan.components.items():
-                self._plan._catalog.set_fully_resident(name, placement.fully_resident)
-                logger.info("fully-resident component=%s value=%s", name, placement.fully_resident)
+                final = {entry.name: entry for entry in final_manifest.entries}
+                self._transfer.rebuild(
+                    {
+                        name: replace(decl, shape=final[name].shape, dtype=final[name].dtype, stride=final[name].stride)
+                        for name, decl in self._plan._tensors.items()
+                    }
+                )
+            registered_units, shards = self._register(final_manifest)
+            runtime = UnifiedOffloadRuntime(self._plan, self._transfer)
             owned_by_component: dict[str, dict[int, tuple[str, nn.Module]]] = {
                 name: {} for name in self._plan.components
             }
@@ -403,6 +450,15 @@ class UnifiedLoadTransaction:
                 }
                 for name, modules in owned_by_component.items()
             }
+            if self._transfer is not None:
+                self._transfer.bind(final_manifest.live, registered_units, shards)
+            for name, tensor in tuple(self._slots.items()):
+                self._plan._catalog.bind_overlay_slot(name, tensor)
+                self._ledger.hand_over(tensor)
+                del self._slots[name]
+            for name, placement in self._plan.components.items():
+                self._plan._catalog.set_fully_resident(name, placement.fully_resident)
+                logger.info("fully-resident component=%s value=%s", name, placement.fully_resident)
             for component, path, module in self._owned:
                 if self._ctx.faults is not None:
                     self._ctx.faults.hit("offload_commit_hooks", self._ctx.rank)
@@ -415,8 +471,6 @@ class UnifiedLoadTransaction:
                     layouts_by_component[component],
                 )
                 self._ledger.register(module, ResourceKind.HOOKS, restore)
-            if self._transfer is not None:
-                self._transfer.bind(final_manifest.live, registered_units)
             if self._plan.units or self._plan.triggers:
                 install_hooks(pipeline_of(self._plan._catalog), self._plan, runtime, self._ledger, self._ctx)
             self._owned = ()
