@@ -21,6 +21,7 @@ from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.utils.torch_utils import set_default_torch_dtype
 
 from tests.diffusion.weight_management.fakes import make_startup_context
+from tests.diffusion.weight_management.loader.test_quant import QuantShardedPlan
 from tests.diffusion.weight_management.loader.test_writer import Storage, Transaction
 from tests.helpers.mark import hardware_marks
 from vllm_omni.diffusion.data import OmniDiffusionConfig
@@ -107,8 +108,8 @@ def native_config(tmp_path):
 
 
 @pytest.mark.parametrize("n,k", [(32, 32), (19, 23)])
-@pytest.mark.parametrize("host", [True, False])
-def test_native_fp8_outputs_and_runtime_match_legacy_processing(tmp_path, monkeypatch, native_config, n, k, host):
+@pytest.mark.parametrize("placement", ["host", "resident", "weight", "weight_scale", "meta"])
+def test_native_fp8_outputs_and_runtime_match_legacy_processing(tmp_path, monkeypatch, native_config, n, k, placement):
     """Preserve native FP8 bytes, scale, padding and kernel/runtime attributes."""
     device = current_omni_platform.get_torch_device(0)
     values = (torch.arange(n * k).reshape(n, k) % 31 - 15).to(torch.bfloat16)
@@ -125,9 +126,26 @@ def test_native_fp8_outputs_and_runtime_match_legacy_processing(tmp_path, monkey
     try:
         model, catalog = loader.build_structure()
         original = model.part.weight
-        preflight = loader.preflight(catalog, None)
+        sharded = placement in ("weight", "weight_scale", "meta")
+        plan = QuantShardedPlan(("part.weight", "part.weight_scale")) if sharded else None
+        preflight = loader.preflight(catalog, plan)
         names = {entry.name for entry in preflight.expected_manifest.entries}
-        storage = Storage(preflight.expected_manifest, names if host else set())
+        storage = Storage(preflight.expected_manifest, names if placement != "resident" else set())
+        if sharded:
+            for entry in preflight.expected_manifest.entries:
+                if entry.name != f"part.{placement}":
+                    storage.views[entry.name] = torch.empty_strided(
+                        entry.shape, entry.stride, dtype=entry.dtype, device="meta"
+                    )
+        read = preflight.reader_state._read
+        reads = []
+
+        def observed(file, header, *args):
+            """Count real checkpoint reads for mixed and entirely meta shards."""
+            reads.append(header.name)
+            return read(file, header, *args)
+
+        monkeypatch.setattr(preflight.reader_state, "_read", observed)
         loader.write(model, storage, Transaction(storage))
         final = loader.finalize(model, storage)
         assert model.part.weight is original
@@ -139,13 +157,17 @@ def test_native_fp8_outputs_and_runtime_match_legacy_processing(tmp_path, monkey
                 and actual.shape == expected.shape
                 and actual.stride() == expected.stride()
             )
-            assert torch.equal(actual.detach().to(device).view(torch.uint8), expected.detach().view(torch.uint8))
+            if sharded and name != placement:
+                assert actual.is_meta
+            else:
+                assert torch.equal(actual.detach().to(device).view(torch.uint8), expected.detach().view(torch.uint8))
         assert model.part.processed_weight_dims == baseline.processed_weight_dims == (0, 1)
         assert model.part.input_scale is baseline.input_scale is None
         assert model.part._already_called_process_weights_after_loading
         assert model.part.quant_method.fp8_linear.logical_output_size == n
         assert final.live("part.weight")[0] is model.part.weight
-        assert set(storage.notes) == (names if host else set())
+        assert set(storage.notes) == (names if placement != "resident" else set())
+        assert reads == ([] if placement == "meta" else ["weight"])
     finally:
         loader.close()
         clear_process_weight_stack(owner=owner)

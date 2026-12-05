@@ -13,6 +13,7 @@ from torch.multiprocessing.reductions import StorageWeakRef
 from vllm.distributed import get_tp_group
 
 from tests.diffusion.weight_management.fakes import make_startup_context
+from tests.diffusion.weight_management.loader.test_quant import QuantShardedPlan
 from tests.diffusion.weight_management.loader.test_writer import Storage, Transaction
 from tests.helpers.distributed import collective_context, configure_cpu_collective_worker
 from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
@@ -81,7 +82,7 @@ class CollectivePipeline(nn.Module):
         declare_weights(self.part, sources=WeightSource(str(root), files=("model.safetensors",)))
 
 
-def collective_worker(rank, root, init_file, mismatch, queue):
+def collective_worker(rank, root, init_file, mode, queue):
     """Run the public Loader against actual TP groups in an isolated CPU process."""
     from vllm_omni.diffusion.distributed.parallel_state import (
         destroy_distributed_environment,
@@ -118,12 +119,16 @@ def collective_worker(rank, root, init_file, mismatch, queue):
     loader._construct = lambda: CollectivePipeline(root, events, refs)
     try:
         model, catalog = loader.build_structure()
-        preflight = loader.preflight(catalog, None)
+        sharded = mode.startswith("sharded")
+        names = tuple(f"part.{index}.{name}" for index in range(2) for name in ("weight", "weight_scale"))
+        preflight = loader.preflight(catalog, QuantShardedPlan(names) if sharded else None)
         storage = Storage(preflight.expected_manifest, {entry.name for entry in preflight.expected_manifest.entries})
         for entry in preflight.expected_manifest.entries:
             layer_index = int(entry.name.split(".")[1])
             produce = rank // 2 == layer_index
-            if mismatch and rank == 1 and layer_index == 0:
+            if sharded:
+                produce = produce and entry.name.endswith("weight_scale" if rank % 2 == 0 else "weight")
+            if mode in ("mismatch", "sharded_mismatch") and rank == 1 and layer_index == 0:
                 produce = False
             if not produce:
                 storage.views[entry.name] = torch.empty_strided(
@@ -143,7 +148,21 @@ def collective_worker(rank, root, init_file, mismatch, queue):
             queue.put((rank, {"error": str(error), "reads": reads}))
         else:
             assert all(reference.expired() for reference in refs)
-            scale = model.part[rank // 2].weight_scale.item()
+            if sharded:
+                loader.finalize(model, storage)
+                layer = model.part[rank // 2]
+                if rank % 2 == 0:
+                    assert layer.weight.is_meta
+                    assert layer.weight_scale.item() == (12 if rank < 2 else 32)
+                else:
+                    assert layer.weight_scale.is_meta
+                    values = torch.arange(1.0, 13.0) if rank < 2 else torch.arange(21.0, 33.0)
+                    expected = values.reshape(4, 3).chunk(2)[rank % 2] * 16 / (12 if rank < 2 else 32)
+                    assert torch.equal(layer.weight, expected.to(torch.int8).t())
+                assert layer.processed
+                scale = None
+            else:
+                scale = model.part[rank // 2].weight_scale.item()
             queue.put((rank, {"events": events, "reads": reads, "scale": scale, "tp": tuple(get_tp_group().ranks)}))
     except BaseException as error:
         queue.put((rank, {"unexpected": repr(error)}))
@@ -154,8 +173,8 @@ def collective_worker(rank, root, init_file, mismatch, queue):
         destroy_distributed_environment()
 
 
-@pytest.mark.parametrize("mismatch", [False, True])
-def test_collective_statistics_processing_order_and_meta_read_elision(tmp_path, mismatch):
+@pytest.mark.parametrize("mode", ["shared", "mismatch", "sharded", "sharded_mismatch"])
+def test_collective_statistics_processing_order_and_meta_read_elision(tmp_path, mode):
     """Parallel owners run complete TP tiles; mixed real/dummy statistics fail early."""
     save_file(
         {
@@ -167,7 +186,7 @@ def test_collective_statistics_processing_order_and_meta_read_elision(tmp_path, 
     context = collective_context("cpu")
     queue = context.Queue()
     workers = [
-        context.Process(target=collective_worker, args=(rank, str(tmp_path), str(tmp_path / "dist"), mismatch, queue))
+        context.Process(target=collective_worker, args=(rank, str(tmp_path), str(tmp_path / "dist"), mode, queue))
         for rank in range(4)
     ]
     try:
@@ -184,11 +203,11 @@ def test_collective_statistics_processing_order_and_meta_read_elision(tmp_path, 
                 worker.join(timeout=5)
     for rank, result in results.items():
         assert "unexpected" not in result, result
-        if mismatch and rank < 2:
+        if mode in ("mismatch", "sharded_mismatch") and rank < 2:
             assert "within the actual TP group" in result["error"]
             assert result["reads"] == []
         else:
             assert result["events"] == [("before", 0), ("after", 0), ("before", 1), ("after", 1)]
             assert result["reads"] == [f"{rank // 2}.weight"]
-            assert result["scale"] == (12 if rank < 2 else 32)
+            assert result["scale"] == (None if mode.startswith("sharded") else 12 if rank < 2 else 32)
             assert result["tp"] == ((0, 1) if rank < 2 else (2, 3))

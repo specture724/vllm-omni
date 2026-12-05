@@ -11,7 +11,13 @@ from torch import nn
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 
 from tests.diffusion.weight_management.fakes import make_startup_context
-from tests.diffusion.weight_management.loader.test_writer import Storage, Transaction
+from tests.diffusion.weight_management.loader.test_writer import (
+    ShardedComponentRequest,
+    ShardedHostRequest,
+    ShardedUnitRequest,
+    Storage,
+    Transaction,
+)
 from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.model_loader.construct import WeightSource, declare_weights
 from vllm_omni.diffusion.weight_management.components import ComponentDecl, declare_components
@@ -331,3 +337,113 @@ def test_loader_close_releases_quantized_module_references(quant_loader):
     del model
     gc.collect()
     assert reference() is None
+
+
+class QuantShardedPlan:
+    """Declare selected final outputs through the public host-request seam."""
+
+    def __init__(self, names):
+        """Retain canonical names without altering Loader's immutable preflight."""
+        self.names = tuple(names)
+
+    def host_request(self):
+        """Use the same structural request records as dense sharded writes."""
+        return ShardedHostRequest(
+            units=(ShardedUnitRequest("dit", "dit", "sharded", self.names),),
+            sharded={"dit": ShardedComponentRequest("dit", 1, 0, "thin")},
+        )
+
+
+@pytest.mark.parametrize("real_output", ["weight", "weight_scale", None])
+def test_sharded_quant_outputs_read_if_any_target_is_real(quant_loader, monkeypatch, real_output):
+    """Mixed shards preserve reference bytes and aliases; all-meta shards read nothing."""
+    construct = quant_loader._construct
+
+    def aliased():
+        """Retain a subclass and tie across quantization and sharded finalization."""
+        model = construct()
+        original = model.part.weight
+        model.part.weight = InferenceParameter(original, requires_grad=False)
+        model.part.weight.__dict__.update(original.__dict__)
+        model.part.weight.marker = "preserved"
+        model.part.alias = model.part.weight
+        return model
+
+    monkeypatch.setattr(quant_loader, "_construct", aliased)
+    model, catalog = quant_loader.build_structure()
+    original = model.part.weight
+    names = ("part.weight", "part.weight_scale")
+    preflight = quant_loader.preflight(catalog, QuantShardedPlan(names))
+    storage = Storage(preflight.expected_manifest, set(names))
+    for entry in preflight.expected_manifest.entries:
+        if entry.name != f"part.{real_output}":
+            storage.views[entry.name] = torch.empty_strided(entry.shape, entry.stride, dtype=entry.dtype, device="meta")
+    read = preflight.reader_state._read
+    reads = []
+
+    def observed(file, header, *args):
+        """Record actual checkpoint payload requests."""
+        reads.append(header.name)
+        return read(file, header, *args)
+
+    monkeypatch.setattr(preflight.reader_state, "_read", observed)
+    process = TinyMethod.process_weights_after_loading
+    processed = []
+
+    def once(method, layer):
+        """Observe processing without retaining transient preweights."""
+        processed.append(True)
+        return process(method, layer)
+
+    monkeypatch.setattr(TinyMethod, "process_weights_after_loading", once)
+    quant_loader.write(model, storage, Transaction(storage))
+    final = quant_loader.finalize(model, storage)
+    assert reads == ([] if real_output is None else ["weight"])
+    assert processed == [True]
+    assert model.part.processed and model.part.input_scale is None
+    assert model.part.weight is model.part.alias is original
+    assert type(original) is InferenceParameter and not original.requires_grad
+    assert original.marker == "preserved"
+    assert final.live("part.alias")[0] is original
+    expected = {
+        "weight": torch.tensor([[1, 4], [2, 5], [3, 6]], dtype=torch.int8),
+        "weight_scale": torch.tensor([2.0]),
+    }
+    for name, value in expected.items():
+        actual = getattr(model.part, name)
+        if name == real_output:
+            assert torch.equal(actual, value)
+        else:
+            assert actual.is_meta
+    assert set(storage.notes) == set(names) and len(storage.notes) == len(names)
+
+
+@pytest.mark.parametrize("planned", [(), ("part.weight",), ("part.weight_scale",)])
+def test_mixed_quant_outputs_require_complete_shard_plan(quant_loader, monkeypatch, planned):
+    """Local and partially planned mixed output groups fail before payload reads."""
+    model, catalog = quant_loader.build_structure()
+    plan = QuantShardedPlan(planned) if planned else None
+    preflight = quant_loader.preflight(catalog, plan)
+    names = {entry.name for entry in preflight.expected_manifest.entries}
+    storage = Storage(preflight.expected_manifest, names)
+    entry = next(entry for entry in preflight.expected_manifest.entries if entry.name == "part.weight_scale")
+    storage.views[entry.name] = torch.empty_strided(entry.shape, entry.stride, dtype=entry.dtype, device="meta")
+    monkeypatch.setattr(preflight.reader_state, "_read", lambda *_: pytest.fail("invalid group read payload"))
+    with pytest.raises(WriteError):
+        quant_loader.write(model, storage, Transaction(storage))
+    assert model.part.weight.is_meta and model.part.weight.shape == (2, 3)
+    assert "weight_scale" not in model.part._parameters
+    assert storage.notes == []
+
+
+def test_mixed_sharded_quant_outputs_require_all_host_targets(quant_loader, monkeypatch):
+    """A planned name cannot make an execution-device output a host shard."""
+    model, catalog = quant_loader.build_structure()
+    names = ("part.weight", "part.weight_scale")
+    preflight = quant_loader.preflight(catalog, QuantShardedPlan(names))
+    storage = Storage(preflight.expected_manifest, {"part.weight_scale"})
+    storage.views["part.weight_scale"] = torch.empty(1, device="meta")
+    monkeypatch.setattr(preflight.reader_state, "_read", lambda *_: pytest.fail("invalid group read payload"))
+    with pytest.raises(WriteError):
+        quant_loader.write(model, storage, Transaction(storage))
+    assert storage.notes == []

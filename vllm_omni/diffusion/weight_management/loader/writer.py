@@ -281,14 +281,21 @@ class NativeWriter:
             provenance = "out_of_range" if entry.name in self.preflight.sharded_names else "shared"
         self.bindings[entry.name] = _Binding(entry, target, host, _storage(target), provenance)
 
+    def _quant_producer(self, layer: QuantLayer) -> bool:
+        """Require real preweights for any real output, allowing mixed planned host shards."""
+        outputs = [self.bindings[layer.name(output.name)] for output in layer.spec.outputs]
+        producer = any(not binding.tensor.is_meta for binding in outputs)
+        if producer and any(binding.tensor.is_meta for binding in outputs):
+            if not all(binding.host and binding.entry.name in self.preflight.sharded_names for binding in outputs):
+                raise WriteError("quantization outputs require one producer or complete host shards", where=layer.path)
+        return producer
+
     def _wrap_quant_loaders(self, tracker: _WriteCoverage, coverage: dict[str, _Binding]) -> None:
         """Intercept original loaders without altering their TP or packed-slice arguments."""
         if self.quantization is None:
             return
         for layer in self.quantization.layers:
-            states = {self.bindings[layer.name(output.name)].tensor.is_meta for output in layer.spec.outputs}
-            if len(states) != 1:
-                raise WriteError("quantization outputs require one producer", where=layer.path)
+            self._quant_producer(layer)
             for name, parameter in layer.parameters.items():
                 self._quant_slots.append((layer.module, name, parameter))
                 backup = _parameter_like(parameter, torch.empty_like(parameter, device="meta"))
@@ -356,9 +363,7 @@ class NativeWriter:
         ranks = tuple(world.ranks.index(rank) for rank in group.ranks)
         if self.ctx.rank not in ranks or ranks[group.rank_in_group] != self.ctx.rank:
             raise WriteError("quantization TP group does not match replica rank coordinates")
-        vector = tuple(
-            (layer.path, not self.bindings[layer.name(layer.spec.outputs[0].name)].tensor.is_meta) for layer in layers
-        )
+        vector = tuple((layer.path, self._quant_producer(layer)) for layer in layers)
         gathered: list[object] = [None] * group.world_size
         torch.distributed.all_gather_object(gathered, (ranks, vector), group=group.cpu_group)
         if any(value != (ranks, vector) for value in gathered):
@@ -366,7 +371,7 @@ class NativeWriter:
 
     def _start_quant_layer(self, layer: QuantLayer, tracker: _WriteCoverage, coverage: dict[str, _Binding]) -> None:
         """Materialize one layer outside permanent pools, retaining meta on nonproducers."""
-        meta = all(self.bindings[layer.name(output.name)].tensor.is_meta for output in layer.spec.outputs)
+        meta = not self._quant_producer(layer)
         inputs = {}
         for name, parameter in layer.parameters.items():
             target = torch.empty_like(parameter, device="meta" if meta else self.ctx.device)
@@ -392,7 +397,7 @@ class NativeWriter:
 
     def _finish_quant_layer(self, layer: QuantLayer, tracker: _WriteCoverage, coverage: dict[str, _Binding]) -> None:
         """Run the real method, copy validated final bytes, and discard layer temporaries."""
-        meta = all(self.bindings[layer.name(output.name)].tensor.is_meta for output in layer.spec.outputs)
+        meta = not self._quant_producer(layer)
         for name in layer.spec.inputs:
             coverage.pop(f"preweight:{layer.name(name)}")
         tracker.refresh()

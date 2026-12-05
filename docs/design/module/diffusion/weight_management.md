@@ -355,7 +355,14 @@ Host scheduling selects complete TP cohorts, and Loader independently checks
 producer flags and processing order on the actual TP CPU group before reading
 payloads. Mixed local-host/independent output groups fail preflight. Crossed
 independent elections that leave no complete producing TP cohort fail closed;
-cohort election and thin AllGather quantization need further integration.
+cohort election needs further integration. Planned sharded output groups may
+mix real and meta host targets across dtype groups. A layer with any real output
+reads its actual preweights and processes once, copying each result only into
+its own target. Entirely meta sharded groups retain no-read dummy processing.
+Every output in a mixed group must be a planned host shard; partial plans and
+mixed local shared groups fail before payload reads. Actual TP groups compare
+the same any-real producer flags, without promoting entirely meta peers.
+Runtime AllGather and full H3 sharded inference need further integration.
 
 `TransientNeed.quant_layer_bytes` describes preweights only. The native method
 also allocates FP8 output and possible padded output while preweights are live;
