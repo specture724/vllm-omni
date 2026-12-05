@@ -26,7 +26,7 @@ from .protocol import (
     receive_packet,
     send_packet,
 )
-from .share import SharePlan, resolve_roles
+from .share import SharePlan, data_endpoint, resolve_roles
 from .sysapi import REQUIRED_SEALS, HostMapping, SysApi
 
 if TYPE_CHECKING:
@@ -135,7 +135,7 @@ class CompositeHostStorage:
         connection = forksafe.create_socket()
         self._resources.connection = connection
         connection.settimeout(COMPLETION_TIMEOUT_SECONDS)
-        connection.connect(self._set.socket_name)
+        connection.connect(data_endpoint(self._set, self._writer.owner_startup_id))
         pid, _, _ = peer_credentials(connection, expected_pid=self._writer.writer_pid)
         send_packet(
             connection,
@@ -148,6 +148,8 @@ class CompositeHostStorage:
                 stage_id=self._topology.stage_id,
                 rank=self._ctx.rank,
                 access=access,
+                component_digest=self._writer.component_digest,
+                owner_startup_id=self._writer.owner_startup_id,
             ),
         )
         packet = receive_packet(connection)
@@ -156,6 +158,8 @@ class CompositeHostStorage:
         if (
             status["type"] != "STATUS"
             or status["writer_pid"] != pid
+            or status["component_digest"] != self._writer.component_digest
+            or status["owner_startup_id"] != self._writer.owner_startup_id
             or status["writer_stage_id"] != self._writer.writer_stage_id
             or (access == "producer" and status["writer_rank"] != self._set.representative)
             or status["total_bytes"] != self._layout.demand().local_bytes

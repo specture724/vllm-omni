@@ -26,6 +26,8 @@ _MESSAGE_FIELDS = {
         "stage_id": int,
         "rank": int,
         "access": str,
+        "component_digest": str,
+        "owner_startup_id": str,
     },
     "STATUS": {
         "writer_pid": int,
@@ -35,6 +37,20 @@ _MESSAGE_FIELDS = {
         "bytes_remaining": int,
         "total_bytes": int,
         "file_count": int,
+        "component_digest": str,
+        "owner_startup_id": str,
+    },
+    "COHORT_HELLO": {
+        "deployment_id": str,
+        "component_digest": str,
+        "pid": int,
+        "startup_id": str,
+    },
+    "COHORT_STATUS": {
+        "deployment_id": str,
+        "component_digest": str,
+        "writer_pid": int,
+        "owner_startup_id": str,
     },
     "HANDOFF": {"final_digest": str, "seq": int, "count": int, "files": list},
     "GRANT": {"rank": int, "group_digest": str, "seq": int, "count": int, "files": list},
@@ -87,6 +103,21 @@ def _validate(message: object) -> dict[str, object]:
         raise ProtocolError("negative message field")
     if kind == "HELLO" and (result["access"] not in ("waiter", "producer") or result["pid"] == 0):
         raise ProtocolError("invalid HELLO identity or access")
+    identities = ("component_digest", "owner_startup_id") if kind in ("HELLO", "STATUS") else ()
+    if kind in ("COHORT_HELLO", "COHORT_STATUS"):
+        identities = (
+            "deployment_id",
+            "component_digest",
+            "startup_id" if kind == "COHORT_HELLO" else "owner_startup_id",
+        )
+    for key in identities:
+        value = cast(str, result[key])
+        if not value and kind in ("HELLO", "STATUS"):
+            continue
+        if len(value) != 32 or any(char not in "0123456789abcdef" for char in value):
+            raise ProtocolError("invalid cohort identity")
+    if kind in ("HELLO", "STATUS") and bool(result["component_digest"]) != bool(result["owner_startup_id"]):
+        raise ProtocolError("incomplete cohort identity")
     if kind in ("HANDOFF", "GRANT"):
         files = result["files"]
         assert isinstance(files, list)
@@ -121,6 +152,8 @@ def encode_message(message: Mapping[str, object]) -> bytes:
 
 def make_packet(kind: str, **fields: object) -> Packet:
     """Construct a message using the sole supported protocol version."""
+    if kind in ("HELLO", "STATUS"):
+        fields = {"component_digest": "", "owner_startup_id": "", **fields}
     message = {"type": kind, "protocol": HWM_PROTOCOL_VERSION, **fields}
     encode_message(message)
     return Packet(message)

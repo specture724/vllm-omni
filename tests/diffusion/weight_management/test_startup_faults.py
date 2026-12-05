@@ -26,6 +26,7 @@ PRE_WRITE_POINTS = {
     "preflight",
     "point1_fingerprints",
     "confirm",
+    "point1_cohorts",
     "point1_elections",
     "admit",
     "allocate",
@@ -36,7 +37,25 @@ PRE_WRITE_POINTS = {
 
 
 @pytest.mark.parametrize("point", sorted(STEP_ERROR_TYPES))
-def test_fault_at_every_startup_step_cleans_up_once(point):
+def test_fault_at_every_startup_step_cleans_up_once(point, monkeypatch):
+    if point == "point1_cohorts":
+        from dataclasses import replace
+
+        from tests.diffusion.weight_management.fakes import FakeLoader
+        from vllm_omni.diffusion.weight_management.loader import WriteGroup
+
+        preflight = FakeLoader.preflight
+
+        def declared(loader, catalog, plan):
+            result = preflight(loader, catalog, plan)
+            return replace(
+                result,
+                expected_manifest=replace(
+                    result.expected_manifest, write_groups=(WriteGroup("opaque", ("0.weight",), "tp"),)
+                ),
+            )
+
+        monkeypatch.setattr(FakeLoader, "preflight", declared)
     factory = FakeStackFactory()
     ctx = make_startup_context(stage_id=1)
     expected_type = STEP_ERROR_TYPES[point]
@@ -55,7 +74,8 @@ def test_fault_at_every_startup_step_cleans_up_once(point):
     if factory.loader is not None:
         assert factory.loader.close_count == 1
 
-    if point in ("point1_elections", "admit", "allocate"):
+    # Ownership cleanup: whoever owned resources at failure closed exactly once.
+    if point in ("point1_cohorts", "point1_elections", "admit", "allocate"):
         assert factory.hwm is not None and factory.hwm.election is not None
         assert factory.hwm.election.close_count == 1
     elif point == "prepare":

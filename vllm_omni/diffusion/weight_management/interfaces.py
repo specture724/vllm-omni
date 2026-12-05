@@ -107,6 +107,7 @@ class Topology:
     world_size: int
     records: tuple[LocalRecord, ...]  # ordered by rank, length == world_size
     coordinates: tuple[RankCoordinates, ...]  # ordered by rank, length == world_size
+    replica_startup_id: str = ""
 
 
 @dataclass(frozen=True)

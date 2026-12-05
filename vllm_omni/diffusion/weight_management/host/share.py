@@ -7,10 +7,12 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal
 
 from ..errors import LifecycleError, PreflightError
+from .coupling import CohortPlan, close_and_couple, input_dependencies
+from .coupling import digest as identity_digest
 from .record import LocalKey
 
 if TYPE_CHECKING:
@@ -41,6 +43,8 @@ class SharePlan:
     sets: tuple[ShareSet, ...]
     set_index: tuple[int | None, ...]
     private_reasons: tuple[str | None, ...]
+    startup_id: str = ""
+    cohorts: tuple[CohortPlan, ...] = ()
 
     def set_for(self, rank: int) -> ShareSet | None:
         """Return a rank's sharing set; reject negative and out-of-range ranks."""
@@ -55,9 +59,11 @@ def _is_digest(value: str) -> bool:
     return len(value) == 32 and all(char in "0123456789abcdef" for char in value)
 
 
-def sharing_fingerprint(key: LocalKey, fingerprint: RankFingerprints) -> str:
+def sharing_fingerprint(key: LocalKey, fingerprint: RankFingerprints, dependencies: tuple[str, ...] = ()) -> str:
     """Hash complete content/layout and kernel identities without deployment ID."""
     value = [1, key.canonical(), sorted(fingerprint.content_identities.items()), fingerprint.plan_fingerprint]
+    if dependencies:
+        value.append(dependencies)
     raw = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
     return hashlib.blake2b(raw, digest_size=16).hexdigest()
 
@@ -72,6 +78,7 @@ def build_share_plan(topology: Topology, fingerprints: Fingerprints) -> SharePla
     grouped: dict[str, list[int]] = {}
     reasons: list[str | None] = [None] * topology.world_size
     indices: list[int | None] = [None] * topology.world_size
+    dependencies = input_dependencies(topology, fingerprints)
     for record, fingerprint in zip(topology.records, fingerprints):
         if not fingerprint.plan_fingerprint:
             continue
@@ -80,7 +87,7 @@ def build_share_plan(topology: Topology, fingerprints: Fingerprints) -> SharePla
         elif not _is_digest(fingerprint.plan_fingerprint):
             reasons[record.rank] = "host layout is not shareable"
         else:
-            digest = sharing_fingerprint(record.local_key, fingerprint)
+            digest = sharing_fingerprint(record.local_key, fingerprint, dependencies[record.rank])
             grouped.setdefault(digest, []).append(record.rank)
     sets: list[ShareSet] = []
     for digest, members in sorted(grouped.items(), key=lambda item: item[1][0]):
@@ -91,13 +98,64 @@ def build_share_plan(topology: Topology, fingerprints: Fingerprints) -> SharePla
             indices[rank] = len(sets)
         name = b"\0vllm-omni-hwm/" + topology.deployment_id.encode() + b"/" + digest.encode()
         sets.append(ShareSet(digest, name, topology.records[members[0]].machine, tuple(members), members[0]))
-    return SharePlan(topology.deployment_id, topology.deployment_scoped, tuple(sets), tuple(indices), tuple(reasons))
+    removed, cohorts = close_and_couple(topology, fingerprints, sets)
+    eligible: list[ShareSet] = []
+    for item in sets:
+        if item.share_fingerprint in removed:
+            for rank in item.members:
+                indices[rank] = None
+                reasons[rank] = removed[item.share_fingerprint]
+        else:
+            for rank in item.members:
+                indices[rank] = len(eligible)
+            eligible.append(item)
+    contracts = {fingerprint: cohort.digest for cohort in cohorts for fingerprint in cohort.share_fingerprints}
+    folded: dict[str, str] = {}
+    for index, item in enumerate(eligible):
+        contract = contracts.get(item.share_fingerprint)
+        if contract is not None:
+            sharing_digest = identity_digest((item.share_fingerprint, contract))
+            folded[item.share_fingerprint] = sharing_digest
+            name = b"\0vllm-omni-hwm/" + topology.deployment_id.encode() + b"/" + sharing_digest.encode()
+            eligible[index] = replace(item, share_fingerprint=sharing_digest, socket_name=name)
+    cohorts = tuple(
+        replace(cohort, share_fingerprints=tuple(folded[value] for value in cohort.share_fingerprints))
+        for cohort in cohorts
+    )
+    return SharePlan(
+        topology.deployment_id,
+        topology.deployment_scoped,
+        tuple(eligible),
+        tuple(indices),
+        tuple(reasons),
+        topology.replica_startup_id,
+        cohorts,
+    )
+
+
+def data_endpoint(share_set: ShareSet, owner_startup_id: str) -> bytes:
+    """Address one selected epoch without letting stale listeners block rebuilding."""
+    if not owner_startup_id:
+        return share_set.socket_name
+    return b"\0vllm-omni-hwm-data/" + identity_digest((share_set.socket_name.hex(), owner_startup_id)).encode()
 
 
 def resolve_roles(plan: SharePlan, records: Sequence[ElectionRecord]) -> tuple[LocalRole, ...]:
     """Assign contributions only to members of this replica's elected writer."""
     if tuple(record.rank for record in records) != tuple(range(len(plan.set_index))):
         raise LifecycleError("host elections must cover replica ranks in order")
+    for cohort in plan.cohorts:
+        representatives = [
+            records[item.representative] for item in plan.sets if item.share_fingerprint in cohort.share_fingerprints
+        ]
+        owners = {record.owner_startup_id for record in representatives}
+        if len(owners) != 1 or not all(
+            record.component_digest == cohort.digest
+            and _is_digest(record.owner_startup_id)
+            and record.outcome == ("writer" if record.owner_startup_id == plan.startup_id else "remote")
+            for record in representatives
+        ):
+            raise LifecycleError("coupled election violates the confirmed cohort owner")
     roles: list[LocalRole] = ["private" if record.demand.local_bytes else "none" for record in records]
     for share_set in plan.sets:
         representative = records[share_set.representative]

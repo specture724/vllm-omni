@@ -13,12 +13,14 @@ import socket
 import threading
 import time
 from collections import deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal, cast
 
 from ..errors import FinalizeError, LifecycleError
 from . import forksafe
+from .cohort import CohortAnchor, CohortClaim, confirmed_claims
+from .coupling import CohortPlan
 from .layout import HostDemand
 from .protocol import (
     HandoffReceiver,
@@ -33,13 +35,15 @@ from .protocol import (
     send_packet,
 )
 from .share import SharePlan as SharePlan
-from .share import ShareSet
+from .share import ShareSet, data_endpoint
 from .sysapi import F_GET_SEALS, REQUIRED_SEALS
 
 if TYPE_CHECKING:
     from ..startup import FaultPlan
 
 logger = logging.getLogger(__name__)
+
+ELECTION_TIMEOUT_SECONDS = 30.0
 
 
 @dataclass(frozen=True)
@@ -56,6 +60,8 @@ class ElectionRecord:
     available_bytes: int | None
     demand: HostDemand
     reason: str | None
+    component_digest: str = ""
+    owner_startup_id: str = ""
 
 
 @dataclass
@@ -65,9 +71,13 @@ class ElectionResources:
     listener: WriterListener | None = None
     connection: socket.socket | None = None
     handoff: HandoffReceiver | None = None
+    anchor: CohortAnchor | None = None
 
     def close(self) -> None:
         """Release all locally held resources without a collective."""
+        if self.anchor is not None:
+            self.anchor.close()
+            self.anchor = None
         if self.listener is not None:
             self.listener.close()
             self.listener = None
@@ -83,11 +93,21 @@ class Election:
     """Own resources before allocation and transfer them once on success."""
 
     def __init__(
-        self, record: ElectionRecord, share_set: ShareSet | None = None, resources: ElectionResources | None = None
+        self,
+        record: ElectionRecord,
+        share_set: ShareSet | None = None,
+        resources: ElectionResources | None = None,
+        *,
+        cohort_plans: tuple[CohortPlan, ...] = (),
+        claims: tuple[CohortClaim, ...] = (),
+        finish: Callable[[Mapping[str, CohortClaim]], Election] | None = None,
     ) -> None:
         """Retain the immutable admission record and optional resource owner."""
         self._pid = os.getpid()
         self._record = record
+        self._cohort_plans = cohort_plans
+        self._claims = claims
+        self._finish = finish
         self.outcome = record.outcome
         self.share_set = share_set
         self._resources: ElectionResources | None = resources if resources is not None else ElectionResources()
@@ -102,14 +122,36 @@ class Election:
                 record.reason,
             )
 
+    def cohort_record(self) -> tuple[CohortClaim, ...]:
+        """Return only this rank's kernel-authenticated component anchor claims."""
+        return self._claims
+
+    def complete(self, records: Sequence[tuple[CohortClaim, ...]]) -> None:
+        """Fix perSet ownership after propagating all component claims replica-wide."""
+        if self._pid != os.getpid() or self._closed or self._resources is None:
+            raise LifecycleError("cannot complete a closed or transferred election")
+        claims = confirmed_claims(self._cohort_plans, records)
+        if self._finish is not None:
+            completed = self._finish(claims)
+            resources = completed.take_resources()
+            resources.anchor = self._resources.anchor
+            self._resources.anchor = None
+            self._resources.close()
+            self._resources = resources
+            self._record = completed.record()
+            self.outcome = self._record.outcome
+            self._finish = None
+
     def record(self) -> ElectionRecord:
         """Return the original demand snapshot without another system read."""
+        if self._finish is not None:
+            raise LifecycleError("coupled election requires confirmed anchor claims")
         return self._record
 
     def take_resources(self) -> ElectionResources:
         """Move resource ownership after successful allocation, exactly once."""
-        if self._pid != os.getpid() or self._closed or self._resources is None:
-            raise LifecycleError("election resources already closed or transferred")
+        if self._pid != os.getpid() or self._closed or self._resources is None or self._finish is not None:
+            raise LifecycleError("election resources already closed or transferred, or awaiting cohort completion")
         resources = self._resources
         self._resources = None
         return resources
@@ -154,6 +196,8 @@ class WriterListener:
         file_count: int,
         member_pids: Mapping[int, int],
         faults: FaultPlan | None = None,
+        component_digest: str = "",
+        owner_startup_id: str = "",
     ) -> None:
         """Take the bound socket and start the daemon that owns its socket I/O."""
         self._faults = faults
@@ -161,6 +205,8 @@ class WriterListener:
         self._set = share_set
         self._deployment_id = deployment_id
         self._expected_digest = expected_digest
+        self._component_digest = component_digest
+        self._owner_startup_id = owner_startup_id
         self._rank = rank
         self._stage_id = stage_id
         self._pid = os.getpid()
@@ -336,6 +382,8 @@ class WriterListener:
             or message["deployment_id"] != self._deployment_id
             or message["share_fingerprint"] != self._set.share_fingerprint
             or message["expected_digest"] != self._expected_digest
+            or message["component_digest"] != self._component_digest
+            or message["owner_startup_id"] != self._owner_startup_id
         ):
             close_fds(packet.fds)
             raise ProtocolError("HELLO identity mismatch")
@@ -368,6 +416,8 @@ class WriterListener:
                 bytes_remaining=0 if self._sealed is not None else remaining,
                 total_bytes=self._total_bytes,
                 file_count=self._file_count,
+                component_digest=self._component_digest,
+                owner_startup_id=self._owner_startup_id,
             )
         )
         if client.access == "producer" and client.rank in self._grants:
@@ -507,12 +557,15 @@ def _connect_remote(
     stage_id: int,
     demand: HostDemand,
     file_count: int,
+    component_digest: str = "",
+    owner_startup_id: str = "",
+    timeout: float = 30.0,
 ) -> tuple[ElectionResources, Mapping[str, object]]:
     """Connect to an occupied name and authenticate STATUS before adopting it."""
     connection = forksafe.create_socket()
     resources = ElectionResources(connection=connection)
     try:
-        connection.settimeout(30)
+        connection.settimeout(timeout)
         connection.connect(share_set.socket_name)
         pid, _, _ = peer_credentials(connection)
         send_packet(
@@ -526,6 +579,8 @@ def _connect_remote(
                 stage_id=stage_id,
                 rank=rank,
                 access="waiter",
+                component_digest=component_digest,
+                owner_startup_id=owner_startup_id,
             ),
         )
         packet = receive_packet(connection)
@@ -533,6 +588,8 @@ def _connect_remote(
         if (
             message["type"] != "STATUS"
             or message["writer_pid"] != pid
+            or message["component_digest"] != component_digest
+            or message["owner_startup_id"] != owner_startup_id
             or message["file_count"] != file_count
             or message["total_bytes"] != demand.local_bytes
             or cast(int, message["bytes_remaining"]) > demand.local_bytes
@@ -563,26 +620,82 @@ def elect_shared(
     file_count: int,
     member_pids: Mapping[int, int],
     faults: FaultPlan | None = None,
+    component_digest: str = "",
+    owner_startup_id: str = "",
+    owner: bool | None = None,
+    cohort_plans: tuple[CohortPlan, ...] = (),
 ) -> Election:
     """Bind atomically as representative or adopt a credential-verified external writer."""
+    if owner_startup_id:
+        share_set = replace(share_set, socket_name=data_endpoint(share_set, owner_startup_id))
     record = ElectionRecord(
-        rank, "none", share_set.share_fingerprint, None, None, None, None, available_bytes, demand, None
+        rank,
+        "none",
+        share_set.share_fingerprint,
+        None,
+        None,
+        None,
+        None,
+        available_bytes,
+        demand,
+        None,
+        component_digest,
+        owner_startup_id,
     )
     if rank != share_set.representative:
-        return Election(record, share_set)
+        return Election(record, share_set, cohort_plans=cohort_plans)
+    if owner is False:
+        deadline = time.monotonic() + ELECTION_TIMEOUT_SECONDS
+        while True:
+            try:
+                resources, status = _connect_remote(
+                    share_set,
+                    deployment_id=deployment_id,
+                    expected_digest=expected_digest,
+                    rank=rank,
+                    stage_id=stage_id,
+                    demand=demand,
+                    file_count=file_count,
+                    component_digest=component_digest,
+                    owner_startup_id=owner_startup_id,
+                    timeout=max(0.001, deadline - time.monotonic()),
+                )
+                return Election(
+                    replace(
+                        record,
+                        outcome="remote",
+                        writer_pid=cast(int, status["writer_pid"]),
+                        writer_stage_id=cast(int, status["writer_stage_id"]),
+                        remote_sealed=cast(bool, status["sealed"]),
+                        remote_bytes_remaining=cast(int, status["bytes_remaining"]),
+                    ),
+                    share_set,
+                    resources,
+                    cohort_plans=cohort_plans,
+                )
+            except OSError as error:
+                if error.errno not in (errno.ECONNREFUSED, errno.EAGAIN, errno.ENOENT) or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.01)
     for attempt in range(20):
         try:
             bound = forksafe.create_socket()
         except OSError as error:
-            return Election(replace(record, outcome="private", reason=str(error)), share_set)
+            if owner is not None:
+                raise
+            return Election(replace(record, outcome="private", reason=str(error)), share_set, cohort_plans=cohort_plans)
         try:
             if faults is not None:
                 faults.hit("hwm_elect_bind", rank)
             bound.bind(share_set.socket_name)
         except OSError as error:
             forksafe.close_resource(bound)
+            if owner is not None:
+                raise ProtocolError("selected cohort owner cannot bind its sharing set") from error
             if error.errno != errno.EADDRINUSE:
-                return Election(replace(record, outcome="private", reason=str(error)), share_set)
+                return Election(
+                    replace(record, outcome="private", reason=str(error)), share_set, cohort_plans=cohort_plans
+                )
         except BaseException:
             forksafe.close_resource(bound)
             raise
@@ -600,10 +713,16 @@ def elect_shared(
                     file_count=file_count,
                     member_pids=member_pids,
                     faults=faults,
+                    component_digest=component_digest,
+                    owner_startup_id=owner_startup_id,
                 )
             except OSError as error:
                 forksafe.close_resource(bound)
-                return Election(replace(record, outcome="private", reason=str(error)), share_set)
+                if owner is not None:
+                    raise
+                return Election(
+                    replace(record, outcome="private", reason=str(error)), share_set, cohort_plans=cohort_plans
+                )
             except BaseException:
                 forksafe.close_resource(bound)
                 raise
@@ -611,6 +730,7 @@ def elect_shared(
                 replace(record, outcome="writer", writer_pid=os.getpid(), writer_stage_id=stage_id),
                 share_set,
                 ElectionResources(listener=listener),
+                cohort_plans=cohort_plans,
             )
         try:
             resources, status = _connect_remote(
@@ -633,10 +753,11 @@ def elect_shared(
                 ),
                 share_set,
                 resources,
+                cohort_plans=cohort_plans,
             )
         except (OSError, ProtocolError) as error:
             if isinstance(error, OSError) and error.errno in (errno.ECONNREFUSED, errno.EAGAIN) and attempt < 19:
                 time.sleep(0.05)
                 continue
-            return Election(replace(record, outcome="private", reason=str(error)), share_set)
+            return Election(replace(record, outcome="private", reason=str(error)), share_set, cohort_plans=cohort_plans)
     raise AssertionError("bounded election retry exhausted without a decision")

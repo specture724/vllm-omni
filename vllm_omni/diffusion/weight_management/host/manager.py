@@ -6,13 +6,15 @@ from __future__ import annotations
 
 import secrets
 import sys
+from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
 from ..errors import ConfigError, LifecycleError, StackUnavailableError
 from . import forksafe
 from .admission import admit
 from .assignment import assign_collective_groups
-from .election import Election, ElectionRecord, SharePlan, elect_shared
+from .cohort import CohortClaim, elect_anchor
+from .election import Election, ElectionRecord, ElectionResources, SharePlan, elect_shared
 from .layout import HostLayout, build_layout
 from .local_storage import PrivateHostStorage
 from .record import LocalRecord, read_local_record
@@ -95,21 +97,62 @@ class HostWeightManagerImpl:
             raise LifecycleError("host election already created")
         if share_plan is not self._share_plan or self._topology is None:
             raise LifecycleError("host election requires its confirmed sharing plan")
+        topology = self._topology
         local = self.local_record()
         shared = share_plan.set_for(self._ctx.rank)
         if shared is not None:
-            self._election = elect_shared(
-                shared,
-                deployment_id=share_plan.deployment_id,
-                expected_digest=self._expected_digest,
-                rank=self._ctx.rank,
-                stage_id=self._topology.stage_id,
-                demand=layout.demand(),
-                available_bytes=local.available_bytes,
-                file_count=len(layout.local_files),
-                member_pids={record.rank: record.pid for record in self._topology.records},
-                faults=self._ctx.faults,
+            cohort = next(
+                (item for item in share_plan.cohorts if shared.share_fingerprint in item.share_fingerprints), None
             )
+
+            def finish(claims: Mapping[str, CohortClaim]) -> Election:
+                """Complete this set only in the startup selected by its common anchor."""
+                claim = None if cohort is None else claims[cohort.digest]
+                return elect_shared(
+                    shared,
+                    deployment_id=share_plan.deployment_id,
+                    expected_digest=self._expected_digest,
+                    rank=self._ctx.rank,
+                    stage_id=topology.stage_id,
+                    demand=layout.demand(),
+                    available_bytes=local.available_bytes,
+                    file_count=len(layout.local_files),
+                    member_pids={record.rank: record.pid for record in topology.records},
+                    component_digest="" if claim is None else claim.component_digest,
+                    owner_startup_id="" if claim is None else claim.owner_startup_id,
+                    owner=None if claim is None else claim.owner_startup_id == share_plan.startup_id,
+                    cohort_plans=share_plan.cohorts,
+                    faults=self._ctx.faults,
+                )
+
+            if cohort is None:
+                self._election = finish({})
+            else:
+                resources = ElectionResources()
+                claims: tuple[CohortClaim, ...] = ()
+                if self._ctx.rank == cohort.anchor_rank:
+                    resources.anchor = elect_anchor(cohort, share_plan.deployment_id, share_plan.startup_id)
+                    claims = (resources.anchor.claim,)
+                record = ElectionRecord(
+                    self._ctx.rank,
+                    "none",
+                    shared.share_fingerprint,
+                    None,
+                    None,
+                    None,
+                    None,
+                    local.available_bytes,
+                    layout.demand(),
+                    None,
+                )
+                self._election = Election(
+                    record,
+                    shared,
+                    resources,
+                    cohort_plans=share_plan.cohorts,
+                    claims=claims,
+                    finish=finish,
+                )
             return self._election
         has_local = bool(layout.local_files)
         record = ElectionRecord(
@@ -124,7 +167,7 @@ class HostWeightManagerImpl:
             layout.demand(),
             share_plan.private_reasons[self._ctx.rank],
         )
-        self._election = Election(record)
+        self._election = Election(record, cohort_plans=share_plan.cohorts)
         return self._election
 
     def allocate(self, layout: HostLayout, share_plan: SharePlan, elections: Elections) -> HostStorage:
@@ -140,7 +183,6 @@ class HostWeightManagerImpl:
         owners = assign_groups(self._groups, shared.members) if shared is not None else {}
         assert self._fingerprints is not None
         if any(group.collective == "tp" for fingerprint in self._fingerprints for group in fingerprint.write_groups):
-            # shortcut: crossed TP elections fail closed; add coupled election before concurrent TP quantized startup.
             selected = assign_collective_groups(self._topology, share_plan, elections.records, self._fingerprints)
             local_names = frozenset(name for group in self._groups for name in group)
             for group in self._fingerprints[self._ctx.rank].write_groups:

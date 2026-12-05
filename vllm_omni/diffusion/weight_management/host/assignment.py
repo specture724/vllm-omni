@@ -86,25 +86,14 @@ def select_collective_producers(
     return tuple(sorted(rank for index in selected for rank in tiles[index]))
 
 
-def assign_collective_groups(
-    topology: Topology,
-    share_plan: SharePlan,
-    records: Sequence[ElectionRecord],
-    fingerprints: Fingerprints,
-) -> dict[str, tuple[int, ...]]:
-    """Resolve declared TP groups from confirmed presence, placement and elections.
-
-    TP cohorts use the independent sp/pp/cfg/dp coordinates of the established
-    RankGenerator. EP and FS may overlap TP, so they do not split its cohorts.
-    Return selected replica ranks per collective group, before host allocation.
-    """
-    from vllm_omni.diffusion.weight_management.host.share import resolve_roles
-
+def collective_groups(
+    topology: Topology, fingerprints: Fingerprints
+) -> tuple[tuple[str, WriteGroup, tuple[tuple[int, ...], ...]], ...]:
+    """Validate declared TP groups and return their complete independent tiles."""
     if len(topology.coordinates) != topology.world_size or tuple(fp.rank for fp in fingerprints) != tuple(
         range(topology.world_size)
     ):
         raise PreflightError("collective assignment requires complete confirmed rank metadata")
-    roles = resolve_roles(share_plan, records)
     tiles_by_axes: dict[tuple[ParallelCoordinate, ...], list[int]] = {}
     for rank, coordinate in enumerate(topology.coordinates):
         axes = (coordinate.sp, coordinate.pp, coordinate.cfg, coordinate.dp)
@@ -123,8 +112,8 @@ def assign_collective_groups(
                 raise PreflightError("duplicate confirmed write group", where=group.key)
             keys.add(group.key)
             declared.setdefault(group.key, {})[fingerprint.rank] = group
-    result: dict[str, tuple[int, ...]] = {}
-    for rotation, (key, groups) in enumerate(sorted(declared.items())):
+    result = []
+    for key, groups in sorted(declared.items()):
         if not any(group.collective == "tp" for group in groups.values()):
             continue
         exemplar = next(iter(groups.values()))
@@ -134,6 +123,29 @@ def assign_collective_groups(
         active_cohorts = tuple(cohort for cohort in cohorts if participants.intersection(cohort))
         if any(not set(cohort) <= participants for cohort in active_cohorts):
             raise PreflightError("collective write group is absent on part of a TP cohort", where=key)
+        result.append((key, exemplar, active_cohorts))
+    return tuple(result)
+
+
+def assign_collective_groups(
+    topology: Topology,
+    share_plan: SharePlan,
+    records: Sequence[ElectionRecord],
+    fingerprints: Fingerprints,
+) -> dict[str, tuple[int, ...]]:
+    """Resolve declared TP groups from confirmed presence, placement and elections.
+
+    TP cohorts use the independent sp/pp/cfg/dp coordinates of the established
+    RankGenerator. EP and FS may overlap TP, so they do not split its cohorts.
+    Return selected replica ranks per collective group, before host allocation.
+    """
+    from vllm_omni.diffusion.weight_management.host.share import resolve_roles
+
+    roles = resolve_roles(share_plan, records)
+    result: dict[str, tuple[int, ...]] = {}
+    for rotation, (key, exemplar, active_cohorts) in enumerate(collective_groups(topology, fingerprints)):
+        participants = frozenset(rank for cohort in active_cohorts for rank in cohort)
+        groups = {rank: exemplar for rank in participants}
         local: set[int] = set()
         for rank, group in groups.items():
             selected = set(group.tensors).intersection(fingerprints[rank].local_host_tensors)

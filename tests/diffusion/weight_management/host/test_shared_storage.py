@@ -18,7 +18,7 @@ from torch import nn
 
 from tests.diffusion.weight_management.fakes import make_startup_context
 from tests.diffusion.weight_management.host.test_layout import Entry, request
-from vllm_omni.diffusion.weight_management.errors import AllocationError, FinalizeError, LifecycleError, PreflightError
+from vllm_omni.diffusion.weight_management.errors import AllocationError, FinalizeError, LifecycleError
 from vllm_omni.diffusion.weight_management.host import HostWeightManagerImpl
 from vllm_omni.diffusion.weight_management.host.record import LocalKey, LocalRecord
 from vllm_omni.diffusion.weight_management.host.sysapi import F_GET_SEALS, REQUIRED_SEALS, SysApi
@@ -491,7 +491,13 @@ def test_manager_checks_collective_elections_before_any_memfd_allocation(mode):
         RankCoordinates(ParallelCoordinate(2, rank), one, one, one, one, one, one, None, None) for rank in range(2)
     )
     topology = Topology(
-        secrets.token_hex(16), True, 0, 2, (record, replace(record, rank=1, pid=record.pid + 1)), coordinates
+        secrets.token_hex(16),
+        True,
+        0,
+        2,
+        (record, replace(record, rank=1, pid=record.pid + 1)),
+        coordinates,
+        secrets.token_hex(16),
     )
     if mode == "private":
         topology = replace(topology, records=tuple(replace(item, local_key=None) for item in topology.records))
@@ -501,6 +507,12 @@ def test_manager_checks_collective_elections_before_any_memfd_allocation(mode):
     sharing = manager.share_plan(topology, confirmed)
     election = manager.elect(sharing)
     try:
+        from vllm_omni.diffusion.weight_management.host.cohort import CohortClaim
+
+        claims = [() for _ in range(2)]
+        for cohort in sharing.cohorts:
+            claims[cohort.anchor_rank] = (CohortClaim(cohort.digest, topology.replica_startup_id),)
+        election.complete(claims)
         local = election.record()
         if mode == "crossed":
             remote = replace(
@@ -515,11 +527,11 @@ def test_manager_checks_collective_elections_before_any_memfd_allocation(mode):
         else:
             remote = replace(local, rank=1)
         decisions = Elections(election, (local, remote))
-        manager.admit(topology, sharing, decisions, layout)
         if mode == "crossed":
-            with pytest.raises(PreflightError, match="no coherent"):
-                manager.allocate(layout, sharing, decisions)
+            with pytest.raises(LifecycleError, match="confirmed cohort owner"):
+                manager.admit(topology, sharing, decisions, layout)
         else:
+            manager.admit(topology, sharing, decisions, layout)
             storage = manager.allocate(layout, sharing, decisions)
             try:
                 storage.connect_writer()

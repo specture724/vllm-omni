@@ -64,7 +64,7 @@ def confirmed_inputs(*, local=True):
         )
         for rank in range(4)
     )
-    topo = replace(topology(4), coordinates=coordinates)
+    topo = replace(topology(4), coordinates=coordinates, replica_startup_id="c" * 32)
     group = WriteGroup("layer", ("layer.weight", "layer.scale"), "tp")
     fingerprints = tuple(
         RankFingerprints(
@@ -90,6 +90,8 @@ def confirmed_inputs(*, local=True):
             1000,
             HostDemand(100, 0, 0, 0, 0),
             None,
+            plan.cohorts[0].digest if plan.cohorts else "",
+            topo.replica_startup_id if plan.cohorts else "",
         )
         for rank in range(4)
     )
@@ -118,5 +120,7 @@ def test_confirmed_metadata_rejects_partial_tiles_and_crossed_elections(mode):
         fingerprints = (replace(fingerprints[0], local_host_tensors=("layer.weight",)), *fingerprints[1:])
     else:
         records = (records[0], replace(records[1], outcome="remote"), *records[2:])
-    with pytest.raises(PreflightError):
+    from vllm_omni.diffusion.weight_management.errors import LifecycleError
+
+    with pytest.raises((PreflightError, LifecycleError)):
         assign_collective_groups(topo, plan, records, fingerprints)

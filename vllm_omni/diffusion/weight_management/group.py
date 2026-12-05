@@ -69,11 +69,12 @@ class RoundMessage:
 
 @dataclass(frozen=True)
 class Point0Payload:
-    """Point-0 payload: node-local record, rank coordinates, and deployment ID claim."""
+    """Point-0 local facts, deployment claim and fresh rank-0 startup owner proposal."""
 
     record: LocalRecord
     coordinates: RankCoordinates
     deployment: tuple[str, bool]
+    startup_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -253,6 +254,9 @@ def assemble_topology(gathered: Sequence[Point0Payload], ctx: StartupContext) ->
             phase="point0_topology",
         )
     adopted_id, scoped = gathered[0].deployment
+    startup_id = gathered[0].startup_id
+    if startup_id is not None and (len(startup_id) != 32 or any(c not in "0123456789abcdef" for c in startup_id)):
+        raise GroupConfirmationError("invalid startup owner identity", phase="point0_topology")
     for rank, payload in enumerate(gathered):
         dep_id, propagated = payload.deployment
         if propagated and dep_id != adopted_id:
@@ -267,6 +271,7 @@ def assemble_topology(gathered: Sequence[Point0Payload], ctx: StartupContext) ->
         world_size=ctx.world_size,
         records=tuple(p.record for p in gathered),
         coordinates=tuple(p.coordinates for p in gathered),
+        replica_startup_id=gathered[0].startup_id or "",
     )
 
 

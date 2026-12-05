@@ -367,8 +367,10 @@ An unset ID produces a replica-local, unscoped HWM proposal. The
 Whole-content sharing plans and `resolve_roles()` are pure. Each representative
 atomically binds an abstract Unix `SOCK_SEQPACKET` name or adopts an authenticated
 external writer. Roles stay fixed after collection. Local members of this
-replica's writer are producers; external replicas are waiters. A failed election
-selects private copies for its members before admission. Election records carry
+replica's writer are producers; external replicas are waiters. Independent-set
+election failures select private copies before admission.
+Coupled TP sets fail the replica before allocation if their selected owner cannot
+complete the election; they never retry as private copies. Election records carry
 each rank's exact demand and fresh capacity observation.
 
 Point 1 also carries immutable Loader-declared `WriteGroup` values and exact
@@ -379,13 +381,54 @@ rejects groups split between local host and other targets. Uncovered dense
 outputs form singleton groups. It assigns whole groups after election without
 interpreting checkpoint, layer, or quantization names.
 
+For local TP-dependent outputs, sharing identity also includes the opaque input
+identities of their complete TP tile. The physical layout fingerprint is unchanged.
+After gathering fingerprints, TP edges connect provisional whole-rank ShareSets.
+Any component touching a private or nonlocal materializer becomes private before
+election, including unrelated files in each affected whole-rank set. Admission
+charges each affected rank's complete local bytes and transient. Collectives with
+no local shared outputs leave unrelated sets eligible. The existing pure producer
+solver also checks placement feasibility before election. A component without an
+exact single-writer cover becomes private, including repeated vertices inside a
+TP tile or unequal numbers of physical TP slice copies. Unrelated components stay
+eligible. Repeated equivalent SP/CFG/DP tiles remain shareable and are deduplicated
+only in the anchor contract.
+
+Each remaining TP component has one abstract-socket anchor on the host of its
+lexicographically first physical ShareSet. Its normalized contract removes repeated
+SP/CFG/DP tiles and retains physical placement, TP coordinates, group declarations,
+and source dependencies. A fresh rank-0 startup identity is propagated at point 0;
+it is excluded from sharing identities. The bounded `point1_cohorts` replica round
+propagates the anchor's owner to every host before perSet listeners bind. Only the
+selected startup may bind, while consumers strictly connect to that owner. PerSet
+HELLO/STATUS authenticate both component digest and owner startup identity using
+protocol version 1. The provisional component digest is folded once into each
+final logical sharing identity. Different TP placement graphs are different eligible sharing sets and
+admit independent copies, including overlapping physical slices. The selected
+startup epoch derives a separate bounded data endpoint and never enters content,
+physical layout or logical sharing identity. An old epoch's surviving listener
+therefore cannot block reconstruction or satisfy a new epoch's connection.
+Missing listeners and owner death fail dependent startup at election, connection
+or finalization boundaries; failures propagate at the next replica confirmation.
+The anchor follows Election-to-Storage ownership and closes locally without a
+collective. No TP declarations means the original confirmation rounds remain.
+
 For declared TP groups, the pure assignment helper uses confirmed group presence,
 local placement, and the independent SP/PP/CFG/DP coordinates to select complete
 TP cohorts. Private and independent device/shard materializers force selection;
 external local-host waiters forbid it. Every locally produced sharing set must
-have one writer. Crossed independent elections can have no complete producer
-cohort and currently fail before allocation. Cohort-consistent election/retry
-and actual online-quantization/TP numerical gates remain unfinished.
+have one writer. Coupled election gives equivalent replicas one startup owner
+before this exact-cover assignment. Actual online-quantization/TP numerical gates
+remain separate integration evidence.
+
+`host/test_coupled_plan.py` verifies TP source dependencies, normalized copy counts,
+private eligibility closure and capacity accounting. `host/test_coupled_election.py`
+uses real Gloo groups, Linux sockets and sealed memfds across two logical hosts on
+one machine. It verifies complete producer tiles, scalar MAX traces, concurrent
+replicas, late consumers, independent incompatible placement and owner death.
+`host/test_coupled_epoch.py` checks reconstruction while an older sealed listener
+survives. These logical hosts do not establish cross-machine networking or full
+H3 quantization behavior.
 
 `CompositeHostStorage` creates one sealable memfd per component/dtype file on the
 coordinator. Other producers initially allocate metadata only. `connect_writer()`
