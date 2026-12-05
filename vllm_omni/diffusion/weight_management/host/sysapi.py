@@ -8,6 +8,14 @@ import os
 import socket
 from pathlib import Path
 
+F_ADD_SEALS = 1033
+F_GET_SEALS = 1034
+F_SEAL_SEAL = 0x0001
+F_SEAL_SHRINK = 0x0002
+F_SEAL_GROW = 0x0004
+F_SEAL_WRITE = 0x0008
+REQUIRED_SEALS = F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE
+
 
 class SysApi:
     """Read the current process through a replaceable proc filesystem root."""
@@ -43,6 +51,6 @@ class SysApi:
 
         fd = os.memfd_create("vllm-omni-hwm-probe", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
         try:
-            fcntl.fcntl(fd, fcntl.F_ADD_SEALS, fcntl.F_SEAL_SEAL)
+            fcntl.fcntl(fd, getattr(fcntl, "F_ADD_SEALS", F_ADD_SEALS), REQUIRED_SEALS)
         finally:
             os.close(fd)

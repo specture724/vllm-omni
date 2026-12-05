@@ -1,61 +1,526 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Resource-free private sharing plans and election records for the basic profile."""
+"""Atomic Linux sharing elections and transferable nonblocking listeners."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Literal
+import errno
+import logging
+import os
+import queue
+import selectors
+import socket
+import threading
+import time
+from collections import deque
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from typing import Literal, cast
 
+from ..errors import LifecycleError
 from .layout import HostDemand
+from .protocol import (
+    HandoffReceiver,
+    Packet,
+    ProtocolError,
+    close_fds,
+    handoff_packets,
+    make_packet,
+    peer_credentials,
+    receive_packet,
+    send_packet,
+)
+from .share import SharePlan as SharePlan
+from .share import ShareSet
+from .sysapi import F_GET_SEALS, REQUIRED_SEALS
 
-
-@dataclass(frozen=True)
-class SharePlan:
-    """Rank-ordered private outcomes; this profile creates no shared sets."""
-
-    deployment_id: str
-    deployment_scoped: bool
-    sets: tuple[()]
-    set_index: tuple[None, ...]
-    private_reasons: tuple[str | None, ...]
-
-    def set_for(self, rank: int) -> None:
-        """Return no shared set; invalid ranks raise IndexError."""
-        if not 0 <= rank < len(self.set_index):
-            raise IndexError(rank)
-        return None
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
 class ElectionRecord:
-    """Picklable private demand and fresh availability for point-1 admission."""
+    """Picklable fixed election result and exact demand for pure admission."""
 
     rank: int
-    outcome: Literal["none", "private"]
-    share_fingerprint: None
-    writer_pid: None
-    writer_stage_id: None
-    remote_sealed: None
-    remote_bytes_remaining: None
+    outcome: Literal["none", "writer", "remote", "private"]
+    share_fingerprint: str | None
+    writer_pid: int | None
+    writer_stage_id: int | None
+    remote_sealed: bool | None
+    remote_bytes_remaining: int | None
     available_bytes: int | None
     demand: HostDemand
     reason: str | None
 
 
-class Election:
-    """Own a private decision with no socket, thread or file resources."""
+@dataclass
+class ElectionResources:
+    """Sole owner of listener or external connection and received descriptors."""
 
-    share_set: None = None
-
-    def __init__(self, record: ElectionRecord) -> None:
-        """Retain an immutable result for startup confirmation."""
-        self._record = record
-        self.outcome = record.outcome
-
-    def record(self) -> ElectionRecord:
-        """Return the same demand snapshot without another system read."""
-        return self._record
+    listener: WriterListener | None = None
+    connection: socket.socket | None = None
+    handoff: HandoffReceiver | None = None
 
     def close(self) -> None:
-        """Release no resources; private elections are safe to close repeatedly."""
+        """Release all locally held resources without a collective."""
+        if self.listener is not None:
+            self.listener.close()
+            self.listener = None
+        if self.connection is not None:
+            self.connection.close()
+            self.connection = None
+        if self.handoff is not None:
+            self.handoff.close()
+            self.handoff = None
+
+
+class Election:
+    """Own resources before allocation and transfer them once on success."""
+
+    def __init__(
+        self, record: ElectionRecord, share_set: ShareSet | None = None, resources: ElectionResources | None = None
+    ) -> None:
+        """Retain the immutable admission record and optional resource owner."""
+        self._record = record
+        self.outcome = record.outcome
+        self.share_set = share_set
+        self._resources: ElectionResources | None = resources if resources is not None else ElectionResources()
+        self._closed = False
+        if share_set is not None:
+            logger.info(
+                "host_share rank=%s role=%s writer_pid=%s socket=%s reason=%s",
+                record.rank,
+                record.outcome,
+                record.writer_pid,
+                share_set.socket_name.replace(b"\0", b"@").decode(),
+                record.reason,
+            )
+
+    def record(self) -> ElectionRecord:
+        """Return the original demand snapshot without another system read."""
+        return self._record
+
+    def take_resources(self) -> ElectionResources:
+        """Move resource ownership after successful allocation, exactly once."""
+        if self._closed or self._resources is None:
+            raise LifecycleError("election resources already closed or transferred")
+        resources = self._resources
+        self._resources = None
+        return resources
+
+    def close(self) -> None:
+        """Abort preallocation ownership locally; transferred ownership is untouched."""
+        if not self._closed:
+            self._closed = True
+            if self._resources is not None:
+                self._resources.close()
+                self._resources = None
+
+
+@dataclass
+class _Client:
+    """One selector-owned peer and its bounded outgoing queue."""
+
+    socket: socket.socket
+    pid: int
+    deadline: float
+    authenticated: bool = False
+    outgoing: deque[Packet] = field(default_factory=deque)
+    close_after_send: bool = False
+
+
+class WriterListener:
+    """Serve authenticated waiters without blocking seal or other clients."""
+
+    def __init__(
+        self,
+        bound_socket: socket.socket,
+        *,
+        share_set: ShareSet,
+        deployment_id: str,
+        expected_digest: str,
+        rank: int,
+        stage_id: int,
+        total_bytes: int,
+        file_count: int,
+        member_pids: Mapping[int, int],
+    ) -> None:
+        """Take the bound socket and start the daemon that owns its socket I/O."""
+        self._socket = bound_socket
+        self._set = share_set
+        self._deployment_id = deployment_id
+        self._expected_digest = expected_digest
+        self._rank = rank
+        self._stage_id = stage_id
+        self._pid = os.getpid()
+        self._total_bytes = total_bytes
+        self._file_count = file_count
+        self._member_pids = dict(member_pids)
+        self._remaining = total_bytes
+        self._sealed: tuple[Packet, ...] | None = None
+        self._held_fds: tuple[int, ...] = ()
+        self._commands: queue.SimpleQueue[tuple[str, object]] = queue.SimpleQueue()
+        self._lock = threading.Lock()
+        self._closed = False
+        self._failure: BaseException | None = None
+        self._selector = selectors.DefaultSelector()
+        self._clients: dict[int, _Client] = {}
+        self._wake_read, self._wake_write = socket.socketpair(
+            socket.AF_UNIX, socket.SOCK_SEQPACKET | socket.SOCK_CLOEXEC
+        )
+        try:
+            for connection in (self._socket, self._wake_read, self._wake_write):
+                connection.setblocking(False)
+            self._selector.register(self._socket, selectors.EVENT_READ, "listen")
+            self._selector.register(self._wake_read, selectors.EVENT_READ, "wake")
+            self._thread = threading.Thread(target=self._run, name="vllm-omni-hwm-listener", daemon=True)
+            self._thread.start()
+        except BaseException:
+            self._selector.close()
+            self._socket.close()
+            self._wake_read.close()
+            self._wake_write.close()
+            raise
+
+    def _notify(self, command: str, value: object) -> None:
+        """Enqueue a notification; a full wake socket already guarantees a wakeup."""
+        self._commands.put((command, value))
+        try:
+            self._wake_write.send(b"!")
+        except BlockingIOError:
+            pass
+
+    def publish_handoff(self, final_digest: str, files: Sequence[tuple[str, int, int]]) -> None:
+        """Retain sealed read-only descriptors and queue handoff without socket waits."""
+        import fcntl
+
+        held: list[tuple[str, int, int]] = []
+        seals = REQUIRED_SEALS
+        with self._lock:
+            if self._closed or self._failure is not None:
+                raise LifecycleError("writer listener is closed or failed")
+            if self._held_fds:
+                raise LifecycleError("writer handoff already published")
+            try:
+                if len(files) != self._file_count or sum(size for _, _, size in files) != self._total_bytes:
+                    raise ProtocolError("handoff differs from advertised storage")
+                for key, fd, size in files:
+                    stat = os.fstat(fd)
+                    if (
+                        stat.st_size != size
+                        or stat.st_uid != os.geteuid()
+                        or fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE != os.O_RDONLY
+                        or fcntl.fcntl(fd, F_GET_SEALS) & seals != seals
+                    ):
+                        raise ProtocolError("handoff requires exact sealed read-only files")
+                    held.append((key, os.dup(fd), size))
+                packets = handoff_packets(final_digest, held)
+                self._held_fds = tuple(fd for _, fd, _ in held)
+                self._notify("seal", packets)
+            except BaseException:
+                close_fds([fd for _, fd, _ in held])
+                self._held_fds = ()
+                raise
+
+    def update_remaining(self, remaining_bytes: int) -> None:
+        """Publish an immutable allocation-progress sample for future STATUS replies."""
+        if not 0 <= remaining_bytes <= self._total_bytes:
+            raise ValueError("remaining bytes exceed storage size")
+        with self._lock:
+            if self._closed or self._failure is not None:
+                raise LifecycleError("writer listener is closed or failed")
+            self._notify("remaining", remaining_bytes)
+
+    def _drop(self, client: _Client) -> None:
+        """Remove one peer and its borrowed outgoing descriptor references."""
+        self._clients.pop(client.socket.fileno(), None)
+        self._selector.unregister(client.socket)
+        client.socket.close()
+
+    def _watch(self, client: _Client) -> None:
+        """Watch writability only while a peer has pending packets."""
+        events = selectors.EVENT_READ | (selectors.EVENT_WRITE if client.outgoing else 0)
+        self._selector.modify(client.socket, events, client)
+
+    def _accept(self) -> None:
+        """Accept and verify one kernel peer without waiting for HELLO."""
+        connection, _ = self._socket.accept()
+        try:
+            connection.setblocking(False)
+            pid, _, _ = peer_credentials(connection)
+            client = _Client(connection, pid, time.monotonic() + 60)
+            self._selector.register(connection, selectors.EVENT_READ, client)
+            self._clients[connection.fileno()] = client
+        except (OSError, ProtocolError):
+            connection.close()
+
+    def _hello(self, client: _Client) -> None:
+        """Validate identity before registering a waiter or exposing any descriptors."""
+        packet = receive_packet(client.socket)
+        message = packet.message
+        if (
+            client.authenticated
+            or message["type"] != "HELLO"
+            or message["pid"] != client.pid
+            or message["deployment_id"] != self._deployment_id
+            or message["share_fingerprint"] != self._set.share_fingerprint
+            or message["expected_digest"] != self._expected_digest
+        ):
+            close_fds(packet.fds)
+            raise ProtocolError("HELLO identity mismatch")
+        if message["access"] == "producer":
+            rank = cast(int, message["rank"])
+            if (
+                rank not in self._set.members
+                or self._member_pids.get(rank) != client.pid
+                or message["stage_id"] != self._stage_id
+            ):
+                raise ProtocolError("producer is outside the elected replica")
+            raise ProtocolError("producer assignment requires allocated storage")
+        client.authenticated = True
+        client.outgoing.append(
+            make_packet(
+                "STATUS",
+                writer_pid=self._pid,
+                writer_stage_id=self._stage_id,
+                writer_rank=self._rank,
+                sealed=self._sealed is not None,
+                bytes_remaining=0 if self._sealed is not None else self._remaining,
+                total_bytes=self._total_bytes,
+                file_count=self._file_count,
+            )
+        )
+        if self._sealed is not None:
+            client.outgoing.extend(self._sealed)
+            client.close_after_send = True
+        self._watch(client)
+
+    def _wake(self) -> bool:
+        """Apply immutable main-thread notifications on the listener thread."""
+        while True:
+            try:
+                self._wake_read.recv(4096)
+            except BlockingIOError:
+                break
+        while not self._commands.empty():
+            command, value = self._commands.get_nowait()
+            if command == "close":
+                return False
+            if command == "remaining":
+                if self._sealed is None:
+                    self._remaining = cast(int, value)
+            elif command == "seal":
+                self._sealed = cast(tuple[Packet, ...], value)
+                for client in self._clients.values():
+                    if client.authenticated:
+                        client.outgoing.extend(self._sealed)
+                        client.close_after_send = True
+                        self._watch(client)
+        return True
+
+    def _run(self) -> None:
+        """Drain ready peers and release all socket resources on any exit."""
+        try:
+            running = True
+            while running:
+                for key, events in self._selector.select(0.25):
+                    if key.data == "listen":
+                        try:
+                            self._accept()
+                        except BlockingIOError:
+                            pass
+                    elif key.data == "wake":
+                        running = self._wake()
+                        if not running:
+                            break
+                    else:
+                        client = cast(_Client, key.data)
+                        try:
+                            if events & selectors.EVENT_READ:
+                                self._hello(client)
+                            if events & selectors.EVENT_WRITE and client.outgoing:
+                                send_packet(client.socket, client.outgoing[0])
+                                client.outgoing.popleft()
+                                if client.close_after_send and not client.outgoing:
+                                    self._drop(client)
+                                else:
+                                    self._watch(client)
+                        except BlockingIOError:
+                            pass
+                        except (OSError, ProtocolError) as error:
+                            logger.debug("host sharing peer closed: %s", error)
+                            self._drop(client)
+                now = time.monotonic()
+                for client in tuple(self._clients.values()):
+                    if not client.authenticated and now >= client.deadline:
+                        self._drop(client)
+        except BaseException as error:
+            self._failure = error
+            logger.exception("host sharing listener failed")
+        finally:
+            abort = make_packet(
+                "ABORT",
+                writer_pid=self._pid,
+                writer_stage_id=self._stage_id,
+                reason="writer listener closed before handoff",
+            )
+            for client in tuple(self._clients.values()):
+                if client.authenticated and not client.close_after_send:
+                    try:
+                        send_packet(client.socket, abort)
+                    except (OSError, ProtocolError):
+                        pass
+                self._drop(client)
+            self._selector.close()
+            self._socket.close()
+            self._wake_read.close()
+
+    def close(self) -> None:
+        """Stop the daemon and close all retained descriptors idempotently."""
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            if self._thread.is_alive():
+                try:
+                    self._notify("close", None)
+                except OSError:
+                    pass
+        self._thread.join()
+        self._wake_write.close()
+        close_fds(self._held_fds)
+        self._held_fds = ()
+
+
+def _connect_remote(
+    share_set: ShareSet,
+    *,
+    deployment_id: str,
+    expected_digest: str,
+    rank: int,
+    stage_id: int,
+    demand: HostDemand,
+    file_count: int,
+) -> tuple[ElectionResources, Mapping[str, object]]:
+    """Connect to an occupied name and authenticate STATUS before adopting it."""
+    connection = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET | socket.SOCK_CLOEXEC)
+    resources = ElectionResources(connection=connection)
+    try:
+        connection.settimeout(30)
+        connection.connect(share_set.socket_name)
+        pid, _, _ = peer_credentials(connection)
+        send_packet(
+            connection,
+            make_packet(
+                "HELLO",
+                deployment_id=deployment_id,
+                share_fingerprint=share_set.share_fingerprint,
+                expected_digest=expected_digest,
+                pid=os.getpid(),
+                stage_id=stage_id,
+                rank=rank,
+                access="waiter",
+            ),
+        )
+        packet = receive_packet(connection)
+        message = packet.message
+        if (
+            message["type"] != "STATUS"
+            or message["writer_pid"] != pid
+            or message["file_count"] != file_count
+            or message["total_bytes"] != demand.local_bytes
+            or cast(int, message["bytes_remaining"]) > demand.local_bytes
+            or (message["sealed"] and message["bytes_remaining"] != 0)
+        ):
+            close_fds(packet.fds)
+            raise ProtocolError("writer STATUS mismatch")
+        if message["sealed"]:
+            resources.handoff = HandoffReceiver(file_count)
+            while not resources.handoff.complete:
+                resources.handoff.receive(connection)
+        connection.settimeout(None)
+        return resources, message
+    except BaseException:
+        resources.close()
+        raise
+
+
+def elect_shared(
+    share_set: ShareSet,
+    *,
+    deployment_id: str,
+    expected_digest: str,
+    rank: int,
+    stage_id: int,
+    demand: HostDemand,
+    available_bytes: int | None,
+    file_count: int,
+    member_pids: Mapping[int, int],
+) -> Election:
+    """Bind atomically as representative or adopt a credential-verified external writer."""
+    record = ElectionRecord(
+        rank, "none", share_set.share_fingerprint, None, None, None, None, available_bytes, demand, None
+    )
+    if rank != share_set.representative:
+        return Election(record, share_set)
+    for attempt in range(20):
+        try:
+            bound = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET | socket.SOCK_CLOEXEC)
+        except OSError as error:
+            return Election(replace(record, outcome="private", reason=str(error)), share_set)
+        try:
+            bound.bind(share_set.socket_name)
+        except OSError as error:
+            bound.close()
+            if error.errno != errno.EADDRINUSE:
+                return Election(replace(record, outcome="private", reason=str(error)), share_set)
+        else:
+            try:
+                bound.listen(128)
+                listener = WriterListener(
+                    bound,
+                    share_set=share_set,
+                    deployment_id=deployment_id,
+                    expected_digest=expected_digest,
+                    rank=rank,
+                    stage_id=stage_id,
+                    total_bytes=demand.local_bytes,
+                    file_count=file_count,
+                    member_pids=member_pids,
+                )
+            except OSError as error:
+                bound.close()
+                return Election(replace(record, outcome="private", reason=str(error)), share_set)
+            return Election(
+                replace(record, outcome="writer", writer_pid=os.getpid(), writer_stage_id=stage_id),
+                share_set,
+                ElectionResources(listener=listener),
+            )
+        try:
+            resources, status = _connect_remote(
+                share_set,
+                deployment_id=deployment_id,
+                expected_digest=expected_digest,
+                rank=rank,
+                stage_id=stage_id,
+                demand=demand,
+                file_count=file_count,
+            )
+            return Election(
+                replace(
+                    record,
+                    outcome="remote",
+                    writer_pid=cast(int, status["writer_pid"]),
+                    writer_stage_id=cast(int, status["writer_stage_id"]),
+                    remote_sealed=cast(bool, status["sealed"]),
+                    remote_bytes_remaining=cast(int, status["bytes_remaining"]),
+                ),
+                share_set,
+                resources,
+            )
+        except (OSError, ProtocolError) as error:
+            if isinstance(error, OSError) and error.errno in (errno.ECONNREFUSED, errno.EAGAIN) and attempt < 19:
+                time.sleep(0.05)
+                continue
+            return Election(replace(record, outcome="private", reason=str(error)), share_set)
+    raise AssertionError("bounded election retry exhausted without a decision")

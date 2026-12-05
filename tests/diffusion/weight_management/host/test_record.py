@@ -227,7 +227,7 @@ def test_memfd_probe_closes_exactly_owned_descriptor(host, monkeypatch, failure)
     assert events[0] == ("create", "vllm-omni-hwm-probe", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
     assert events.count(("close", 123)) == (0 if failure == "create" else 1)
     if failure != "create":
-        assert events[1] == ("seal", 123, fcntl.F_ADD_SEALS, fcntl.F_SEAL_SEAL)
+        assert events[1] == ("seal", 123, fcntl.F_ADD_SEALS, 0x000F)
     assert (record.local_key is None) == (failure is not None)
     if failure:
         assert any("memfd" in item for item in record.unreadable)
@@ -355,17 +355,14 @@ def test_factory_does_not_probe_or_read_linux_files(monkeypatch):
     assert isinstance(create_host_weight_manager(make_startup_context()), HostWeightManagerImpl)
 
 
-def test_missing_sealing_constant_closes_created_descriptor(host, monkeypatch):
+def test_missing_python_sealing_constants_use_real_kernel_probe(host, monkeypatch):
     manager, api, _, _, _ = host
     monkeypatch.delattr(api, "probe_memfd")
     monkeypatch.delattr(fcntl, "F_ADD_SEALS", raising=False)
-    monkeypatch.setattr(os, "memfd_create", lambda *args: 123)
-    closed: list[int] = []
-    monkeypatch.setattr(os, "close", closed.append)
+    before = len(os.listdir("/proc/self/fd"))
     record = manager.local_record()
-    assert closed == [123]
-    assert record.local_key is None
-    assert any("memfd" in reason and "F_ADD_SEALS" in reason for reason in record.unreadable)
+    assert len(os.listdir("/proc/self/fd")) == before
+    assert record.local_key is not None
 
 
 @pytest.mark.parametrize("meminfo", ["MemAvailable: broken kB\n", "MemAvailable: 4 MB\n", "MemAvailable: -1 kB\n"])
