@@ -341,7 +341,7 @@ def test_local_provenance_ignores_cache_path_and_detects_mapping_changes(tmp_pat
         with (first / "model.safetensors").open("ab") as handle:
             handle.write(b"x")
         with pytest.raises(PreflightError, match="changed after preflight"):
-            torch.empty(2, 2).copy_(tensor)
+            torch.empty(2, 1, dtype=torch.float16).copy_(tensor.to(torch.float16)[:, 1:])
 
 
 def test_loader_preflight_lifecycle_and_no_empty_success(tmp_path, monkeypatch, unified):
@@ -365,3 +365,180 @@ def test_loader_preflight_lifecycle_and_no_empty_success(tmp_path, monkeypatch, 
     loader.close()
     with pytest.raises(LifecycleError, match="closed"):
         next(result.reader_state.iter_tensors("part"))
+
+
+@pytest.fixture
+def native_slice_reader(tmp_path, monkeypatch):
+    source = (torch.arange(48, dtype=torch.float32).reshape(6, 8) + 0.12345) / 3
+    file = tmp_path / "model.safetensors"
+    save_file({"weight": source}, file)
+    selected = []
+    opened = []
+
+    with StructureContext() as context:
+        reader = NativeReader(context_for(tmp_path), context.trap)
+        reader.streams = (reader.resolve("part", WeightSource(str(file))),)
+        safe_open = safetensors.safe_open
+
+        class Slice:
+            def __init__(self, real):
+                self.real = real
+
+            def __getitem__(self, selection):
+                selected.append(torch.arange(48).reshape(6, 8)[selection].flatten().tolist())
+                return self.real[selection]
+
+        class Handle:
+            def __init__(self, *args, **kwargs):
+                self.real = safe_open(*args, **kwargs)
+
+            def __enter__(self):
+                opened.append(self)
+                self.real.__enter__()
+                return self
+
+            def __exit__(self, *args):
+                opened.remove(self)
+                return self.real.__exit__(*args)
+
+            def get_tensor(self, key):
+                pytest.fail("slice materialization must not call get_tensor")
+
+            def get_slice(self, key):
+                return Slice(self.real.get_slice(key))
+
+        monkeypatch.setattr(safetensors, "safe_open", Handle)
+        _, lazy = next(reader.iter_tensors("part"))
+        try:
+            yield source, reader, lazy, selected, opened, context
+        finally:
+            reader.close()
+
+
+@pytest.mark.parametrize(
+    "transform,rectangular",
+    [
+        (lambda x: x.to(torch.float16).narrow(0, 2, 3), True),
+        (lambda x: x.to(torch.float16).narrow(1, 2, 3), True),
+        (lambda x: x.to(torch.float16).t().narrow(0, 2, 3), True),
+        (lambda x: x.chunk(3, 0)[1].to(torch.float16).split([2, 3, 3], 1)[1], True),
+        (lambda x: x.reshape(3, 2, 8).permute(1, 0, 2).narrow(1, 1, 1).reshape(2, 8), True),
+        (lambda x: x.t().reshape(4, 12).narrow(1, 2, 4).to(torch.float16), False),
+        (lambda x: x[:, 1:7:2].to(torch.float16).reshape(-1)[2:8], False),
+        (lambda x: x[2, 1:7].unsqueeze(0).squeeze(0), True),
+        (lambda x: x.to(torch.float16).to(torch.float32)[:, 3:5], True),
+        (lambda x: x[:, :0].to(torch.float16), True),
+    ],
+    ids=[
+        "row-tp",
+        "column-tp",
+        "transpose-tp",
+        "chunk-split",
+        "permuted-view",
+        "reshape-copy",
+        "stepped-index",
+        "select",
+        "rounding",
+        "empty",
+    ],
+)
+def test_native_slices_read_only_selected_values(native_slice_reader, transform, rectangular):
+    source, reader, lazy, selected, opened, context = native_slice_reader
+    expected = transform(source)
+    indices = transform(torch.arange(48, dtype=torch.float32).reshape(6, 8)).to(torch.int64).flatten()
+    view = transform(lazy)
+    assert view.shape == expected.shape and view.stride() == expected.stride()
+    assert view.storage_offset() == expected.storage_offset()
+    assert view.dtype == expected.dtype and not selected and not opened
+    torch.empty(view.shape, device="meta", dtype=view.dtype).copy_(view)
+    assert not selected
+    target = torch.empty(view.shape, dtype=view.dtype)
+    target.copy_(view)
+    assert torch.equal(target, expected)
+    assert sorted(index for part in selected for index in part) == sorted(indices.tolist())
+    if rectangular:
+        assert len(selected) == bool(expected.numel())
+    assert not opened
+    context.check_violations()
+    reader.close()
+    with pytest.raises(LifecycleError, match="closed"):
+        target.copy_(view)
+
+
+def test_repeated_lazy_input_reads_once_per_operation(tmp_path, monkeypatch):
+    save_file({"weight": torch.arange(48.0).reshape(6, 8)}, tmp_path / "model.safetensors")
+    with StructureContext() as context:
+        reader = NativeReader(context_for(tmp_path), context.trap)
+        reader.streams = (reader.resolve("part", WeightSource(str(tmp_path))),)
+        read = reader._read
+        calls = []
+
+        def record_read(*args):
+            calls.append(args)
+            return read(*args)
+
+        monkeypatch.setattr(reader, "_read", record_read)
+        _, lazy = next(reader.iter_tensors("part"))
+        view = lazy.to(torch.float16)[:, 2:4]
+        assert torch.equal(view + view, torch.arange(48.0).reshape(6, 8)[:, 2:4].half() * 2)
+        assert len(calls) == 1
+        view + view
+        assert len(calls) == 2
+
+
+@pytest.mark.parametrize("dimension", [0, 1], ids=["column-linear", "row-linear"])
+def test_real_tp_weight_loaders_use_one_selected_slice(native_slice_reader, dimension):
+    from vllm.model_executor.layers.linear import ColumnParallelLinear, RowParallelLinear
+
+    source, _, lazy, selected, opened, context = native_slice_reader
+    layer_cls = ColumnParallelLinear if dimension == 0 else RowParallelLinear
+    layer = layer_cls.__new__(layer_cls)
+    nn.Module.__init__(layer)
+    layer.tp_rank = 1
+    shape = list(source.shape)
+    shape[dimension] //= 2
+    parameter = nn.Parameter(torch.empty(shape, dtype=torch.float16), requires_grad=False)
+    setattr(parameter, "output_dim" if dimension == 0 else "input_dim", dimension)
+    layer.weight_loader(parameter, lazy.to(torch.float16))
+    expected = source.half().chunk(2, dimension)[1]
+    assert torch.equal(parameter, expected)
+    assert len(selected) == 1 and len(selected[0]) == expected.numel()
+    assert not opened
+    context.check_violations()
+
+
+def test_storage_based_views_fail_without_payload(native_slice_reader):
+    _, _, lazy, selected, _, _ = native_slice_reader
+    with pytest.raises(PreflightError, match="as_strided"):
+        lazy[:, 1:3].as_strided((2, 2), (8, 1))
+    assert not selected
+
+
+@pytest.mark.parametrize("shape", [(), (0, 3), (2, 1, 3)])
+def test_scalar_empty_and_singleton_source_shapes(tmp_path, shape):
+    source = torch.arange(max(1, torch.empty(shape).numel()), dtype=torch.float32)
+    source = source[: torch.empty(shape).numel()].reshape(shape)
+    save_file({"weight": source}, tmp_path / "model.safetensors")
+    with StructureContext() as context:
+        reader = NativeReader(context_for(tmp_path), context.trap)
+        reader.streams = (reader.resolve("part", WeightSource(str(tmp_path))),)
+        _, lazy = next(reader.iter_tensors("part"))
+        target = torch.empty(shape, dtype=torch.float16)
+        target.copy_(lazy.to(torch.float16))
+        assert torch.equal(target, source.half())
+        context.check_violations()
+
+
+def test_copying_reshape_selection_crosses_multiple_bounded_tiles(tmp_path):
+    source = torch.arange(256 * 512, dtype=torch.float32).reshape(256, 512) / 7
+    save_file({"weight": source}, tmp_path / "model.safetensors")
+    with StructureContext() as context:
+        reader = NativeReader(context_for(tmp_path), context.trap)
+        reader.streams = (reader.resolve("part", WeightSource(str(tmp_path))),)
+        _, lazy = next(reader.iter_tensors("part"))
+        view = lazy.to(torch.float16).t().reshape(-1)[1000:100000].to(torch.float32)
+        expected = source.half().t().reshape(-1)[1000:100000].float()
+        target = torch.empty_like(expected)
+        target.copy_(view)
+        assert torch.equal(target, expected)
+        context.check_violations()

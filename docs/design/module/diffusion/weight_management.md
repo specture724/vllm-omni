@@ -190,10 +190,18 @@ reader rejects a changed file stamp before materialization.
 names; `pipeline=True` yields the native pipeline's prefixed stream. Lazy tensor
 views and dtype conversions retain metadata only. Meta-target copies read no
 payload. Other operations read individual tensors through the existing trusted
-scope, which ends before control returns to model code. The initial profile
-materializes a whole selected source tensor for a real operation; range-based
-slice reads and concurrent prefetch are deferred. Every read closes its file
-handle, and Loader close invalidates retained lazy tensors.
+scope, which ends before control returns to model code. Safetensors `get_slice`
+reads only values covered by the composed view, before any dtype conversions.
+Exact source rectangles, including row/column TP narrows and permuted views,
+use one selection. Other supported compositions invert logical indices in
+tiles of at most 65,536 elements and coalesce contiguous source intervals.
+Intermediate dtype rounding is preserved. Public lazy metadata retains shape,
+stride, and storage offset; selected materialized payloads use compact storage
+instead of allocating the source view's unused gaps. Storage-based
+`as_strided` views are rejected. Basic slice/select indexing and copying
+reshapes remain lazy; advanced tensor indexing materializes its input first.
+Every read closes its file handle, and Loader close invalidates retained lazy
+tensors. Concurrent prefetch and other checkpoint formats remain deferred.
 
 `loader/test_reader.py` and `loader/test_manifest.py` use generated real
 safetensors files to verify these contracts. Passing preflight does not imply

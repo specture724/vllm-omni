@@ -63,6 +63,7 @@ _VIEW_OPS = frozenset(
         "aten.squeeze.dim",
         "aten.unsqueeze.default",
         "aten._to_copy.default",
+        "aten.clone.default",
     }
 )
 
@@ -188,6 +189,106 @@ def _headers(path: Path) -> tuple[dict[str, TensorHeader], int, tuple[int, int, 
         raise PreflightError(f"cannot read safetensors header: {exc}", where=str(path)) from exc
 
 
+@dataclass(frozen=True)
+class _ViewStep:
+    """Map output logical indices back through one metadata operation."""
+
+    before: torch.Tensor
+    after: torch.Tensor
+    logical_identity: bool = False
+
+
+@dataclass(frozen=True)
+class _SlicePlan:
+    """Retain view metadata and elementwise conversions, never checkpoint values."""
+
+    meta: torch.Tensor
+    layout: torch.Tensor | None
+    steps: tuple[_ViewStep, ...] = ()
+    dtypes: tuple[torch.dtype, ...] = ()
+
+
+def _physical_dims(meta: torch.Tensor) -> list[int]:
+    """Order dimensions by source-storage traversal, including singleton axes."""
+    return sorted(range(meta.ndim), key=lambda dim: meta.stride(dim), reverse=True)
+
+
+def _address_blocks(shape: tuple[int, ...], stride: tuple[int, ...]) -> list[tuple[int, int]]:
+    """Canonicalize the element-address set of a nonoverlapping strided view."""
+    blocks: list[tuple[int, int]] = []
+    for step, size in sorted((step, size) for size, step in zip(shape, stride) if size > 1):
+        if blocks and step == blocks[-1][0] * blocks[-1][1]:
+            previous_step, previous_size = blocks.pop()
+            blocks.append((previous_step, previous_size * size))
+        else:
+            blocks.append((step, size))
+    return blocks
+
+
+def _rectangle(layout: torch.Tensor, shape: tuple[int, ...]) -> tuple[slice, ...] | None:
+    """Prove a source rectangle covers exactly the affine view's address set."""
+    first = layout.storage_offset()
+    last = first + sum((size - 1) * step for size, step in zip(layout.shape, layout.stride()))
+    source_stride = torch.empty(shape, device="meta").stride()
+    selection = []
+    lengths = []
+    for size, step in zip(shape, source_stride):
+        start, stop = first // step % size, last // step % size + 1
+        if stop <= start:
+            return None
+        selection.append(slice(start, stop))
+        lengths.append(stop - start)
+    if _address_blocks(tuple(lengths), source_stride) != _address_blocks(tuple(layout.shape), layout.stride()):
+        return None
+    return tuple(selection)
+
+
+def _source_indices(plan: _SlicePlan, start: int, stop: int) -> torch.Tensor:
+    """Invert a bounded logical-output tile without constructing a source mask."""
+    indices = torch.arange(start, stop, dtype=torch.int64)
+    for step in reversed(plan.steps):
+        if step.logical_identity:
+            continue
+        remaining = indices
+        offsets = torch.full_like(indices, step.after.storage_offset() - step.before.storage_offset())
+        for size, stride in reversed(tuple(zip(step.after.shape, step.after.stride()))):
+            offsets += remaining.remainder(size) * stride
+            remaining = torch.div(remaining, size, rounding_mode="floor")
+        indices = torch.zeros_like(indices)
+        logical_strides = torch.empty(step.before.shape, device="meta").stride()
+        for dim in _physical_dims(step.before):
+            if step.before.shape[dim] > 1:
+                coordinate = torch.div(offsets, step.before.stride(dim), rounding_mode="floor")
+                offsets = offsets.remainder(step.before.stride(dim))
+                indices += coordinate * logical_strides[dim]
+    return indices
+
+
+def _interval_selections(
+    start: int, stop: int, shape: tuple[int, ...]
+) -> Iterator[tuple[tuple[int | slice, ...], int]]:
+    """Decompose one contiguous source interval into maximal aligned rectangles."""
+    strides = torch.empty(shape, device="meta").stride()
+    while start < stop:
+        coordinates = [start // stride % size for size, stride in zip(shape, strides)]
+        for dim, stride in enumerate(strides):
+            if start % stride == 0 and stop - start >= stride:
+                count = min(shape[dim] - coordinates[dim], (stop - start) // stride)
+                selection = tuple(coordinates[:dim]) + (slice(coordinates[dim], coordinates[dim] + count),)
+                selection += (slice(None),) * (len(shape) - dim - 1)
+                length = count * stride
+                yield selection, length
+                start += length
+                break
+
+
+def _convert(value: torch.Tensor, dtypes: tuple[torch.dtype, ...]) -> torch.Tensor:
+    """Preserve intermediate dtype rounding on only the selected elements."""
+    for dtype in dtypes:
+        value = value.to(dtype=dtype)
+    return value
+
+
 class LazyTensor(torch.Tensor):
     """Header-backed tensor whose native view operations defer checkpoint reads.
 
@@ -196,21 +297,30 @@ class LazyTensor(torch.Tensor):
     """
 
     @staticmethod
-    def __new__(cls, meta: torch.Tensor, read: Callable[[], torch.Tensor]) -> LazyTensor:
+    def __new__(cls, plan: _SlicePlan, read: Callable[[_SlicePlan], torch.Tensor]) -> LazyTensor:
         """Create a wrapper with the declared metadata and no backing storage."""
         return torch.Tensor._make_wrapper_subclass(
-            cls, meta.shape, strides=meta.stride(), dtype=meta.dtype, device="cpu", requires_grad=False
+            cls,
+            plan.meta.shape,
+            strides=plan.meta.stride(),
+            storage_offset=plan.meta.storage_offset(),
+            dtype=plan.meta.dtype,
+            device="cpu",
+            requires_grad=False,
         )
 
-    def __init__(self, meta: torch.Tensor, read: Callable[[], torch.Tensor]) -> None:
+    def __init__(self, plan: _SlicePlan, read: Callable[[_SlicePlan], torch.Tensor]) -> None:
         """Retain only a meta view and a Loader-owned materialization callback."""
-        self._meta = meta
+        self._plan = plan
+        self._meta = plan.meta
         self._read = read
 
     @classmethod
     def __torch_dispatch__(cls, func: Any, types: Any, args: tuple = (), kwargs: dict | None = None) -> Any:
         """Defer supported view/conversion ops and read before all other operations."""
         kwargs = kwargs or {}
+        if str(func) == "aten.as_strided.default":
+            raise PreflightError("native lazy tensors do not support storage-based as_strided views")
         if str(func) == "aten.copy_.default" and args[0].is_meta:
             meta_args = tree_map(lambda value: value._meta if isinstance(value, LazyTensor) else value, args)
             func(*meta_args, **kwargs)
@@ -224,19 +334,40 @@ class LazyTensor(torch.Tensor):
                 meta_kwargs = {**meta_kwargs, "device": torch.device("meta")}
             meta_result = func(*meta_args, **meta_kwargs)
             leaves, spec = tree_flatten(meta_result)
-
-            def read_leaf(index: int) -> torch.Tensor:
-                """Replay the deferred operation against real checkpoint tensors."""
-                real_args, real_kwargs = _materialize((args, kwargs))
-                return tree_flatten(func(*real_args, **real_kwargs))[0][index]
-
-            return tree_unflatten(
-                [
-                    LazyTensor(value, partial(read_leaf, index)) if isinstance(value, torch.Tensor) else value
-                    for index, value in enumerate(leaves)
-                ],
-                spec,
-            )
+            parent = next(value for value in tree_flatten(args)[0] if isinstance(value, LazyTensor))
+            identity = str(func) in {"aten._to_copy.default", "aten.clone.default"}
+            layouts: list[torch.Tensor | None] = [None] * len(leaves)
+            parent_layout = parent._plan.layout
+            if parent_layout is not None:
+                if identity:
+                    layouts = [parent_layout]
+                else:
+                    layout_args = tree_map(
+                        lambda value: value._plan.layout if isinstance(value, LazyTensor) else value, args
+                    )
+                    try:
+                        layouts = tree_flatten(func(*layout_args, **meta_kwargs))[0]
+                    except RuntimeError:
+                        pass
+            wrapped = []
+            for value, layout in zip(leaves, layouts):
+                if not isinstance(value, torch.Tensor):
+                    wrapped.append(value)
+                    continue
+                if (
+                    layout is not None
+                    and parent_layout is not None
+                    and layout.untyped_storage()._cdata != parent_layout.untyped_storage()._cdata
+                ):
+                    layout = None
+                plan = _SlicePlan(
+                    value,
+                    layout,
+                    parent._plan.steps + (_ViewStep(parent._meta, value, identity),),
+                    parent._plan.dtypes + ((value.dtype,) if str(func) == "aten._to_copy.default" else ()),
+                )
+                wrapped.append(LazyTensor(plan, parent._read))
+            return tree_unflatten(wrapped, spec)
         real_args, real_kwargs = _materialize((args, kwargs))
         return func(*real_args, **real_kwargs)
 
@@ -249,7 +380,7 @@ def _materialize(value: Any) -> Any:
         """Reuse repeated input references only during this operation."""
         if isinstance(item, LazyTensor):
             if id(item) not in materialized:
-                materialized[id(item)] = item._read()
+                materialized[id(item)] = item._read(item._plan)
             return materialized[id(item)]
         return item
 
@@ -510,18 +641,46 @@ class NativeReader:
                     if self._closed:
                         raise LifecycleError("native reader is closed")
                     meta = torch.empty(header.shape, device="meta", dtype=header.dtype)
-                    yield header.name, LazyTensor(meta, partial(self._read, file, header))
+                    yield header.name, LazyTensor(_SlicePlan(meta, meta), partial(self._read, file, header))
 
-    def _read(self, file: ResolvedFile, header: TensorHeader) -> torch.Tensor:
-        """Materialize one selected tensor inside a scope that ends before model code."""
+    def _read(self, file: ResolvedFile, header: TensorHeader, plan: _SlicePlan) -> torch.Tensor:
+        """Read only the view-covered source values before converting selected data."""
         if self._closed:
             raise LifecycleError("native reader is closed")
         try:
             stat = Path(file.path).stat()
             if (stat.st_ino, stat.st_mtime_ns, stat.st_size) != file.stamp:
                 raise PreflightError("checkpoint file changed after preflight", where=file.path)
+            if plan.meta.numel() == 0:
+                return torch.empty(plan.meta.shape, dtype=plan.meta.dtype)
             with safetensors.safe_open(file.path, framework="pt", device="cpu") as handle, self.trap.trusted():
-                return handle.get_tensor(header.key)
+                source = handle.get_slice(header.key)
+                layout = plan.layout
+                selection = _rectangle(layout, header.shape) if layout is not None else None
+                if selection is not None and layout is not None:
+                    value = _convert(source[selection], plan.dtypes).contiguous()
+                    order = _physical_dims(layout)
+                    value = value.reshape(tuple(plan.meta.shape[dim] for dim in order))
+                    return value.permute(tuple(order.index(dim) for dim in range(value.ndim)))
+                result = torch.empty(plan.meta.numel(), dtype=plan.meta.dtype)
+                for start in range(0, result.numel(), 65536):
+                    stop = min(start + 65536, result.numel())
+                    indices, permutation = _source_indices(plan, start, stop).sort()
+                    boundaries = [
+                        0,
+                        *((indices[1:] - indices[:-1]) != 1).nonzero().flatten().add(1).tolist(),
+                        len(indices),
+                    ]
+                    tile = torch.empty(stop - start, dtype=plan.meta.dtype)
+                    for begin, end in zip(boundaries, boundaries[1:]):
+                        cursor = begin
+                        for region, length in _interval_selections(
+                            int(indices[begin]), int(indices[end - 1]) + 1, header.shape
+                        ):
+                            tile[cursor : cursor + length] = _convert(source[region], plan.dtypes).reshape(-1)
+                            cursor += length
+                    result[start + permutation] = tile
+                return result.reshape(plan.meta.shape)
         except PreflightError:
             raise
         except Exception as exc:

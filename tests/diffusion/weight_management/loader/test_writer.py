@@ -279,9 +279,9 @@ def test_real_native_values_identity_aliases_buffers_and_live_manifest(native, p
     read = preflight.reader_state._read
     read_keys = []
 
-    def record_read(file, header):
+    def record_read(file, header, plan):
         read_keys.append(header.key)
-        return read(file, header)
+        return read(file, header, plan)
 
     monkeypatch.setattr(preflight.reader_state, "_read", record_read)
     loader.write(model, storage, transaction)
