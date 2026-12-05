@@ -52,7 +52,7 @@ def _parameter_like(parameter: nn.Parameter, target: torch.Tensor) -> nn.Paramet
     if type(parameter) is nn.Parameter:
         replacement = nn.Parameter(target, requires_grad=parameter.requires_grad)
     else:
-        replacement = parameter.__class__.__new__(parameter.__class__, target)
+        replacement = parameter.__class__.__new__(parameter.__class__, target, requires_grad=parameter.requires_grad)
         replacement.requires_grad_(parameter.requires_grad)
     replacement.__dict__.update(parameter.__dict__)
     return replacement

@@ -11,9 +11,26 @@ import torch
 
 from tests.diffusion.weight_management.host.test_layout import Entry, layout
 from vllm_omni.diffusion.weight_management.errors import AllocationError, FinalizeError, LifecycleError, WriteError
-from vllm_omni.diffusion.weight_management.host.local_storage import PrivateHostStorage
+from vllm_omni.diffusion.weight_management.host.local_storage import PrivateHostStorage, rebind_to_view
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
+
+
+class InferenceParameter(torch.nn.Parameter):
+    """A standard subclass whose inference flag must reach its constructor."""
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.int8])
+def test_rebind_inference_subclass_preserves_flags_identity_and_metadata(dtype):
+    """Sealed host rebinding can replace integer storage without enabling gradients."""
+    parameter = InferenceParameter(torch.zeros(2, dtype=dtype), requires_grad=False)
+    parameter.marker = "preserved"
+    alias = parameter
+    target = torch.ones(2, dtype=dtype)
+    rebind_to_view(parameter, target, "encoder.weight")
+    assert parameter is alias and type(parameter) is InferenceParameter
+    assert not parameter.requires_grad and parameter.marker == "preserved"
+    assert parameter.data_ptr() == target.data_ptr() and torch.equal(parameter, target)
 
 
 def allocate(*entries):

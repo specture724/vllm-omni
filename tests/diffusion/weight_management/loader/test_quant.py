@@ -211,25 +211,38 @@ def test_transform_options_separate_same_layout_shared_content(quant_loader, mon
         other.close()
 
 
-def test_quantized_aliases_keep_final_object_and_manifest_identity(quant_loader, monkeypatch):
+class InferenceParameter(nn.Parameter):
+    """A plain parameter subclass with the standard constructor gradient default."""
+
+
+@pytest.mark.parametrize("parameter_type", [nn.Parameter, InferenceParameter])
+def test_quantized_aliases_keep_final_object_and_manifest_identity(quant_loader, monkeypatch, parameter_type):
     """A layer-local alias remains a single canonical final output."""
     construct = quant_loader._construct
 
     def aliased():
         """Expose the same preweight through another registered slot."""
         model = construct()
+        original = model.part.weight
+        model.part.weight = parameter_type(original, requires_grad=False)
+        model.part.weight.__dict__.update(original.__dict__)
+        model.part.weight.marker = "preserved"
         model.part.alias = model.part.weight
         return model
 
     monkeypatch.setattr(quant_loader, "_construct", aliased)
     model, catalog = quant_loader.build_structure()
+    original_weight = model.part.weight
     preflight = quant_loader.preflight(catalog, None)
     entry = next(entry for entry in preflight.expected_manifest.entries if entry.name == "part.weight")
     assert entry.aliases == ("part.alias",)
     storage = Storage(preflight.expected_manifest, {entry.name for entry in preflight.expected_manifest.entries})
     quant_loader.write(model, storage, Transaction(storage))
     final = quant_loader.finalize(model, storage)
-    assert model.part.weight is model.part.alias
+    assert model.part.weight is model.part.alias is original_weight
+    assert type(model.part.weight) is parameter_type and not model.part.weight.requires_grad
+    assert model.part.weight.marker == "preserved"
+    assert torch.equal(model.part.weight, torch.tensor([[1, 4], [2, 5], [3, 6]], dtype=torch.int8))
     assert final.live("part.alias")[0] is model.part.weight
 
 

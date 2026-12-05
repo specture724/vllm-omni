@@ -252,7 +252,7 @@ def rebind_to_view(obj: torch.Tensor, target: torch.Tensor, name: str) -> None:
             if type(obj) is torch.nn.Parameter:
                 replacement = torch.nn.Parameter(target, requires_grad=obj.requires_grad)
             else:
-                replacement = obj.__class__.__new__(obj.__class__, target)
+                replacement = obj.__class__.__new__(obj.__class__, target, requires_grad=obj.requires_grad)
                 replacement.requires_grad_(obj.requires_grad)
         else:
             replacement = target.detach() if type(obj) is torch.Tensor else target.as_subclass(type(obj))
