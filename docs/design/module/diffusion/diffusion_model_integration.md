@@ -148,6 +148,11 @@ map to existing parametrization originals before dtype and completeness checks,
 matching the legacy state-dictionary prehook. Decode-only and encode-only pruning,
 wrapper aliases and module classes match legacy construction. Native DiT and
 the custom 50-layer Qwen encoder retain their existing streamed writers.
+For a quantized unified Qwen encoder, the existing checkpoint mapper groups
+lazy source descriptors by destination layer before loading. Separate K/Q/V and
+gate/up keys therefore complete one layer before another layer allocates
+preweights. The cache contains descriptors, not checkpoint payloads. Legacy
+encoder consumption order remains unchanged.
 
 VAE final storage remains FP32, with the existing backend-specific video
 decoder linear FP16 rounding applied before catalog assembly. The native
@@ -162,7 +167,7 @@ tensors are staged to CPU before the next output's denoise pass, independently
 of legacy offloader hooks. Single-output and stepwise requests retain their
 outputs; each output entry point resets this decision for the current request.
 
-The initial native unified profile requires eager FL2VA, dense weights and
+The initial native unified profile requires eager FL2VA, floating-point checkpoints and
 `cache_config.minimax_h3_adaln_cache=false`. Use the release's `FL2VA` directory
 for the single-stage public entry point:
 
@@ -188,8 +193,10 @@ omni = Omni(
 ```
 
 `module` stages text encoders and DiT while VAEs remain resident; `none` keeps
-all weights resident. Legacy remains the default. Modular releases, adapters,
-quantization, optional sidecars, ControlNet and learned/replacement decoders
+all weights resident. Legacy remains the default. The Loader accepts registered
+CUDA per-tensor online FP8 with Cutlass; other quantization methods fail during
+construction until their final layouts are registered. Modular releases,
+adapters, optional sidecars, ControlNet and learned/replacement decoders
 are rejected before their tensor reads. This profile makes no performance or
 quality claim. Module-offload acceptance is separate from resident inference.
 

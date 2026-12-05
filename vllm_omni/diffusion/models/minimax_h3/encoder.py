@@ -1256,6 +1256,14 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         from .checkpoint_quantization import FastH3NVFP4Config
 
         serialized_map = self.quant_config.weight_map if isinstance(self.quant_config, FastH3NVFP4Config) else {}
+        if getattr(self, "_unified_weights", False) and self.quant_config is not None:
+
+            def destination_layer(item: tuple[str, torch.Tensor]) -> str:
+                """Group lazy descriptors by the layer identified by the existing mapper."""
+                mapped = self._map_weight_name(item[0])
+                return mapped[0].rpartition(".")[0] if mapped is not None else ""
+
+            weights = sorted(weights, key=destination_layer)
         params = dict(self.named_parameters())
         loaded: set[str] = set()
         # Seeded from modules that own a multi-shard loader, so a fused weight
