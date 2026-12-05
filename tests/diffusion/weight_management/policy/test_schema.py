@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Documentation schema agrees with runtime normalization on JSON values."""
 
 from itertools import product
 

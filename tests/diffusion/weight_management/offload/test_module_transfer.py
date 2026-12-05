@@ -256,7 +256,6 @@ def test_close_attempts_all_cleanup_after_event_wait_failure(transfer_case):
 
 @pytest.mark.parametrize("registered", [False, True])
 def test_transfer_preserves_transposed_storage_span(transfer_case, registered):
-    """Both transfer paths copy storage bytes without making transposed views contiguous."""
     case = transfer_case
     selected = frozenset({"text/module"}) if registered else frozenset()
     expected = case.expected["text.transposed"]

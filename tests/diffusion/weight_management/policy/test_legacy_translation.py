@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Independent old-schema diagnostics and pure compatibility translations."""
 
 import ast
 from dataclasses import replace

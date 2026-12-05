@@ -141,7 +141,6 @@ def test_native_fp8_outputs_and_runtime_match_legacy_processing(tmp_path, monkey
         reads = []
 
         def observed(file, header, *args):
-            """Count real checkpoint reads for mixed and entirely meta shards."""
             reads.append(header.name)
             return read(file, header, *args)
 

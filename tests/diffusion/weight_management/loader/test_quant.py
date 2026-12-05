@@ -356,11 +356,9 @@ class QuantShardedPlan:
 
 @pytest.mark.parametrize("real_output", ["weight", "weight_scale", None])
 def test_sharded_quant_outputs_read_if_any_target_is_real(quant_loader, monkeypatch, real_output):
-    """Mixed shards preserve reference bytes and aliases; all-meta shards read nothing."""
     construct = quant_loader._construct
 
     def aliased():
-        """Retain a subclass and tie across quantization and sharded finalization."""
         model = construct()
         original = model.part.weight
         model.part.weight = InferenceParameter(original, requires_grad=False)
@@ -382,7 +380,6 @@ def test_sharded_quant_outputs_read_if_any_target_is_real(quant_loader, monkeypa
     reads = []
 
     def observed(file, header, *args):
-        """Record actual checkpoint payload requests."""
         reads.append(header.name)
         return read(file, header, *args)
 
@@ -391,7 +388,6 @@ def test_sharded_quant_outputs_read_if_any_target_is_real(quant_loader, monkeypa
     processed = []
 
     def once(method, layer):
-        """Observe processing without retaining transient preweights."""
         processed.append(True)
         return process(method, layer)
 
@@ -420,7 +416,6 @@ def test_sharded_quant_outputs_read_if_any_target_is_real(quant_loader, monkeypa
 
 @pytest.mark.parametrize("planned", [(), ("part.weight",), ("part.weight_scale",)])
 def test_mixed_quant_outputs_require_complete_shard_plan(quant_loader, monkeypatch, planned):
-    """Local and partially planned mixed output groups fail before payload reads."""
     model, catalog = quant_loader.build_structure()
     plan = QuantShardedPlan(planned) if planned else None
     preflight = quant_loader.preflight(catalog, plan)
@@ -437,7 +432,6 @@ def test_mixed_quant_outputs_require_complete_shard_plan(quant_loader, monkeypat
 
 
 def test_mixed_sharded_quant_outputs_require_all_host_targets(quant_loader, monkeypatch):
-    """A planned name cannot make an execution-device output a host shard."""
     model, catalog = quant_loader.build_structure()
     names = ("part.weight", "part.weight_scale")
     preflight = quant_loader.preflight(catalog, QuantShardedPlan(names))

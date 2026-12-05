@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Registration decisions through public materialization and actual mapped sources."""
 
 import mmap
 from dataclasses import replace
@@ -125,7 +124,6 @@ def test_registered_units_copy_final_mapped_spans_without_staging(registration_c
 
 
 def relocate(case, name, offset):
-    """Place a real source at a chosen mapping offset to exercise page sharing."""
     decl = case.plan._tensors[name]
     size = storage_span(decl.shape, decl.dtype, decl.stride)
     base = torch.frombuffer(case.storage.mapping.buffer, dtype=torch.uint8)
@@ -144,7 +142,6 @@ def relocate(case, name, offset):
 
 
 def commit_case(case):
-    """Exercise the public prepare/write/seal/commit path for each policy case."""
     tx = case.planner.prepare_materialization(case.model, case.plan, case.storage)
     manifest, expected = write_and_seal(case, tx)
     return tx, tx.commit(manifest), expected
