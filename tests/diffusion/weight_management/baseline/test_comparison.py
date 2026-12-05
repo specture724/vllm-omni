@@ -2,15 +2,19 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import hashlib
+import json
 from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 import torch
 from torch import nn
+from vllm.config.quantization import QuantSpec
 
 from tests.diffusion.weight_management.baseline import compare_snapshots, snapshot_model
 from tests.diffusion.weight_management.baseline.exceptions import ComparisonException
+from tests.diffusion.weight_management.baseline.worker import configuration
+from vllm_omni.diffusion.data import OmniDiffusionConfig
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -94,3 +98,26 @@ def test_snapshot_rejects_meta_instead_of_claiming_a_hash():
     model = nn.Linear(2, 2, device="meta")
     with pytest.raises(ValueError, match="meta"):
         snapshot_model(model)
+
+
+def test_fp8_configuration_preserves_explicit_quantization_fields(tmp_path):
+    config = OmniDiffusionConfig(model=str(tmp_path), model_class_name="MiniMaxH3Pipeline", quantization_config="fp8")
+    normalized = json.loads(json.dumps(configuration(config)))
+    quant = normalized["quantization_config"]["attributes"]["args"]
+    assert quant["linear"]["fields_set"] == ["weight"]
+    assert quant["moe"]["fields_set"] == ["weight"]
+    spec = config.quantization_config.args.linear
+    config.quantization_config.args.linear = QuantSpec(weight=spec.weight, activation=None)
+    explicit = json.loads(json.dumps(configuration(config)))
+    explicit_quant = explicit["quantization_config"]["attributes"]["args"]
+    assert explicit_quant["linear"]["fields_set"] == ["activation", "weight"]
+    assert explicit_quant["linear"]["weight"] == quant["linear"]["weight"]
+    assert explicit_quant["linear"]["activation"] == quant["linear"]["activation"]
+    assert explicit != normalized
+
+
+@pytest.mark.parametrize("set_type", [set, frozenset])
+def test_configuration_sorts_set_members_without_losing_values(set_type):
+    assert configuration(set_type()) == []
+    assert configuration(set_type(("weight", "activation"))) == ["activation", "weight"]
+    assert configuration(set_type((3, "activation", (2, 1)))) == ["activation", 3, [2, 1]]
