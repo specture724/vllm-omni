@@ -172,13 +172,14 @@ def test_matrix_retains_residual_meta_and_ownership_diagnostics_and_writes_json(
 
 
 def test_matrix_records_missing_rule_class_and_generation_diagnostic(tmp_path, monkeypatch):
-    from types import SimpleNamespace
-
     from transformers import BertConfig
+
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
 
     BertConfig(hidden_size=8, intermediate_size=8, num_hidden_layers=1, num_attention_heads=1).save_pretrained(tmp_path)
     monkeypatch.setattr(DiffusionModelRegistry, "get_supported_archs", lambda: {"MissingRule"})
-    ctx = replace(_context(MissingRulePipeline), od_config=SimpleNamespace(model=str(tmp_path)))
+    config = OmniDiffusionConfig(model=str(tmp_path), model_class_name="MissingRulePipeline")
+    ctx = replace(_context(MissingRulePipeline), od_config=config)
     owner = object()
     set_process_weight_stack(WeightStack.UNIFIED, owner=owner)
     try:

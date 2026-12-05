@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 import pytest
 import torch
+from diffusers import AutoencoderKL
 from transformers import AutoModel, BertConfig, BertModel
 
 from vllm_omni.diffusion.model_loader import construct
@@ -69,6 +70,42 @@ def test_missing_rule_is_explicit_and_config_only_calls_still_work(tmp_path, uni
         with pytest.raises(ConstructionError, match="missing checked-in rule table.*BertModel") as error:
             construct.hf_component(BertModel.from_pretrained, str(tmp_path), local_files_only=True)
         assert ".rules.generate" in str(error.value)
+
+
+def test_diffusers_construction_uses_requested_dtype_and_restores_default(monkeypatch, unified):
+    rule: construct.RuleReference = RuleFixture(cls="diffusers.AutoencoderKL")
+    monkeypatch.setattr(construct, "_rule_for", lambda cls: rule)
+    original_dtype = torch.get_default_dtype()
+    with StructureContext() as context:
+        model = construct.hf_component(
+            AutoencoderKL.from_pretrained,
+            "unused",
+            config={"block_out_channels": (32,)},
+            torch_dtype=torch.float16,
+        )
+        parameters = tuple(model.parameters())
+        assert parameters and all(parameter.is_meta and parameter.dtype == torch.float16 for parameter in parameters)
+        assert torch.get_default_dtype() == original_dtype
+        assert context.declarations[id(model)].rules is rule
+        assert not context.trap.violations
+    assert torch.get_default_dtype() == original_dtype
+
+
+def test_diffusers_constructor_error_restores_default_dtype(monkeypatch, unified):
+    rule: construct.RuleReference = RuleFixture(cls="diffusers.AutoencoderKL")
+    monkeypatch.setattr(construct, "_rule_for", lambda cls: rule)
+    original_dtype = torch.get_default_dtype()
+    with StructureContext() as context:
+        with pytest.raises(ValueError, match="must be divisible by num_groups"):
+            construct.hf_component(
+                AutoencoderKL.from_pretrained,
+                "unused",
+                config={"block_out_channels": (32,), "norm_num_groups": 3},
+                torch_dtype=torch.float16,
+            )
+        assert torch.get_default_dtype() == original_dtype
+        assert not context.declarations
+    assert torch.get_default_dtype() == original_dtype
 
 
 def test_hf_configuration_factory_must_return_its_resolved_model_class(tmp_path, monkeypatch, unified):

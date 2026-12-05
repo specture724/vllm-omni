@@ -2,12 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Behavior of the process-wide structure context and its meta postchecks."""
 
-from types import SimpleNamespace
-
 import pytest
 import torch
 from torch import nn
 
+from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.weight_management.errors import ConstructionError, LifecycleError
 from vllm_omni.diffusion.weight_management.loader.context import StructureContext, current_context
 
@@ -97,7 +96,7 @@ def test_default_dtype_context_does_not_materialize_registered_parameters():
 
 
 @pytest.mark.parametrize("preserve_vllm", [False, True])
-def test_transformers_helpers_materialize_only_outside_structure(preserve_vllm):
+def test_transformers_helpers_materialize_only_outside_structure(preserve_vllm, tmp_path):
     from vllm_omni.diffusion.models.utils import (
         create_transformers_model,
         create_transformers_model_with_vllm_linears,
@@ -108,6 +107,10 @@ def test_transformers_helpers_materialize_only_outside_structure(preserve_vllm):
         def from_config(cls, config, **kwargs):
             return nn.Embedding(4, 2)
 
+    od_config = OmniDiffusionConfig(
+        model=str(tmp_path), model_class_name="TinyPipeline", dtype=torch.float32, quantization_config=None
+    )
+
     def construct():
         if preserve_vllm:
             return create_transformers_model_with_vllm_linears(
@@ -115,7 +118,7 @@ def test_transformers_helpers_materialize_only_outside_structure(preserve_vllm):
             )
         return create_transformers_model(
             ConfigurableEmbedding,
-            SimpleNamespace(dtype=torch.float32, quantization_config=None),
+            od_config,
             None,
             device=torch.device("cpu"),
         )

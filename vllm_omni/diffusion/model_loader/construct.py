@@ -17,6 +17,7 @@ from typing import Any, Literal, Protocol, TypeVar
 
 import torch
 from torch import nn
+from vllm.utils.torch_utils import set_default_torch_dtype
 
 from vllm_omni.diffusion.weight_management.errors import ConstructionError, LifecycleError
 from vllm_omni.diffusion.weight_management.interfaces import WeightStack
@@ -300,7 +301,11 @@ def _hf_dispatch(cls: type[ModelT], model: str, subfolder: str | None, kwargs: d
     if set(options) - allowed:
         raise ConstructionError(f"unsupported HF constructor arguments: {', '.join(sorted(set(options) - allowed))}")
     constructor = getattr(cls, "from_config" if issubclass(cls, ModelMixin) else "_from_config")
-    result = constructor(config, **options)
+    if issubclass(cls, ModelMixin) and dtype is not None:
+        with set_default_torch_dtype(dtype):
+            result = constructor(config, **options)
+    else:
+        result = constructor(config, **options)
     if not isinstance(result, cls):
         raise ConstructionError(
             f"HF configuration factory must return an instance of {cls.__module__}.{cls.__qualname__}",
