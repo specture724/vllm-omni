@@ -259,11 +259,18 @@ tensors by component and dtype into deterministic private layouts. Aliases share
 one extent; strides and storage spans are preserved. Layout fingerprints carry
 the `/private` suffix. Group confirmation is required before allocation. Capacity
 terms include the largest host tensor and two 256 MiB staging buffers when host
-Units exist. Shared mappings, distributed shards and deployment propagation are
-deferred; this profile keeps all host allocations process-private.
+Units exist. Shared mappings and distributed shards are deferred; this profile
+keeps all host allocations process-private.
 
 The direct-worker ID path validates 32 lowercase hexadecimal characters before
-topology exchange; StageRuntime ID propagation remains deferred.
+topology exchange. `StageRuntime` generates one ID per runtime lifetime and
+propagates it through local startup and master registration before diffusion
+process construction. Headless replicas reject a conflicting configuration ID.
+The internal configuration field survives worker serialization and deepcopy.
+An unset ID produces a replica-local, unscoped HWM proposal. The
+[stage runtime contract](../stage_runtime.md) owns this propagation;
+`tests/engine/test_diffusion_deployment_id.py` and
+`host/test_deployment_id.py` cover it on CPU.
 
 The private sharing plan contains no shared sets. Election records carry each
 rank's exact layout demand and a fresh capacity observation for replica-wide

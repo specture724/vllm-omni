@@ -1465,6 +1465,8 @@ class OmniDiffusionConfig:
     extras: dict[str, Any] = field(default_factory=dict)
     weight_sharing: "SharedWeightGroupConfig | None" = field(default=None, init=False, repr=False, compare=False)
 
+    deployment_id: str | None = field(default=None, init=False, repr=False, compare=False)
+
     @property
     def is_moe(self) -> bool:
         num_experts = self.tf_model_config.get("num_experts", None)

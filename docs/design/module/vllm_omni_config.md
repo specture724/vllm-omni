@@ -106,6 +106,12 @@ parallel input is effective for a diffusion stage.
 
 ## Safe-change guide while deferred
 
+`OmniDiffusionConfig.deployment_id` is orchestration-owned runtime state.
+Constructor, `from_kwargs`, and YAML configuration cannot supply it. It is
+excluded from representation and equality, and retained by deepcopy and worker
+serialization. `_DIFFUSION_INTERNAL_FIELDS` classifies it alongside
+`ray_worker_env`; existing field enumeration and normalization remain unchanged.
+
 Changes should trace every affected producer to its runtime consumer and test
 the structured pipeline, CLI, and deployment paths that are actually supported.
 For inherited vLLM fields, tests should separately cover constructor behavior
