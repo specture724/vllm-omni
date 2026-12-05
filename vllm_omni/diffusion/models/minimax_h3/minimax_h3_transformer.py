@@ -307,6 +307,7 @@ def _split_grouped_qkv(
     heads_per_group: int,
     head_dim: int,
 ) -> tuple[torch.Tensor, ...]:
+    """Split grouped checkpoint rows into packed Q/K/V tensors; reject incompatible row counts."""
     per_group = (heads_per_group + 2) * head_dim
     expected_out = num_query_groups * per_group
     if weight.shape[0] != expected_out:
@@ -336,6 +337,7 @@ def _reorder_grouped_qkv_to_qkv(
     heads_per_group: int,
     head_dim: int,
 ) -> torch.Tensor:
+    """Pack checkpoint group rows as Q/K/V, preserving dtype and trailing dimensions."""
     return torch.cat(
         _split_grouped_qkv(
             weight, num_query_groups=num_query_groups, heads_per_group=heads_per_group, head_dim=head_dim
@@ -1353,9 +1355,6 @@ class MiniMaxH3DiTModel(nn.Module):
                 weight_loader(param, loaded_weight, layout)
                 qkv_parts.setdefault(name, set()).add(layout)
             elif name.endswith((".attn.qkv_proj.weight", ".attn.qkv_proj.weight_scale")):
-                # The native checkpoint groups Q/K/V per head for both the
-                # weight and its scale. Load projections directly so native TP
-                # slicing and meta-target copies happen before payload reads.
                 if name.endswith(".weight_scale") and loaded_weight.numel() == 1:
                     weight_loader(param, loaded_weight)
                 else:

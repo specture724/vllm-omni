@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""Grouped native H3 QKV stays lazy through native TP parameter loaders."""
+
 from dataclasses import replace
 
 import pytest

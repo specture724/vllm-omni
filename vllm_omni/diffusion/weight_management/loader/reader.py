@@ -265,6 +265,7 @@ def _source_indices(plan: _SlicePlan, start: int, stop: int) -> torch.Tensor:
 
 
 def _regular_intervals(plan: _SlicePlan) -> list[tuple[int, int]] | None:
+    """Return selected source spans, or None when composition needs the element-index fallback."""
     intervals = [(0, plan.meta.numel())]
     for step in reversed(plan.steps):
         if step.logical_identity:
