@@ -32,11 +32,54 @@ class ManifestEntry:
 
 
 @dataclass(frozen=True)
+class WriteGroup:
+    """Opaque final tensors that must have one producer, declared by Loader."""
+
+    key: str
+    tensors: tuple[str, ...]
+    collective: Literal["tp"] | None = None
+
+
+@dataclass(frozen=True)
 class ExpectedManifest:
     """Versioned, name-sorted projection of the final catalog; no live tensors."""
 
     version: int
     entries: tuple[ManifestEntry, ...]
+    write_groups: tuple[WriteGroup, ...] = ()
+
+    def __post_init__(self) -> None:
+        """Reject ambiguous groups before any host allocation or producer assignment."""
+        if not isinstance(self.write_groups, tuple):
+            raise PreflightError("manifest write groups must be an immutable tuple")
+        names = {entry.name for entry in self.entries}
+        keys: set[str] = set()
+        grouped: set[str] = set()
+        for group in self.write_groups:
+            if (
+                not isinstance(group.key, str)
+                or not group.key
+                or not isinstance(group.tensors, tuple)
+                or group.key in keys
+                or not group.tensors
+                or not all(isinstance(name, str) and name for name in group.tensors)
+                or group.collective not in (None, "tp")
+                or len(set(group.tensors)) != len(group.tensors)
+                or set(group.tensors) - names
+                or grouped.intersection(group.tensors)
+            ):
+                raise PreflightError("invalid or overlapping manifest write group", where=group.key)
+            keys.add(group.key)
+            grouped.update(group.tensors)
+
+    def write_groups_digest(self) -> str:
+        """Hash semantic groups separately from content/layout and producer choices."""
+        return metadata_digest(
+            [
+                {"key": group.key, "tensors": sorted(group.tensors), "collective": group.collective}
+                for group in sorted(self.write_groups, key=lambda group: group.key)
+            ]
+        )
 
     def component(self, name: str) -> tuple[ManifestEntry, ...]:
         """Return the canonical entries owned by a component."""
@@ -110,7 +153,7 @@ def metadata_digest(value: object) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def expected_manifest(catalog: ComponentCatalog) -> ExpectedManifest:
+def expected_manifest(catalog: ComponentCatalog, *, write_groups: tuple[WriteGroup, ...] = ()) -> ExpectedManifest:
     """Project canonical catalog tensors, excluding separately declared dynamic slots."""
     catalog.require_complete()
     entries = []
@@ -142,4 +185,4 @@ def expected_manifest(catalog: ComponentCatalog) -> ExpectedManifest:
                     tensor.name in entry.finalize_replaced,
                 )
             )
-    return ExpectedManifest(1, tuple(sorted(entries, key=lambda entry: entry.name)))
+    return ExpectedManifest(1, tuple(sorted(entries, key=lambda entry: entry.name)), write_groups)

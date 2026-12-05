@@ -36,6 +36,8 @@ _MESSAGE_FIELDS = {
         "file_count": int,
     },
     "HANDOFF": {"final_digest": str, "seq": int, "count": int, "files": list},
+    "GRANT": {"rank": int, "group_digest": str, "seq": int, "count": int, "files": list},
+    "QUIESCENT": {"rank": int, "final_digest": str},
     "ABORT": {"writer_pid": int, "writer_stage_id": int, "reason": str},
 }
 
@@ -84,7 +86,7 @@ def _validate(message: object) -> dict[str, object]:
         raise ProtocolError("negative message field")
     if kind == "HELLO" and (result["access"] not in ("waiter", "producer") or result["pid"] == 0):
         raise ProtocolError("invalid HELLO identity or access")
-    if kind == "HANDOFF":
+    if kind in ("HANDOFF", "GRANT"):
         files = result["files"]
         assert isinstance(files, list)
         if (
@@ -136,7 +138,7 @@ def send_packet(connection: socket.socket, packet: Packet) -> None:
 def _validate_fd_count(message: Mapping[str, object], fds: Sequence[int]) -> None:
     """Require exactly one descriptor per handoff file and none otherwise."""
     files = message.get("files")
-    expected = len(files) if message["type"] == "HANDOFF" and isinstance(files, list) else 0
+    expected = len(files) if message["type"] in ("HANDOFF", "GRANT") and isinstance(files, list) else 0
     if len(fds) != expected:
         raise ProtocolError("descriptor count mismatch")
 
@@ -198,14 +200,36 @@ def handoff_packets(final_digest: str, files: Sequence[tuple[str, int, int]]) ->
     return tuple(packets)
 
 
+def grant_packets(rank: int, group_digest: str, files: Sequence[tuple[str, int, int]]) -> tuple[Packet, ...]:
+    """Batch writable descriptors only for an authenticated replica member."""
+    ordered = sorted(files)
+    if not ordered or len({key for key, _, _ in ordered}) != len(ordered):
+        raise ProtocolError("grant requires unique nonempty files")
+    count = (len(ordered) + MAX_PACKET_FDS - 1) // MAX_PACKET_FDS
+    packets = []
+    for seq, start in enumerate(range(0, len(ordered), MAX_PACKET_FDS)):
+        batch = ordered[start : start + MAX_PACKET_FDS]
+        message = make_packet(
+            "GRANT",
+            rank=rank,
+            group_digest=group_digest,
+            seq=seq,
+            count=count,
+            files=[[key, size] for key, _, size in batch],
+        ).message
+        packets.append(Packet(message, tuple(fd for _, fd, _ in batch)))
+    return tuple(packets)
+
+
 class HandoffReceiver:
     """Own partial descriptor batches and release them on abort or corruption."""
 
-    def __init__(self, expected_file_count: int) -> None:
+    def __init__(self, expected_file_count: int, *, grant: tuple[int, str] | None = None) -> None:
         """Set the exact file count advertised by the authenticated STATUS."""
         if expected_file_count < 1:
             raise ProtocolError("handoff requires a positive file count")
         self.expected_file_count = expected_file_count
+        self._grant = grant
         self.files: list[tuple[str, int, int]] = []
         self.final_digest: str | None = None
         self._next = 0
@@ -219,13 +243,19 @@ class HandoffReceiver:
             count = (self.expected_file_count + MAX_PACKET_FDS - 1) // MAX_PACKET_FDS
             if (
                 self.complete
-                or message["type"] != "HANDOFF"
+                or message["type"] != ("HANDOFF" if self._grant is None else "GRANT")
                 or message["seq"] != self._next
                 or message["count"] != count
             ):
                 raise ProtocolError("handoff sequence mismatch or ABORT")
-            if self.final_digest is not None and message["final_digest"] != self.final_digest:
-                raise ProtocolError("handoff digest changed")
+            if self._grant is not None:
+                if (message["rank"], message["group_digest"]) != self._grant:
+                    raise ProtocolError("producer grant owner or group digest mismatch")
+                digest = cast(str, message["group_digest"])
+            else:
+                digest = cast(str, message["final_digest"])
+            if self.final_digest is not None and digest != self.final_digest:
+                raise ProtocolError("file batch digest changed")
             files = cast(list[list[object]], message["files"])
             expected = min(MAX_PACKET_FDS, self.expected_file_count - len(self.files))
             if len(files) != expected:
@@ -237,7 +267,7 @@ class HandoffReceiver:
                     raise ProtocolError("handoff files are not strictly ordered")
                 previous = key
             self.files.extend((cast(str, item[0]), fd, cast(int, item[1])) for item, fd in zip(files, packet.fds))
-            self.final_digest = cast(str, message["final_digest"])
+            self.final_digest = digest
             self._next += 1
             self.complete = self._next == count
         except BaseException:

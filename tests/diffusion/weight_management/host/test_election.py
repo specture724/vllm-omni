@@ -12,6 +12,7 @@ from tests.diffusion.weight_management.host.test_layout import Entry, request
 from vllm_omni.diffusion.weight_management.errors import LifecycleError
 from vllm_omni.diffusion.weight_management.host import HostWeightManagerImpl, LocalRecord
 from vllm_omni.diffusion.weight_management.interfaces import RankFingerprints, Topology
+from vllm_omni.diffusion.weight_management.loader import ExpectedManifest
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -26,7 +27,7 @@ def test_private_election_reports_demand_and_fresh_capacity(nonempty, monkeypatc
         if nonempty
         else SimpleNamespace(units=(), sharded={}, staging_bytes=0, transient_bytes=0, shapes_final=True)
     )
-    manifest = SimpleNamespace(entries=(Entry("encoder.a"),), digest=lambda names: "digest")
+    manifest = ExpectedManifest(1, (Entry("encoder.a"),))
     host_layout = manager.layout(SimpleNamespace(host_request=lambda: req), manifest)
     fingerprints = (RankFingerprints(0, {}, host_layout.plan_fingerprint, {}),)
     with pytest.raises(LifecycleError, match="confirmed layout"):

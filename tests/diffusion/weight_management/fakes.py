@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import torch
 from torch import nn
 
+from vllm_omni.diffusion.weight_management.host.layout import LocalFileLayout
 from vllm_omni.diffusion.weight_management.interfaces import (
     AllGatherGroups,
     Elections,
@@ -19,6 +20,7 @@ from vllm_omni.diffusion.weight_management.interfaces import (
     StartupContext,
     Topology,
 )
+from vllm_omni.diffusion.weight_management.loader.manifest import ExpectedManifest, ManifestEntry
 from vllm_omni.diffusion.weight_management.startup import ResourceKind, ResourceLedger
 
 
@@ -69,13 +71,14 @@ class FakePlacementPlan:
 @dataclass
 class FakePreflight:
     content_identities: dict[str, str]
-    expected_manifest: dict[str, tuple[tuple[int, ...], torch.dtype]]
+    expected_manifest: ExpectedManifest
 
 
 @dataclass
 class FakeHostLayout:
     plan_fingerprint: str = "fake-plan-fp"
     bound_groups: AllGatherGroups | None = None
+    local_files: tuple[LocalFileLayout, ...] = ()
 
     def bind_groups(self, groups: AllGatherGroups) -> None:
         self.bound_groups = groups
@@ -196,7 +199,9 @@ class FakeLoader:
         self.events.append("loader.preflight")
         return FakePreflight(
             content_identities={"dit": "fake-dit-id"},
-            expected_manifest={"0.weight": ((4, 4), torch.float32)},
+            expected_manifest=ExpectedManifest(
+                1, (ManifestEntry("0.weight", "dit", "parameter", (4, 4), torch.float32, (4, 1), 64, (), False),)
+            ),
         )
 
     def write(self, model: nn.Module, storage: FakeHostStorage, transaction: FakeLoadTransaction) -> None:

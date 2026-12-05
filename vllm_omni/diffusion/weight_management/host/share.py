@@ -10,11 +10,12 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
-from ..errors import LifecycleError
+from ..errors import LifecycleError, PreflightError
 from .record import LocalKey
 
 if TYPE_CHECKING:
     from ..interfaces import Fingerprints, RankFingerprints, Topology
+    from ..loader import ExpectedManifest
     from .election import ElectionRecord
 
 LocalRole = Literal["none", "private", "coordinator", "producer", "waiter"]
@@ -112,3 +113,23 @@ def resolve_roles(plan: SharePlan, records: Sequence[ElectionRecord]) -> tuple[L
             else:
                 roles[rank] = "private"
     return tuple(roles)
+
+
+def contribution_groups(local_names: frozenset[str], expected: ExpectedManifest) -> tuple[tuple[str, ...], ...]:
+    """Keep Loader-declared outputs atomic and reject mixed host/device groups."""
+    groups = []
+    grouped: set[str] = set()
+    for group in expected.write_groups:
+        selected = local_names.intersection(group.tensors)
+        if selected and selected != set(group.tensors):
+            raise PreflightError("write group mixes local host and other targets", where=group.key)
+        if selected:
+            groups.append(tuple(sorted(selected)))
+            grouped.update(selected)
+    groups.extend((name,) for name in sorted(local_names - grouped))
+    return tuple(sorted(groups))
+
+
+def assign_groups(groups: tuple[tuple[str, ...], ...], members: tuple[int, ...]) -> dict[str, int]:
+    """Assign disjoint complete semantic groups after the replica writer election."""
+    return {name: members[index % len(members)] for index, group in enumerate(groups) for name in group}

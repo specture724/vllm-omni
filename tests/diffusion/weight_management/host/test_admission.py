@@ -19,6 +19,7 @@ from vllm_omni.diffusion.weight_management.host.layout import HostDemand
 from vllm_omni.diffusion.weight_management.host.record import LocalRecord
 from vllm_omni.diffusion.weight_management.host.share import ShareSet
 from vllm_omni.diffusion.weight_management.interfaces import Elections, RankFingerprints, Topology
+from vllm_omni.diffusion.weight_management.loader import ExpectedManifest
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -46,7 +47,7 @@ def election(rank, *, local=100, staging=10, transient=30, available=1000):
 
 
 def plan(size, *sets):
-    indices = [None] * size
+    indices: list[int | None] = [None] * size
     for index, shared in enumerate(sets):
         for rank in shared.members:
             indices[rank] = index
@@ -191,7 +192,7 @@ def test_real_manager_private_startup_contract_and_cleanup(nonempty, monkeypatch
         else SimpleNamespace(units=(), sharded={}, staging_bytes=0, transient_bytes=0, shapes_final=True)
     )
     entries = (Entry("encoder.a"),) if nonempty else ()
-    expected = SimpleNamespace(entries=entries, digest=lambda names: "digest")
+    expected = ExpectedManifest(1, entries)
     host_layout = manager.layout(SimpleNamespace(host_request=lambda: req), expected)
     host_layout.bind_groups({})
     plan = manager.share_plan(topo, (RankFingerprints(0, {}, host_layout.plan_fingerprint, {}),))

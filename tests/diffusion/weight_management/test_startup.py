@@ -4,11 +4,15 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 import torch.distributed as dist
 
 from tests.diffusion.weight_management.fakes import (
     FakeHostLayout,
+    FakeHostWeightManager,
+    FakeLoader,
     FakeMemoryPools,
     FakePlacementPlan,
     FakeSharePlan,
@@ -22,9 +26,36 @@ from vllm_omni.diffusion.weight_management.interfaces import (
     RankFingerprints,
     Topology,
 )
-from vllm_omni.diffusion.weight_management.startup import run_unified_startup
+from vllm_omni.diffusion.weight_management.loader.manifest import WriteGroup
+from vllm_omni.diffusion.weight_management.startup import EntryPointFactory, run_unified_startup
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
+
+
+def test_startup_forwards_declared_write_groups_to_host_planning(monkeypatch):
+    """The existing fingerprint round carries actual Loader groups to host scheduling."""
+    groups = (WriteGroup("layer", ("0.weight",), "tp"),)
+    preflight = FakeLoader.preflight
+    share_plan = FakeHostWeightManager.share_plan
+    observed = []
+
+    def declared(loader, catalog, plan):
+        """Supply Loader-owned output metadata at its public preflight seam."""
+        result = preflight(loader, catalog, plan)
+        return replace(result, expected_manifest=replace(result.expected_manifest, write_groups=groups))
+
+    def observe(manager, topology, fingerprints):
+        """Observe the point-one payload through the host's public scheduling seam."""
+        observed.append(fingerprints[0].write_groups)
+        return share_plan(manager, topology, fingerprints)
+
+    monkeypatch.setattr(FakeLoader, "preflight", declared)
+    monkeypatch.setattr(FakeHostWeightManager, "share_plan", observe)
+    handle = run_unified_startup(make_startup_context(), factory=FakeStackFactory())
+    try:
+        assert observed == [groups]
+    finally:
+        handle.close()
 
 
 def test_unified_startup_happy_path_states_pools_and_close(monkeypatch):

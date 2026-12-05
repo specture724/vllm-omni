@@ -1,0 +1,163 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""Pure producer selection under actual collective-cohort ownership constraints."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from typing import TYPE_CHECKING
+
+from vllm_omni.diffusion.weight_management.errors import PreflightError
+
+if TYPE_CHECKING:
+    from vllm_omni.diffusion.weight_management.host.election import ElectionRecord
+    from vllm_omni.diffusion.weight_management.host.share import SharePlan
+    from vllm_omni.diffusion.weight_management.interfaces import Fingerprints, ParallelCoordinate, Topology
+    from vllm_omni.diffusion.weight_management.loader.manifest import WriteGroup
+
+
+def select_collective_producers(
+    cohorts: Sequence[tuple[int, ...]],
+    share_sets: Sequence[tuple[int, ...]],
+    *,
+    forced: frozenset[int] = frozenset(),
+    forbidden: frozenset[int] = frozenset(),
+    rotation: int = 0,
+) -> tuple[int, ...]:
+    """Select whole cohorts while covering each writable sharing set exactly once.
+
+    Forced ranks materialize private or device outputs. Forbidden ranks consume
+    remote host outputs. Cohorts and sharing sets are explicit confirmed metadata;
+    this function never interprets model names, tensor names, or quantization.
+    Raise PreflightError when no coherent collective producer projection exists.
+    """
+    tiles = tuple(frozenset(cohort) for cohort in cohorts)
+    sets = tuple(frozenset(members) for members in share_sets)
+    ranks = frozenset(rank for tile in tiles for rank in tile)
+    if (
+        any(not tile or len(tile) != len(cohort) for tile, cohort in zip(tiles, cohorts))
+        or sum(map(len, tiles)) != len(ranks)
+        or any(not members or len(members) != len(original) for members, original in zip(sets, share_sets))
+        or sum(map(len, sets)) != len(frozenset(rank for members in sets for rank in members))
+        or (forced | forbidden) - ranks
+        or any(members - ranks for members in sets)
+        or forced & forbidden
+    ):
+        raise PreflightError("invalid collective producer constraints")
+    choices = tuple(
+        index
+        for index, tile in enumerate(tiles)
+        if not tile & forbidden and all(len(tile & members) <= 1 for members in sets)
+    )
+    mandatory = frozenset(index for index, tile in enumerate(tiles) if tile & forced)
+    if mandatory - set(choices):
+        raise PreflightError("no coherent collective producer assignment")
+    ordered = choices[rotation % len(choices) :] + choices[: rotation % len(choices)] if choices else ()
+
+    def solve(selected: frozenset[int]) -> frozenset[int] | None:
+        """Extend a partial exact cover, choosing the most constrained remaining set."""
+        materializers = frozenset(rank for index in selected for rank in tiles[index])
+        counts = tuple(len(members & materializers) for members in sets)
+        if any(count > 1 for count in counts):
+            return None
+        missing = [index for index, count in enumerate(counts) if count == 0]
+        if not missing:
+            return selected
+        candidates = {
+            index: tuple(
+                choice
+                for choice in ordered
+                if choice not in selected
+                and tiles[choice] & sets[index]
+                and all(not counts[other] or not tiles[choice] & members for other, members in enumerate(sets))
+            )
+            for index in missing
+        }
+        target = min(missing, key=lambda index: len(candidates[index]))
+        for choice in candidates[target]:
+            result = solve(selected | {choice})
+            if result is not None:
+                return result
+        return None
+
+    selected = solve(mandatory)
+    if selected is None:
+        raise PreflightError("no coherent collective producer assignment")
+    return tuple(sorted(rank for index in selected for rank in tiles[index]))
+
+
+def assign_collective_groups(
+    topology: Topology,
+    share_plan: SharePlan,
+    records: Sequence[ElectionRecord],
+    fingerprints: Fingerprints,
+) -> dict[str, tuple[int, ...]]:
+    """Resolve declared TP groups from confirmed presence, placement and elections.
+
+    TP cohorts use the independent sp/pp/cfg/dp coordinates of the established
+    RankGenerator. EP and FS may overlap TP, so they do not split its cohorts.
+    Return selected replica ranks per collective group, before host allocation.
+    """
+    from vllm_omni.diffusion.weight_management.host.share import resolve_roles
+
+    if len(topology.coordinates) != topology.world_size or tuple(fp.rank for fp in fingerprints) != tuple(
+        range(topology.world_size)
+    ):
+        raise PreflightError("collective assignment requires complete confirmed rank metadata")
+    roles = resolve_roles(share_plan, records)
+    tiles_by_axes: dict[tuple[ParallelCoordinate, ...], list[int]] = {}
+    for rank, coordinate in enumerate(topology.coordinates):
+        axes = (coordinate.sp, coordinate.pp, coordinate.cfg, coordinate.dp)
+        tiles_by_axes.setdefault(axes, []).append(rank)
+    cohorts = tuple(tuple(ranks) for ranks in tiles_by_axes.values())
+    for ranks in cohorts:
+        sizes = {topology.coordinates[rank].tp.size for rank in ranks}
+        coordinates = {topology.coordinates[rank].tp.rank for rank in ranks}
+        if sizes != {len(ranks)} or coordinates != set(range(len(ranks))):
+            raise PreflightError("confirmed coordinates do not form complete TP cohorts")
+    declared: dict[str, dict[int, WriteGroup]] = {}
+    for fingerprint in fingerprints:
+        keys: set[str] = set()
+        for group in fingerprint.write_groups:
+            if group.key in keys:
+                raise PreflightError("duplicate confirmed write group", where=group.key)
+            keys.add(group.key)
+            declared.setdefault(group.key, {})[fingerprint.rank] = group
+    result: dict[str, tuple[int, ...]] = {}
+    for rotation, (key, groups) in enumerate(sorted(declared.items())):
+        if not any(group.collective == "tp" for group in groups.values()):
+            continue
+        exemplar = next(iter(groups.values()))
+        if any(group.collective != "tp" or set(group.tensors) != set(exemplar.tensors) for group in groups.values()):
+            raise PreflightError("collective write group declarations disagree", where=key)
+        participants = frozenset(groups)
+        active_cohorts = tuple(cohort for cohort in cohorts if participants.intersection(cohort))
+        if any(not set(cohort) <= participants for cohort in active_cohorts):
+            raise PreflightError("collective write group is absent on part of a TP cohort", where=key)
+        local: set[int] = set()
+        for rank, group in groups.items():
+            selected = set(group.tensors).intersection(fingerprints[rank].local_host_tensors)
+            if selected and selected != set(group.tensors):
+                raise PreflightError("collective outputs mix local-host and independent targets", where=key)
+            if selected:
+                local.add(rank)
+        forced = participants - local
+        forced |= frozenset(rank for rank in local if roles[rank] in ("private", "none"))
+        forbidden = frozenset(rank for rank in local if roles[rank] == "waiter")
+        required = []
+        for share_set in share_plan.sets:
+            members = tuple(rank for rank in share_set.members if rank in local)
+            if not members:
+                continue
+            if len(members) != len(share_set.members):
+                raise PreflightError("sharing members disagree on collective local-host targets", where=key)
+            if roles[members[0]] in ("coordinator", "producer"):
+                required.append(members)
+        result[key] = select_collective_producers(
+            active_cohorts,
+            required,
+            forced=forced,
+            forbidden=forbidden,
+            rotation=rotation,
+        )
+    return result

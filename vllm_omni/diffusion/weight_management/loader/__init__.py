@@ -12,9 +12,18 @@ from vllm_omni.diffusion.weight_management.loader.manifest import (
     FinalEntry,
     FinalManifest,
     ManifestEntry,
+    WriteGroup,
 )
 
-__all__ = ["ExpectedManifest", "FinalEntry", "FinalManifest", "ManifestEntry", "Preflight", "create_loader"]
+__all__ = [
+    "ExpectedManifest",
+    "FinalEntry",
+    "FinalManifest",
+    "ManifestEntry",
+    "WriteGroup",
+    "Preflight",
+    "create_loader",
+]
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.weight_management.loader.loader import UnifiedLoader

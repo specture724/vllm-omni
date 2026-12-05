@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import mmap
 import os
 import socket
 from pathlib import Path
@@ -54,3 +55,52 @@ class SysApi:
             fcntl.fcntl(fd, getattr(fcntl, "F_ADD_SEALS", F_ADD_SEALS), REQUIRED_SEALS)
         finally:
             os.close(fd)
+
+    def create_memfd(self, key: str, size: int) -> int:
+        """Create a sized, sealable, close-on-exec memory file or release it."""
+        fd = os.memfd_create(f"vllm-omni-hwm:{key}", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+        try:
+            os.ftruncate(fd, size)
+            return fd
+        except BaseException:
+            os.close(fd)
+            raise
+
+    def map_file(self, fd: int, size: int, *, read_only: bool) -> mmap.mmap:
+        """Map shared file bytes with DONTFORK, unwinding a failed advice call."""
+        mapping = mmap.mmap(
+            fd, size, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ | (0 if read_only else mmap.PROT_WRITE)
+        )
+        try:
+            mapping.madvise(mmap.MADV_DONTFORK)
+            return mapping
+        except BaseException:
+            mapping.close()
+            raise
+
+    def reopen_readonly(self, fd: int) -> int:
+        """Reopen before sealing so kernels before 6.7 permit shared RO mappings."""
+        return os.open(self.proc_root / "self" / "fd" / str(fd), os.O_RDONLY | os.O_CLOEXEC)
+
+    def fd_state(self, fd: int) -> tuple[os.stat_result, int, int, bool]:
+        """Sample file identity, open access mode and actual kernel seal bits."""
+        import fcntl
+
+        return os.fstat(fd), fcntl.fcntl(fd, fcntl.F_GETFL), fcntl.fcntl(fd, F_GET_SEALS), os.get_inheritable(fd)
+
+    def seal_file(self, fd: int) -> None:
+        """Apply all four irreversible write, size and seal protections."""
+        import fcntl
+
+        fcntl.fcntl(fd, F_ADD_SEALS, REQUIRED_SEALS)
+
+    def writable_mappings(self, fd: int) -> bool:
+        """Check this process for writable mappings of a memory-file inode."""
+        stat = os.fstat(fd)
+        device = (os.major(stat.st_dev), os.minor(stat.st_dev))
+        for line in self.read_text(self.proc_root / "self" / "maps").splitlines():
+            fields = line.split()
+            if len(fields) >= 5 and "w" in fields[1] and int(fields[4]) == stat.st_ino:
+                if tuple(int(value, 16) for value in fields[3].split(":")) == device:
+                    return True
+        return False

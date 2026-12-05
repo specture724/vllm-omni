@@ -10,20 +10,23 @@ from typing import TYPE_CHECKING
 
 from ..errors import ConfigError, LifecycleError, StackUnavailableError
 from .admission import admit
-from .election import Election, ElectionRecord, SharePlan
+from .assignment import assign_collective_groups
+from .election import Election, ElectionRecord, SharePlan, elect_shared
 from .layout import HostLayout, build_layout
 from .local_storage import PrivateHostStorage
 from .record import LocalRecord, read_local_record
+from .share import assign_groups, build_share_plan, contribution_groups, resolve_roles
+from .storage import CompositeHostStorage
 from .sysapi import SysApi
 
 if TYPE_CHECKING:
-    from ..interfaces import Elections, Fingerprints, StartupContext, Topology
+    from ..interfaces import Elections, Fingerprints, HostStorage, StartupContext, Topology
     from ..loader import ExpectedManifest
     from ..offload import PlacementPlan
 
 
 class HostWeightManagerImpl:
-    """Coordinate local observations, private layout, election and storage ownership."""
+    """Coordinate observations, sharing elections, admission and local storage ownership."""
 
     def __init__(self, ctx: StartupContext, *, sysapi: SysApi | None = None) -> None:
         """Keep ctx and the chosen OS boundary without sampling or acquiring resources."""
@@ -31,6 +34,12 @@ class HostWeightManagerImpl:
         self._sysapi = sysapi if sysapi is not None else SysApi()
         self._layout: HostLayout | None = None
         self._election: Election | None = None
+        self._topology: Topology | None = None
+        self._share_plan: SharePlan | None = None
+        self._fingerprints: Fingerprints | None = None
+        self._expected_digest = ""
+        self._groups: tuple[tuple[str, ...], ...] = ()
+        self._group_digest = ""
         self._admitted = False
         self._allocated = False
 
@@ -51,8 +60,14 @@ class HostWeightManagerImpl:
         """Cache one validated private layout before election or allocation."""
         if self._layout is not None:
             raise LifecycleError("host layout already computed")
-        self._layout = build_layout(plan.host_request(), expected_manifest)
-        return self._layout
+        layout = build_layout(plan.host_request(), expected_manifest)
+        names = frozenset(tensor.name for file in layout.local_files for tensor in file.tensors)
+        groups = contribution_groups(names, expected_manifest)
+        self._expected_digest = expected_manifest.digest(names)
+        self._group_digest = expected_manifest.write_groups_digest()
+        self._groups = groups
+        self._layout = layout
+        return layout
 
     def _require_layout(self) -> HostLayout:
         """Return the confirmed layout or reject an out-of-order lifecycle call."""
@@ -61,21 +76,38 @@ class HostWeightManagerImpl:
         return self._layout
 
     def share_plan(self, topology: Topology, fingerprints: Fingerprints) -> SharePlan:
-        """Choose private storage for each nonempty rank, without shared elections."""
+        """Retain confirmed topology and compute pure local sharing membership."""
         self._require_layout()
-        if tuple(fp.rank for fp in fingerprints) != tuple(range(topology.world_size)):
-            raise LifecycleError("host fingerprints must cover replica ranks in order")
-        reasons = tuple(
-            "basic profile uses private host storage" if fp.plan_fingerprint else None for fp in fingerprints
-        )
-        return SharePlan(topology.deployment_id, topology.deployment_scoped, (), (None,) * topology.world_size, reasons)
+        if self._share_plan is not None:
+            raise LifecycleError("host sharing plan already computed")
+        plan = build_share_plan(topology, fingerprints)
+        self._topology = topology
+        self._fingerprints = fingerprints
+        self._share_plan = plan
+        return plan
 
     def elect(self, share_plan: SharePlan) -> Election:
-        """Sample fresh availability and cache a resource-free private decision."""
+        """Sample fresh availability and cache the fixed local election decision."""
         layout = self._require_layout()
         if self._election is not None:
             raise LifecycleError("host election already created")
+        if share_plan is not self._share_plan or self._topology is None:
+            raise LifecycleError("host election requires its confirmed sharing plan")
         local = self.local_record()
+        shared = share_plan.set_for(self._ctx.rank)
+        if shared is not None:
+            self._election = elect_shared(
+                shared,
+                deployment_id=share_plan.deployment_id,
+                expected_digest=self._expected_digest,
+                rank=self._ctx.rank,
+                stage_id=self._topology.stage_id,
+                demand=layout.demand(),
+                available_bytes=local.available_bytes,
+                file_count=len(layout.local_files),
+                member_pids={record.rank: record.pid for record in self._topology.records},
+            )
+            return self._election
         has_local = bool(layout.local_files)
         record = ElectionRecord(
             self._ctx.rank,
@@ -92,13 +124,48 @@ class HostWeightManagerImpl:
         self._election = Election(record)
         return self._election
 
-    def allocate(self, layout: HostLayout, share_plan: SharePlan, elections: Elections) -> PrivateHostStorage:
-        """Allocate admitted private mappings once; elections own no external resources."""
+    def allocate(self, layout: HostLayout, share_plan: SharePlan, elections: Elections) -> HostStorage:
+        """Allocate once and take election resources only after allocation succeeds."""
         if layout is not self._require_layout() or elections.local is not self._election:
             raise LifecycleError("host allocation does not match confirmed layout and election")
         if not self._admitted or self._allocated:
             raise LifecycleError("host allocation requires unused successful admission")
-        storage = PrivateHostStorage(layout)
+        if share_plan is not self._share_plan or self._topology is None:
+            raise LifecycleError("host allocation requires its confirmed sharing plan")
+        role = resolve_roles(share_plan, elections.records)[self._ctx.rank]
+        shared = share_plan.set_for(self._ctx.rank)
+        owners = assign_groups(self._groups, shared.members) if shared is not None else {}
+        assert self._fingerprints is not None
+        if any(group.collective == "tp" for fingerprint in self._fingerprints for group in fingerprint.write_groups):
+            # shortcut: crossed TP elections fail closed; add coupled election before concurrent TP quantized startup.
+            selected = assign_collective_groups(self._topology, share_plan, elections.records, self._fingerprints)
+            local_names = frozenset(name for group in self._groups for name in group)
+            for group in self._fingerprints[self._ctx.rank].write_groups:
+                if (
+                    role in ("coordinator", "producer")
+                    and group.collective == "tp"
+                    and set(group.tensors) <= local_names
+                ):
+                    assert shared is not None
+                    (owner,) = set(shared.members).intersection(selected[group.key])
+                    owners.update((name, owner) for name in group.tensors)
+        if role in ("none", "private"):
+            private = PrivateHostStorage(layout)
+            elections.local.take_resources().close()
+            self._allocated = True
+            return private
+        storage = CompositeHostStorage(
+            self._ctx,
+            layout,
+            self._topology,
+            share_plan,
+            elections.records,
+            self._expected_digest,
+            owners,
+            self._group_digest,
+            self._sysapi,
+        )
+        storage.adopt_resources(elections.local.take_resources())
         self._allocated = True
         return storage
 

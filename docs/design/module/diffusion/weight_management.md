@@ -214,8 +214,9 @@ native H3 inference or CPU offload.
 storage in the weights pool when the target is `None`. Parameters retain
 identity, subclass, grad flags, loader attributes, and ties through tensor
 swaps. Registered buffers and their aliases bind to the same final view.
-Wrong target layouts, meta host targets, and overlapping canonical storage
-ranges fail before writing. This private dense profile rejects quantized
+Wrong target layouts and overlapping canonical storage ranges fail before
+writing. Shape/dtype/stride-correct meta host targets retain observed write
+coverage without reading lazy payloads. This dense profile rejects quantized
 outputs, fixed overlays, and finalization replacement tensors.
 
 Declared writers, module `load_weights`, and the native pipeline's existing
@@ -234,11 +235,17 @@ Finalization verifies actual canonical/alias bindings and creates the RFC #9875
 section 10.3 `FinalEntry`/`FinalManifest` records from live tensors. Host storage
 keys are canonical names. `live(name)` returns the actual bound objects;
 process-local live references cannot be pickled and are excluded from the
-metadata digest. Write provenance is also excluded from the final digest.
+metadata digest. Write provenance is also excluded from the final digest. CPU destinations have
+`self` provenance, local shared meta destinations have `shared` provenance, and
+Loader-declared sharded meta targets have `out_of_range` provenance.
 
-Storage seals before model evaluation. A dispatch guard rejects managed tensor
-byte writes during seal/eval, binding checks reject replacements or movement,
-and retained read-trap violations fail finalization. Loader keeps read traps
+Storage seals before model evaluation. It may rebind host objects to final CPU
+views during seal. Loader verifies canonical/alias identity, shape, dtype,
+stride, and disjoint extents, then snapshots the new storage before evaluation.
+Shared targets must become CPU; thin out-of-range targets may remain meta.
+Sharded parameters use temporary execution-device placeholders during evaluation
+and restore sealed bindings even on failure. A dispatch guard rejects managed
+byte writes during seal/eval, and retained read-trap violations fail finalization. Loader keeps read traps
 until close; the startup driver closes Loader before commit. Closing or failing
 before successful finalization restores original parameter/buffer bindings and
 drops new device references. Closing after success preserves final model
@@ -277,8 +284,9 @@ supported safetensors dtypes, and no finalization replacements in the expected
 manifest. Eligible fingerprints contain 32 hexadecimal characters. Ineligible
 local layouts append `/private`; layouts without local files use an empty
 fingerprint. The fingerprint describes physical local layout and excludes runtime
-capacity, local observations, and producer assignments. Eligibility alone does
-not allocate shared storage. The current manager still selects private storage.
+capacity, local observations, and producer assignments. `share_plan()` groups
+eligible equal content using confirmed topology and deployment scope. An
+unscoped singleton or unavailable local identity uses private storage.
 
 `flatten_shard_unit()` is the shared pure host and Offloader partition rule.
 It sorts dtype groups and canonical names, preserves storage extents, and rounds
@@ -295,8 +303,8 @@ Capacity terms include pages covering each rank's shard intervals, the largest
 padded thin Unit plus the two largest tensors across thin Units, and complete
 full-then-trim reservations. Staging reserves two 256 MiB buffers when host Units
 exist. The transient bound includes the largest host tensor. These are layout and admission
-contracts. Shared mappings, shard allocation, and replacement relayout remain
-separate storage work; this profile keeps actual host allocations process-private.
+contracts. Local host storage supports shared mappings below. Actual shard
+allocation, reclamation, and replacement relayout remain separate work.
 
 The direct-worker ID path validates 32 lowercase hexadecimal characters before
 topology exchange. `StageRuntime` generates one ID per runtime lifetime and
@@ -308,9 +316,61 @@ An unset ID produces a replica-local, unscoped HWM proposal. The
 `tests/engine/test_diffusion_deployment_id.py` and
 `host/test_deployment_id.py` cover it on CPU.
 
-The private sharing plan contains no shared sets. Election records carry each
-rank's exact layout demand and a fresh capacity observation for replica-wide
-admission. No socket, listener, descriptor or external writer is created.
+Whole-content sharing plans and `resolve_roles()` are pure. Each representative
+atomically binds an abstract Unix `SOCK_SEQPACKET` name or adopts an authenticated
+external writer. Roles stay fixed after collection. Local members of this
+replica's writer are producers; external replicas are waiters. A failed election
+selects private copies for its members before admission. Election records carry
+each rank's exact demand and fresh capacity observation.
+
+Point 1 also carries immutable Loader-declared `WriteGroup` values and exact
+local-backend canonical names. Groups identify outputs that must have one
+producer and may declare a real TP collective. This scheduling metadata has its
+own digest and does not alter content or physical-layout fingerprints. HWM
+rejects groups split between local host and other targets. Uncovered dense
+outputs form singleton groups. It assigns whole groups after election without
+interpreting checkpoint, layer, or quantization names.
+
+For declared TP groups, the pure assignment helper uses confirmed group presence,
+local placement, and the independent SP/PP/CFG/DP coordinates to select complete
+TP cohorts. Private and independent device/shard materializers force selection;
+external local-host waiters forbid it. Every locally produced sharing set must
+have one writer. Crossed independent elections can have no complete producer
+cohort and currently fail before allocation. Cohort-consistent election/retry
+and actual online-quantization/TP numerical gates remain unfinished.
+
+`CompositeHostStorage` creates one sealable memfd per component/dtype file on the
+coordinator. Other producers initially allocate metadata only. `connect_writer()`
+authenticates their rank, stage and PID against Topology and `SO_PEERCRED`, then
+grants the existing file descriptors with a group-control digest. Only assigned
+tensor views are writable; all other targets are meta. Producer computation and
+direct writes can proceed concurrently on disjoint outputs. External replicas
+receive no writable grants and map no weight backing before seal. Writable file
+descriptors are not sub-file byte ACLs; the public target API limits ownership.
+
+Protocol version 1 bounds packets to 64 KiB and 64 descriptors. Grants contain
+control digests and file metadata, not model-sized output-name lists. The
+selector listener serves other clients while producers compute or quiesce.
+Before sealing, every member reopens descriptors read-only, maps RO with
+`MADV_DONTFORK`, and swaps all canonical/alias live objects to final views without
+changing identity, subclass or loader metadata. Exported memoryviews prevent
+closing an mmap still retained by a writable tensor. Members drop all RW views
+and mappings, verify their local inode has no writable mapping, and report
+quiescence. The coordinator bounds this completion phase, checks final digests,
+and applies all four kernel seals only after every member is quiescent.
+A producer failure, timeout, retained RW mapping or seal error poisons startup.
+
+Only sealed read-only descriptors reach HANDOFF. Receivers verify UID, access,
+CLOEXEC, all seal bits, exact file keys/sizes, fixed headers and the shared final
+digest before rebinding. Producers also verify final inode identity. Read-only
+reopen precedes sealing for kernels before 6.7. Election resources transfer only
+after successful local allocation. Memfd/mapping/reopen/seal operations use the
+injectable SysApi boundary; allocation and reopen fault points are wired.
+`host/test_shared_storage.py` exercises the production manager/storage with two
+producers and an external consumer, disjoint direct writes, one backing inode,
+RO/seal checks, late handoff, producer death, owner-exit survival and cleanup.
+These CPU proofs do not establish H3 output parity or sharing performance.
+The full fork descriptor registry remains the separate 03-8 task.
 
 Private storage uses anonymous process-private mappings with `MADV_DONTFORK`.
 The Loader receives strided canonical CPU views during writing. Seal checks
@@ -455,10 +515,11 @@ cache callbacks and verifies exceptional/early-return scope release.
 ## Basic unified activation
 
 `--weight-backend unified --diffusion-offload module` selects module
-offload of DiT and text/image encoders with private CPU storage and rank-local
-staged copies. VAEs stay resident. `none` or an omitted preset keeps weights
+offload of DiT and text/image encoders with admitted CPU storage and rank-local
+staged copies. Eligible colocated replicas share sealed local weights; private
+fallback remains available. VAEs stay resident. `none` or an omitted preset keeps weights
 resident. Python, CLI and stage configuration preserve the preset through the
 same engine projection as the stack selector. Legacy remains the default and
 keeps its existing offload options. New module presets require unified; legacy
-offload flags remain rejected in unified. Advanced presets, custom policies,
-shared host memory and registration fast paths remain outside this profile.
+offload flags remain rejected in unified. Advanced presets, custom policies, actual shard storage, full fork cleanup,
+quantization gates and registration fast paths remain outside this profile.

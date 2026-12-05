@@ -131,11 +131,12 @@ def test_empty_request_has_no_mapping_staging_or_transient():
 def test_manager_layout_is_single_assignment():
     from tests.diffusion.weight_management.fakes import make_startup_context
     from vllm_omni.diffusion.weight_management.host import HostWeightManagerImpl
+    from vllm_omni.diffusion.weight_management.loader import ExpectedManifest
 
     manager = HostWeightManagerImpl(make_startup_context())
     req = SimpleNamespace(units=(), sharded={}, staging_bytes=0, transient_bytes=0, shapes_final=True)
     plan = SimpleNamespace(host_request=lambda: req)
-    expected = SimpleNamespace(entries=(), digest=lambda names: "empty")
+    expected = ExpectedManifest(1, ())
     assert manager.layout(plan, expected).local_files == ()
     with pytest.raises(LifecycleError, match="already computed"):
         manager.layout(plan, expected)

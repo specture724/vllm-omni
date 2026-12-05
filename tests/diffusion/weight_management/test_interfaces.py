@@ -296,11 +296,15 @@ def test_rank_fingerprints_and_aliases():
     assert dict(fingerprints.content_identities) == {"dit": "sha256:aa"}
     assert fingerprints.plan_fingerprint == "sha256:bb"
     assert dict(fingerprints.collective) == {"dit": "sha256:cc"}
+    assert fingerprints.write_groups == ()
+    assert fingerprints.local_host_tensors == ()
     assert [field.name for field in dataclasses.fields(RankFingerprints)] == [
         "rank",
         "content_identities",
         "plan_fingerprint",
         "collective",
+        "write_groups",
+        "local_host_tensors",
     ]
     assert typing.get_origin(Fingerprints) is tuple
     assert typing.get_args(Fingerprints) == (RankFingerprints, Ellipsis)

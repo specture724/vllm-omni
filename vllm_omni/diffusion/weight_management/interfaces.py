@@ -37,7 +37,7 @@ if TYPE_CHECKING:
         MemoryRange,
         SharePlan,
     )
-    from vllm_omni.diffusion.weight_management.loader import ExpectedManifest, FinalManifest, Preflight
+    from vllm_omni.diffusion.weight_management.loader import ExpectedManifest, FinalManifest, Preflight, WriteGroup
     from vllm_omni.diffusion.weight_management.offload import PlacementPlan, Unit
     from vllm_omni.diffusion.weight_management.policy import OffloadPolicy
 
@@ -119,6 +119,8 @@ class RankFingerprints:
     # component name -> digest of this component's AllGather Units, their layout and Transport (RFC 04 section 2);
     # only components that have allgather Units; content identity is grouped by content_identities above
     collective: Mapping[str, str]
+    write_groups: tuple[WriteGroup, ...] = ()
+    local_host_tensors: tuple[str, ...] = ()
 
 
 Fingerprints = tuple[RankFingerprints, ...]  # ordered by rank

@@ -4,17 +4,18 @@
 
 from __future__ import annotations
 
-import ctypes
 import mmap
 import os
 import struct
+import warnings
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
 import torch
 
 from ..errors import AllocationError, FinalizeError, LifecycleError, WriteError
-from .layout import HostLayout
+from .layout import HostLayout, LocalFileLayout
 
 if TYPE_CHECKING:
     from ..loader import FinalManifest
@@ -28,7 +29,7 @@ class Mapping:
     mapping_id: str
     address: int
     length: int
-    kind: Literal["private"] = "private"
+    kind: Literal["private", "shared"] = "private"
 
 
 @dataclass(frozen=True)
@@ -57,7 +58,8 @@ class PrivateHostStorage:
         self._views: dict[str, torch.Tensor] = {}
         self._ranges: dict[str, MemoryRange] = {}
         self._written: set[str] = set()
-        base = flat = view = None
+        base = None
+        views: dict[str, torch.Tensor] = {}
         try:
             for file in layout.local_files:
                 length = (file.size + mmap.PAGESIZE - 1) // mmap.PAGESIZE * mmap.PAGESIZE
@@ -66,20 +68,12 @@ class PrivateHostStorage:
                 base.madvise(mmap.MADV_DONTFORK)
                 base[:8] = struct.pack("<Q", len(file.header))
                 base[8 : 8 + len(file.header)] = file.header
-                address = ctypes.addressof(ctypes.c_char.from_buffer(base))
-                mapping = Mapping(f"private:{file.key}", address, length)
-                for tensor in file.tensors:
-                    if tensor.nbytes:
-                        flat = torch.frombuffer(
-                            base, dtype=tensor.dtype, count=tensor.nbytes // tensor.dtype.itemsize, offset=tensor.offset
-                        )
-                        view = flat.as_strided(tensor.shape, tensor.stride)
-                    else:
-                        view = torch.empty_strided(tensor.shape, tensor.stride, dtype=tensor.dtype)
-                    self._views[tensor.name] = view
-                    self._ranges[tensor.name] = MemoryRange(address + tensor.offset, tensor.nbytes, mapping)
+                views, ranges = mapping_views(file, base, "private")
+                self._views.update(views)
+                self._ranges.update(ranges)
         except BaseException as exc:
-            base = flat = view = None
+            base = None
+            views.clear()
             self.close()
             if not isinstance(exc, Exception):
                 raise
@@ -119,45 +113,7 @@ class PrivateHostStorage:
     def seal(self, final_manifest: FinalManifest) -> None:
         """Verify all final host metadata and live aliases before publishing ranges."""
         self._require_writable()
-        entries = {entry.name: entry for entry in final_manifest.entries}
-        if len(entries) != len(final_manifest.entries):
-            raise FinalizeError("duplicate final manifest tensor")
-        declared = {t.name: t for file in self._layout.local_files for t in file.tensors}
-        if {entry.name for entry in final_manifest.entries if entry.residency == "host"} != set(declared):
-            raise FinalizeError("final host tensor names differ from allocated layout")
-        if self._written != set(declared):
-            raise FinalizeError(f"host tensors not fully written: {sorted(set(declared) - self._written)}")
-        for name, tensor in declared.items():
-            entry = entries.get(name)
-            if entry is None:
-                raise FinalizeError("host tensor missing from final manifest", where=name)
-            expected = {
-                "component": tensor.component,
-                "shape": tensor.shape,
-                "dtype": tensor.dtype,
-                "stride": tensor.stride,
-                "aliases": tensor.aliases,
-                "residency": "host",
-                "storage_key": name,
-            }
-            for field, value in expected.items():
-                if getattr(entry, field) != value:
-                    raise FinalizeError(f"host final {field} mismatch", where=name)
-            view = self._views[name]
-            for alias in (name, *tensor.aliases):
-                live = final_manifest.live(alias)
-                if not live:
-                    raise FinalizeError("host live references are empty", where=alias)
-                for obj in live:
-                    if (
-                        obj.is_meta
-                        or obj.device.type != "cpu"
-                        or obj.dtype != tensor.dtype
-                        or tuple(obj.shape) != tensor.shape
-                        or tuple(obj.stride()) != tensor.stride
-                        or obj.data_ptr() != view.data_ptr()
-                    ):
-                        raise FinalizeError("host live binding mismatch", where=alias)
+        validate_final(self._layout, final_manifest, self._views, self._written)
         self._sealed = True
 
     def ranges(self, unit: Unit) -> list[MemoryRange]:
@@ -165,23 +121,7 @@ class PrivateHostStorage:
         self._require_live()
         if not self._sealed:
             raise LifecycleError("host ranges require sealed storage")
-        try:
-            ranges = sorted((self._ranges[name] for name in unit.tensors), key=lambda r: r.address)
-        except KeyError as exc:
-            raise LifecycleError("Unit contains an unknown host tensor", where=str(exc)) from exc
-        merged: list[MemoryRange] = []
-        for current in ranges:
-            if not current.length:
-                continue
-            if (
-                merged
-                and merged[-1].mapping == current.mapping
-                and merged[-1].address + merged[-1].length == current.address
-            ):
-                previous = merged.pop()
-                current = MemoryRange(previous.address, previous.length + current.length, previous.mapping)
-            merged.append(current)
-        return merged
+        return merged_ranges(self._ranges, unit.tensors)
 
     def close(self) -> None:
         """Drop local views; live model tensors retain mappings until their own release."""
@@ -191,4 +131,133 @@ class PrivateHostStorage:
         self._views.clear()
         self._ranges.clear()
         self._written.clear()
+        for mapping in self._maps:
+            try:
+                mapping.close()
+            except BufferError:
+                pass
         self._maps.clear()
+
+
+def mapping_views(
+    file: LocalFileLayout,
+    mapping: mmap.mmap,
+    kind: Literal["private", "shared"],
+    *,
+    read_only: bool = False,
+    names: frozenset[str] | None = None,
+) -> tuple[dict[str, torch.Tensor], dict[str, MemoryRange]]:
+    """Build strided views whose exported memoryview keeps their mapping alive."""
+    base = view = None
+    views: dict[str, torch.Tensor] = {}
+    try:
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message="The given buffer is not writable")
+            base = torch.frombuffer(memoryview(mapping), dtype=torch.uint8)
+        address = base.data_ptr()
+        length = (len(mapping) + mmap.PAGESIZE - 1) // mmap.PAGESIZE * mmap.PAGESIZE
+        identity = Mapping(f"{kind}:{file.key}", address, length, kind)
+        views = {}
+        ranges = {}
+        for tensor in file.tensors:
+            if names is not None and tensor.name not in names:
+                continue
+            if tensor.nbytes:
+                view = base[tensor.offset : tensor.offset + tensor.nbytes].view(tensor.dtype)
+                view = view.as_strided(tensor.shape, tensor.stride)
+            else:
+                view = torch.empty_strided(tensor.shape, tensor.stride, dtype=tensor.dtype)
+            views[tensor.name] = view
+            ranges[tensor.name] = MemoryRange(address + tensor.offset, tensor.nbytes, identity, read_only)
+        return views, ranges
+    except BaseException:
+        base = view = None
+        views.clear()
+        del mapping
+        raise
+
+
+def validate_final(
+    layout: HostLayout, final_manifest: FinalManifest, views: dict[str, torch.Tensor], written: set[str]
+) -> None:
+    """Check complete writes, final metadata and every canonical/alias binding."""
+    entries = {entry.name: entry for entry in final_manifest.entries}
+    if len(entries) != len(final_manifest.entries):
+        raise FinalizeError("duplicate final manifest tensor")
+    declared = {t.name: t for file in layout.local_files for t in file.tensors}
+    if {entry.name for entry in final_manifest.entries if entry.residency == "host"} != set(declared):
+        raise FinalizeError("final host tensor names differ from allocated layout")
+    if written != set(declared):
+        raise FinalizeError(f"host tensors not fully written: {sorted(set(declared) - written)}")
+    for name, tensor in declared.items():
+        entry = entries.get(name)
+        if entry is None:
+            raise FinalizeError("host tensor missing from final manifest", where=name)
+        expected = {
+            "component": tensor.component,
+            "shape": tensor.shape,
+            "dtype": tensor.dtype,
+            "stride": tensor.stride,
+            "aliases": tensor.aliases,
+            "residency": "host",
+            "storage_key": name,
+        }
+        for field, value in expected.items():
+            if getattr(entry, field) != value:
+                raise FinalizeError(f"host final {field} mismatch", where=name)
+        view = views[name]
+        for alias in (name, *tensor.aliases):
+            live = final_manifest.live(alias)
+            if not live:
+                raise FinalizeError("host live references are empty", where=alias)
+            for obj in live:
+                if (
+                    obj.is_meta != view.is_meta
+                    or obj.device.type != view.device.type
+                    or obj.dtype != tensor.dtype
+                    or tuple(obj.shape) != tensor.shape
+                    or tuple(obj.stride()) != tensor.stride
+                    or (not obj.is_meta and obj.data_ptr() != view.data_ptr())
+                ):
+                    raise FinalizeError("host live binding mismatch", where=alias)
+
+
+def merged_ranges(by_name: dict[str, MemoryRange], names: Iterable[str]) -> list[MemoryRange]:
+    """Merge adjacent Unit extents without crossing mapping or access boundaries."""
+    try:
+        ranges = sorted((by_name[name] for name in names), key=lambda r: r.address)
+    except KeyError as exc:
+        raise LifecycleError("Unit contains an unknown host tensor", where=str(exc)) from exc
+    merged: list[MemoryRange] = []
+    for current in ranges:
+        if not current.length:
+            continue
+        if (
+            merged
+            and merged[-1].mapping == current.mapping
+            and merged[-1].address + merged[-1].length == current.address
+        ):
+            previous = merged.pop()
+            current = MemoryRange(
+                previous.address, previous.length + current.length, previous.mapping, previous.read_only
+            )
+        merged.append(current)
+    return merged
+
+
+def rebind_to_view(obj: torch.Tensor, target: torch.Tensor, name: str) -> None:
+    """Swap backing storage while retaining the live object's class and metadata."""
+    try:
+        if isinstance(obj, torch.nn.Parameter):
+            if type(obj) is torch.nn.Parameter:
+                replacement = torch.nn.Parameter(target, requires_grad=obj.requires_grad)
+            else:
+                replacement = obj.__class__.__new__(obj.__class__, target)
+                replacement.requires_grad_(obj.requires_grad)
+        else:
+            replacement = target.detach() if type(obj) is torch.Tensor else target.as_subclass(type(obj))
+            replacement.requires_grad_(obj.requires_grad)
+        replacement.__dict__.update(obj.__dict__)
+        torch.utils.swap_tensors(obj, replacement)
+    except Exception as error:
+        raise FinalizeError("host live object cannot be rebound", where=name) from error

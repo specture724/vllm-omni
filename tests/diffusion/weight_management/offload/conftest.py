@@ -16,6 +16,7 @@ from tests.diffusion.weight_management.fakes import FakeHostStorage, FakeHostWei
 from vllm_omni.diffusion.weight_management.components import ComponentDecl, declare_components
 from vllm_omni.diffusion.weight_management.interfaces import ParallelCoordinate, RankCoordinates, Topology
 from vllm_omni.diffusion.weight_management.loader.catalog import build_catalog
+from vllm_omni.diffusion.weight_management.loader.manifest import expected_manifest
 
 
 @dataclass(frozen=True)
@@ -133,7 +134,7 @@ class Loader:
         assert catalog is self.resident.catalog and plan.host_request().units == ()
         return SimpleNamespace(
             content_identities={name: name for name in catalog.entries},
-            expected_manifest=manifest_for(self.resident.model, catalog).entries,
+            expected_manifest=expected_manifest(catalog),
         )
 
     def write(self, model, storage, transaction):

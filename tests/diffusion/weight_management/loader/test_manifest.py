@@ -12,7 +12,7 @@ from vllm_omni.diffusion.weight_management.components import ComponentDecl, decl
 from vllm_omni.diffusion.weight_management.errors import FinalizeError, PreflightError
 from vllm_omni.diffusion.weight_management.loader import ExpectedManifest, FinalEntry, FinalManifest, ManifestEntry
 from vllm_omni.diffusion.weight_management.loader.catalog import build_catalog
-from vllm_omni.diffusion.weight_management.loader.manifest import expected_manifest
+from vllm_omni.diffusion.weight_management.loader.manifest import WriteGroup, expected_manifest
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -75,6 +75,40 @@ def test_nonfinal_catalog_shapes_cannot_produce_allocation_manifest():
     catalog.entries["dit"].shapes_final = False
     with pytest.raises(PreflightError, match="final tensor shapes"):
         expected_manifest(catalog)
+
+
+def test_write_groups_have_separate_order_independent_control_identity():
+    """Atomic producer metadata does not alter content or physical layout identity."""
+    first = ManifestEntry("a", "dit", "quant_output", (2,), torch.float32, (1,), 8, (), False)
+    second = replace(first, name="b")
+    manifest = ExpectedManifest(1, (first, second), (WriteGroup("layer", ("a", "b")),))
+    dense = replace(manifest, write_groups=())
+    assert manifest.digest() == dense.digest()
+    assert manifest.write_groups_digest() != dense.write_groups_digest()
+    reordered = replace(manifest, write_groups=(WriteGroup("layer", ("b", "a")),))
+    assert manifest.write_groups_digest() == reordered.write_groups_digest()
+    collective = replace(manifest, write_groups=(WriteGroup("layer", ("a", "b"), "tp"),))
+    assert manifest.write_groups_digest() != collective.write_groups_digest()
+    assert manifest.digest() == collective.digest()
+
+
+@pytest.mark.parametrize(
+    "groups",
+    [
+        (WriteGroup("", ("a",)),),
+        (WriteGroup("layer", ([],)),),
+        (WriteGroup("layer", ()),),
+        (WriteGroup("layer", ("unknown",)),),
+        (WriteGroup("layer", ("a", "a")),),
+        (WriteGroup("layer", ("a",)), WriteGroup("layer", ("b",))),
+        (WriteGroup("first", ("a",)), WriteGroup("second", ("a",))),
+    ],
+)
+def test_write_groups_reject_missing_duplicate_and_overlapping_outputs(groups):
+    """Invalid ownership groups fail before producer selection or allocation."""
+    entry = ManifestEntry("a", "dit", "quant_output", (1,), torch.float32, (1,), 4, (), False)
+    with pytest.raises(PreflightError, match="write group"):
+        ExpectedManifest(1, (entry, replace(entry, name="b")), groups)
 
 
 def test_final_manifest_digests_layout_without_write_provenance_or_live_objects():

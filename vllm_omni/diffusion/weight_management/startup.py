@@ -550,6 +550,10 @@ class _Startup:
             content_identities=self.preflight_.content_identities,
             plan_fingerprint=self.layout.plan_fingerprint,
             collective=self.plan_.collective_signature(),
+            write_groups=self.preflight_.expected_manifest.write_groups,
+            local_host_tensors=tuple(
+                sorted(tensor.name for file in self.layout.local_files for tensor in file.tensors)
+            ),
         )
         self.enter(LoadState.SOURCES_PREPARED)
 

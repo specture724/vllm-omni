@@ -17,13 +17,14 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Literal, cast
 
-from ..errors import LifecycleError
+from ..errors import FinalizeError, LifecycleError
 from .layout import HostDemand
 from .protocol import (
     HandoffReceiver,
     Packet,
     ProtocolError,
     close_fds,
+    grant_packets,
     handoff_packets,
     make_packet,
     peer_credentials,
@@ -127,6 +128,9 @@ class _Client:
     authenticated: bool = False
     outgoing: deque[Packet] = field(default_factory=deque)
     close_after_send: bool = False
+    access: Literal["waiter", "producer"] = "waiter"
+    rank: int | None = None
+    quiescent: bool = False
 
 
 class WriterListener:
@@ -161,6 +165,10 @@ class WriterListener:
         self._held_fds: tuple[int, ...] = ()
         self._commands: queue.SimpleQueue[tuple[str, object]] = queue.SimpleQueue()
         self._lock = threading.Lock()
+        self._completion = threading.Condition(self._lock)
+        self._quiescent: dict[int, str] = {}
+        self._grants: dict[int, tuple[Packet, ...]] = {}
+        self._producer_files: tuple[tuple[str, int, int], ...] | None = None
         self._closed = False
         self._failure: BaseException | None = None
         self._selector = selectors.DefaultSelector()
@@ -216,11 +224,37 @@ class WriterListener:
                     held.append((key, os.dup(fd), size))
                 packets = handoff_packets(final_digest, held)
                 self._held_fds = tuple(fd for _, fd, _ in held)
+                self._producer_files = tuple(held)
                 self._notify("seal", packets)
             except BaseException:
                 close_fds([fd for _, fd, _ in held])
                 self._held_fds = ()
                 raise
+
+    def configure_producers(self, group_digest: str, files: Sequence[tuple[str, int, int]]) -> None:
+        """Queue real file grants after allocation; borrowed FDs stay storage-owned."""
+        grants = {rank: grant_packets(rank, group_digest, files) for rank in self._set.members if rank != self._rank}
+        with self._lock:
+            if self._closed or self._failure is not None:
+                raise LifecycleError("writer listener is closed or failed")
+            self._notify("grants", (grants, tuple(files)))
+
+    def wait_for_quiescence(self, final_digest: str, timeout: float) -> None:
+        """Bound the completion phase until every producer dropped its RW mappings."""
+        deadline = time.monotonic() + timeout
+        expected = set(self._set.members) - {self._rank}
+        with self._completion:
+            while set(self._quiescent) != expected:
+                if self._failure is not None or self._closed:
+                    raise FinalizeError("shared producer failed before quiescence") from self._failure
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self._failure = TimeoutError("shared producer quiescence timed out")
+                    self._notify("close", None)
+                    raise FinalizeError("shared producer quiescence timed out")
+                self._completion.wait(remaining)
+            if self._failure is not None or any(value != final_digest for value in self._quiescent.values()):
+                raise FinalizeError("shared producer final digest mismatch or failure") from self._failure
 
     def update_remaining(self, remaining_bytes: int) -> None:
         """Publish an immutable allocation-progress sample for future STATUS replies."""
@@ -234,6 +268,10 @@ class WriterListener:
     def _drop(self, client: _Client) -> None:
         """Remove one peer and its borrowed outgoing descriptor references."""
         self._clients.pop(client.socket.fileno(), None)
+        if client.authenticated and client.access == "producer" and self._sealed is None and not self._closed:
+            with self._completion:
+                self._failure = ProtocolError("producer disconnected before shared seal")
+                self._completion.notify_all()
         self._selector.unregister(client.socket)
         client.socket.close()
 
@@ -258,9 +296,23 @@ class WriterListener:
         """Validate identity before registering a waiter or exposing any descriptors."""
         packet = receive_packet(client.socket)
         message = packet.message
+        if client.authenticated:
+            close_fds(packet.fds)
+            if (
+                client.access != "producer"
+                or client.quiescent
+                or message["type"] != "QUIESCENT"
+                or message["rank"] != client.rank
+            ):
+                raise ProtocolError("unexpected message from authenticated peer")
+            with self._completion:
+                assert client.rank is not None
+                client.quiescent = True
+                self._quiescent[client.rank] = cast(str, message["final_digest"])
+                self._completion.notify_all()
+            return
         if (
-            client.authenticated
-            or message["type"] != "HELLO"
+            message["type"] != "HELLO"
             or message["pid"] != client.pid
             or message["deployment_id"] != self._deployment_id
             or message["share_fingerprint"] != self._set.share_fingerprint
@@ -272,12 +324,21 @@ class WriterListener:
             rank = cast(int, message["rank"])
             if (
                 rank not in self._set.members
+                or rank == self._rank
+                or any(peer.authenticated and peer.rank == rank for peer in self._clients.values())
                 or self._member_pids.get(rank) != client.pid
                 or message["stage_id"] != self._stage_id
             ):
                 raise ProtocolError("producer is outside the elected replica")
-            raise ProtocolError("producer assignment requires allocated storage")
+            if self._sealed is not None:
+                raise ProtocolError("producer connected after sealing")
+            client.access = "producer"
+            client.rank = rank
         client.authenticated = True
+        with self._lock:
+            remaining = self._remaining
+            if self._producer_files is not None and self._sealed is None:
+                remaining = sum(max(0, size - os.fstat(fd).st_blocks * 512) for _, fd, size in self._producer_files)
         client.outgoing.append(
             make_packet(
                 "STATUS",
@@ -285,11 +346,13 @@ class WriterListener:
                 writer_stage_id=self._stage_id,
                 writer_rank=self._rank,
                 sealed=self._sealed is not None,
-                bytes_remaining=0 if self._sealed is not None else self._remaining,
+                bytes_remaining=0 if self._sealed is not None else remaining,
                 total_bytes=self._total_bytes,
                 file_count=self._file_count,
             )
         )
+        if client.access == "producer" and client.rank in self._grants:
+            client.outgoing.extend(self._grants[client.rank])
         if self._sealed is not None:
             client.outgoing.extend(self._sealed)
             client.close_after_send = True
@@ -309,6 +372,18 @@ class WriterListener:
             if command == "remaining":
                 if self._sealed is None:
                     self._remaining = cast(int, value)
+            elif command == "grants":
+                self._grants, files = cast(
+                    tuple[dict[int, tuple[Packet, ...]], tuple[tuple[str, int, int], ...]], value
+                )
+                with self._lock:
+                    if not self._held_fds:
+                        self._producer_files = files
+                for client in self._clients.values():
+                    if client.authenticated and client.access == "producer":
+                        assert client.rank is not None
+                        client.outgoing.extend(self._grants[client.rank])
+                        self._watch(client)
             elif command == "seal":
                 self._sealed = cast(tuple[Packet, ...], value)
                 for client in self._clients.values():
@@ -350,6 +425,8 @@ class WriterListener:
                         except (OSError, ProtocolError) as error:
                             logger.debug("host sharing peer closed: %s", error)
                             self._drop(client)
+                if self._failure is not None:
+                    break
                 now = time.monotonic()
                 for client in tuple(self._clients.values()):
                     if not client.authenticated and now >= client.deadline:
@@ -358,6 +435,10 @@ class WriterListener:
             self._failure = error
             logger.exception("host sharing listener failed")
         finally:
+            with self._completion:
+                if self._sealed is None and self._failure is None:
+                    self._failure = LifecycleError("writer listener stopped before seal")
+                self._completion.notify_all()
             abort = make_packet(
                 "ABORT",
                 writer_pid=self._pid,
@@ -381,6 +462,7 @@ class WriterListener:
             if self._closed:
                 return
             self._closed = True
+            self._completion.notify_all()
             if self._thread.is_alive():
                 try:
                     self._notify("close", None)
