@@ -38,6 +38,7 @@ from vllm_omni.diffusion.weight_management.loader.catalog import (
 )
 from vllm_omni.diffusion.weight_management.loader.context import StructureContext, swap_meta_parameter
 from vllm_omni.diffusion.weight_management.loader.manifest import FinalManifest, expected_manifest
+from vllm_omni.diffusion.weight_management.loader.quant import QuantizationPlan
 from vllm_omni.diffusion.weight_management.loader.reader import NativeReader, Preflight
 from vllm_omni.diffusion.weight_management.loader.writer import NativeWriter
 
@@ -207,6 +208,7 @@ class UnifiedLoader:
         self._preflight: Preflight | None = None
         self._catalog: ComponentCatalog | None = None
         self._writer: NativeWriter | None = None
+        self._quantization: QuantizationPlan | None = None
 
     def _construct(self) -> nn.Module:
         """Invoke existing native/custom constructors without device or sleep pools."""
@@ -232,8 +234,7 @@ class UnifiedLoader:
         assert self.context is not None
         declarations = _DECLARATIONS.get(model, ())
         unsupported = (
-            getattr(self.ctx.od_config, "quantization_config", None) is not None
-            or bool(getattr(self.ctx.od_config, "max_lora_rank", None))
+            bool(getattr(self.ctx.od_config, "max_lora_rank", None))
             or bool(getattr(self.ctx.od_config, "lora_path", None))
             or any(declaration.fixed_adapters for declaration in declarations)
         )
@@ -284,6 +285,7 @@ class UnifiedLoader:
             modules = _modules(model)
             facts = self._structure_facts(model)
             sources, data_ids = _sources(modules, context.declarations)
+            quantization = self._quantization = QuantizationPlan(modules)
             _postcheck(modules, data_ids, facts)
             context.check_violations()
             catalog = build_catalog(
@@ -292,13 +294,18 @@ class UnifiedLoader:
                 overlay_slots=facts.overlay_slots,
                 dtype_violations=facts.dtype_violations,
                 component_facts=facts.components,
-                write_transient=facts.write_transient,
+                write_transient=TransientNeed(
+                    facts.write_transient.adapter_delta_bytes,
+                    max(facts.write_transient.quant_layer_bytes, quantization.transient_bytes),
+                ),
+                tensor_replacements=quantization.catalog_outputs(sources),
             )
             context.seal()
             self._catalog = catalog
             return model, catalog
         except BaseException as exc:
             context.__exit__(type(exc), exc, exc.__traceback__)
+            self._quantization = None
             self._closed = True
             if isinstance(exc, Exception) and not isinstance(exc, WeightStackError):
                 raise ConstructionError(
@@ -320,8 +327,17 @@ class UnifiedLoader:
         reader = NativeReader(self.ctx, self.context.trap)
         try:
             model = pipeline_of(catalog)
-            manifest = expected_manifest(catalog)
-            identities = reader.prepare(model, catalog, self.context.declarations, _modules(model), manifest)
+            manifest = expected_manifest(
+                catalog, write_groups=() if self._quantization is None else self._quantization.write_groups
+            )
+            identities = reader.prepare(
+                model,
+                catalog,
+                self.context.declarations,
+                _modules(model),
+                manifest,
+                None if self._quantization is None else self._quantization.content_metadata(catalog),
+            )
             self.context.check_violations()
             sharded_names = frozenset(
                 name
@@ -352,7 +368,7 @@ class UnifiedLoader:
             raise LifecycleError("Loader write requires its own constructed model")
         self.context.set_operation("write")
         self.context.check_violations()
-        self._writer = NativeWriter(self.ctx, self._preflight, model, self.context.declarations)
+        self._writer = NativeWriter(self.ctx, self._preflight, model, self.context.declarations, self._quantization)
         self._writer.write(storage, transaction)
 
     def finalize(self, model: nn.Module, storage: HostStorage) -> FinalManifest:
@@ -376,3 +392,4 @@ class UnifiedLoader:
                 self._preflight.reader_state.close()
             if self.context is not None:
                 self.context.close()
+            self._quantization = None

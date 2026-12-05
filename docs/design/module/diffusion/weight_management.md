@@ -214,10 +214,10 @@ native H3 inference or CPU offload.
 storage in the weights pool when the target is `None`. Parameters retain
 identity, subclass, grad flags, loader attributes, and ties through tensor
 swaps. Registered buffers and their aliases bind to the same final view.
-Wrong target layouts and overlapping canonical storage ranges fail before
-writing. Shape/dtype/stride-correct meta host targets retain observed write
-coverage without reading lazy payloads. This dense profile rejects quantized
-outputs, fixed overlays, and finalization replacement tensors.
+Wrong target layouts, invalid host devices, and overlapping canonical storage
+ranges fail before writing. Shape/dtype/stride-correct meta host targets retain
+observed write coverage without reading lazy payloads. Fixed overlays and general
+finalization replacement tensors remain unsupported by this materializer.
 
 Declared writers, module `load_weights`, and the native pipeline's existing
 `load_weights` consume the lazy streams. The generic path uses existing
@@ -257,6 +257,52 @@ intermediate dtype rounding, subclass/alias preservation, missing fused bytes,
 false name reports, cleanup, and post-seal mutation rejection. This is a dense
 materialization proof; actual H3 decoder/inference and service-time offload
 remain separate integration evidence.
+
+## Layerwise quantization
+
+`loader/quant.py` registers exact quantization method types and declares their
+preweights, final output layouts, stable transform identity, and native kernel.
+The catalog substitutes final `quant_output` tensors for transient preweights.
+The initial native adapter supports CUDA per-tensor online FP8 with the Cutlass
+kernel, including its transposed weight and alignment padding. Unknown methods,
+other kernels, and requantization sources fail during construction. Registering
+a method requires explicit output metadata and a stable identity that includes
+its weight-transform options; no object representation is used as a fallback.
+
+Loader unwraps vLLM's deferred online loaders and retains the original loaders.
+Its replacement hooks allocate one layer's device preweights outside sleep
+pools, preserve native TP slicing and packed writes, and process immediately
+after every preweight is complete. Writes that bypass an unallocated preweight's
+loader fail. The real method initializes runtime attributes; Loader checks its
+outputs against the declarations, copies into final storage, rebinds the original
+parameter objects, and releases preweight storage before starting another layer.
+Incomplete layers and output layout mismatches fail startup. Entirely meta
+outputs skip checkpoint reads but still process bounded dummy inputs to establish
+runtime attributes, then discard the computed outputs.
+
+`ExpectedManifest.write_groups` declares opaque sets of final outputs that need
+one producer. Their separate control digest includes any actual TP collective
+dependency. Point-one fingerprints carry each rank's declarations and exact
+local-host tensor membership; assignments do not enter content or layout
+fingerprints. Registered transform identities, input/output layouts, native
+kernels and package/registry versions do enter component content identities.
+Host scheduling selects complete TP cohorts, and Loader independently checks
+producer flags and processing order on the actual TP CPU group before reading
+payloads. Mixed local-host/independent output groups fail preflight. Crossed
+independent elections that leave no complete producing TP cohort fail closed;
+cohort election and thin AllGather quantization need further integration.
+
+`TransientNeed.quant_layer_bytes` describes preweights only. The native method
+also allocates FP8 output and possible padded output while preweights are live;
+resident final storage is allocated separately in the weights pool. The
+preweight bound does not claim to bound total GPU write peak.
+
+`loader/test_quant.py` exercises catalog, lazy-reader and final-storage behavior.
+`loader/test_quant_multiproc.py` uses real Gloo TP groups to check statistics,
+order and read elision. `loader/test_quant_gpu.py` compares native FP8 bytes and
+runtime attributes for host/resident targets and checks native storage expiry
+across multiple layers while Loader remains alive. These tests do not establish
+full-model shared quantized inference or performance.
 
 ## Local host observations
 

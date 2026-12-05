@@ -496,6 +496,7 @@ class NativeReader:
         declarations: Mapping[int, WeightDeclaration],
         modules: Mapping[str, nn.Module],
         manifest: ExpectedManifest,
+        quantization: Mapping[str, object] | None = None,
     ) -> Mapping[str, str]:
         """Resolve declared and native pipeline streams, checking ordinary mappings."""
         canonical: dict[int, str] = {}
@@ -527,6 +528,8 @@ class NativeReader:
                 prefix = binding + "." if binding else ""
                 for tensor_entry in manifest.entries:
                     if sources_by_name.get(tensor_entry.name) == f"declared:{binding}":
+                        if tensor_entry.kind == "quant_output":
+                            continue
                         if not any(
                             name[len(prefix) :] in selected
                             for name in (tensor_entry.name, *tensor_entry.aliases)
@@ -606,6 +609,7 @@ class NativeReader:
                     "tp": (tp_size, tp_rank),
                     "ep": None,
                     "rules": entry.rule_tables,
+                    "quantization": None if quantization is None else quantization.get(component),
                     "shard_group": asdict(entry.decl.shard_group) if entry.decl.shard_group is not None else None,
                     "loader_rules_version": 1,
                     "sources": [

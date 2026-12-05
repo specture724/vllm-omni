@@ -9,7 +9,7 @@ from writes into bound destinations, never from their returned name sets.
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Literal, NoReturn
@@ -24,6 +24,7 @@ from vllm_omni.diffusion.weight_management.errors import FinalizeError, Lifecycl
 from vllm_omni.diffusion.weight_management.interfaces import HostStorage, LoadTransaction, StartupContext
 from vllm_omni.diffusion.weight_management.loader.catalog import _resolve
 from vllm_omni.diffusion.weight_management.loader.manifest import FinalEntry, FinalManifest, ManifestEntry
+from vllm_omni.diffusion.weight_management.loader.quant import QuantizationPlan, QuantLayer
 from vllm_omni.diffusion.weight_management.loader.reader import Preflight
 
 
@@ -68,6 +69,7 @@ class _Binding:
     provenance: Literal["self", "shared", "out_of_range"]
     regions: list[tuple[int, int]] = field(default_factory=list)
     written: int = 0
+    unallocated: bool = False
 
     @property
     def elements(self) -> int:
@@ -86,7 +88,12 @@ class _WriteCoverage(TorchDispatchMode):
         self.sealed = sealed
         self.violations: list[WeightStackError] = []
         self.by_storage: dict[int, list[_Binding]] = {}
-        for binding in bindings.values():
+        self.refresh()
+
+    def refresh(self) -> None:
+        """Reindex after a layer allocates or releases its bounded preweights."""
+        self.by_storage.clear()
+        for binding in self.bindings.values():
             self.by_storage.setdefault(binding.storage[0], []).append(binding)
 
     def _fail(self, message: str, name: str) -> NoReturn:
@@ -142,6 +149,8 @@ class _WriteCoverage(TorchDispatchMode):
             if region is None:
                 continue
             binding, begin, end = region
+            if binding.unallocated:
+                self._fail("quantized preweight write bypassed its parameter loader", binding.entry.name)
             if self.sealed:
                 self._fail("final tensor bytes are immutable after sealing", binding.entry.name)
             if str(func) != "aten.copy_.default":
@@ -183,6 +192,7 @@ class NativeWriter:
         preflight: Preflight,
         model: nn.Module,
         declarations: Mapping[int, WeightDeclaration],
+        quantization: QuantizationPlan | None = None,
     ) -> None:
         """Retain the actual native model and ordered construction declarations."""
         self.ctx = ctx
@@ -196,13 +206,19 @@ class NativeWriter:
         self._storage: HostStorage | None = None
         self._written = False
         self._finalized = False
+        self.quantization = quantization
+        self._quant_slots: list[tuple[nn.Module, str, nn.Parameter | None]] = []
+        self._preweights: dict[str, dict[str, _Binding]] = {}
 
     def _bind(self, transaction: LoadTransaction, storage: HostStorage) -> None:
         """Bind every final destination once, preserving parameter identities and ties."""
         assert self.model is not None
         with self.ctx.memory_pools.weights():
             for entry in self.preflight.expected_manifest.entries:
-                if entry.replaced_at_finalize or entry.kind in ("quant_output", "fixed_overlay"):
+                if entry.kind == "quant_output":
+                    self._bind_quant_output(entry, transaction)
+                    continue
+                if entry.replaced_at_finalize or entry.kind == "fixed_overlay":
                     raise WriteError("native materialization requires fixed dense destinations", where=entry.name)
                 target = transaction.target(entry.name)
                 host = target is not None
@@ -245,6 +261,170 @@ class NativeWriter:
                 if host and math.prod(entry.shape) == 0:
                     storage.note_written(entry.name)
         self._verify_storage_ranges()
+
+    def _bind_quant_output(self, entry: ManifestEntry, transaction: LoadTransaction) -> None:
+        """Allocate only final output storage; keep original module preweights meta."""
+        assert self.model is not None
+        target = transaction.target(entry.name)
+        host = target is not None
+        if target is None:
+            target = torch.empty_strided(entry.shape, entry.stride, dtype=entry.dtype, device=self.ctx.device)
+        if _layout(target) != (entry.shape, entry.dtype, entry.stride):
+            raise WriteError("transaction target has an invalid final layout", where=entry.name)
+        if host and target.device.type not in ("cpu", "meta"):
+            raise WriteError("host transaction target must be on CPU or meta", where=entry.name)
+        provenance: Literal["self", "shared", "out_of_range"] = "self"
+        if host and target.is_meta:
+            provenance = "out_of_range" if entry.name in self.preflight.sharded_names else "shared"
+        self.bindings[entry.name] = _Binding(entry, target, host, _storage(target), provenance)
+
+    def _wrap_quant_loaders(self, tracker: _WriteCoverage, coverage: dict[str, _Binding]) -> None:
+        """Intercept original loaders without altering their TP or packed-slice arguments."""
+        if self.quantization is None:
+            return
+        for layer in self.quantization.layers:
+            states = {self.bindings[layer.name(output.name)].tensor.is_meta for output in layer.spec.outputs}
+            if len(states) != 1:
+                raise WriteError("quantization outputs require one producer", where=layer.path)
+            for name, parameter in layer.parameters.items():
+                self._quant_slots.append((layer.module, name, parameter))
+                backup = _parameter_like(parameter, torch.empty_like(parameter, device="meta"))
+                self._parameters.append((parameter, backup))
+                parameter.weight_loader = self._quant_loader(layer, name, tracker, coverage)
+                entry = ManifestEntry(
+                    layer.name(name),
+                    "",
+                    "parameter",
+                    tuple(parameter.shape),
+                    parameter.dtype,
+                    tuple(parameter.stride()),
+                    parameter.nbytes,
+                    (),
+                    False,
+                )
+                coverage[f"preweight:{layer.name(name)}"] = _Binding(
+                    entry,
+                    parameter,
+                    False,
+                    _storage(parameter),
+                    "self",
+                    unallocated=True,
+                )
+            for output in layer.spec.outputs:
+                if output.name not in layer.parameters:
+                    self._quant_slots.append((layer.module, output.name, layer.module._parameters.get(output.name)))
+        tracker.refresh()
+
+    def _quant_loader(
+        self, layer: QuantLayer, name: str, tracker: _WriteCoverage, coverage: dict[str, _Binding]
+    ) -> Callable[..., object]:
+        """Build one original-loader hook with synchronous layer completion."""
+        original = layer.loaders[name]
+
+        def load(*args: object, **kwargs: object) -> object:
+            """Allocate on first entry and process immediately after the final preweight write."""
+            assert self.quantization is not None
+            if layer.complete:
+                raise WriteError("quantized layer received duplicate preweights", where=layer.path)
+            if not layer.started:
+                if any(other.started and not other.complete for other in self.quantization.layers):
+                    raise WriteError("checkpoint interleaves incomplete quantized layers", where=layer.path)
+                self._start_quant_layer(layer, tracker, coverage)
+            result = original(*args, **kwargs)
+            if all(binding.written == binding.elements for binding in self._preweights[layer.path].values()):
+                self._finish_quant_layer(layer, tracker, coverage)
+            return result
+
+        return load
+
+    def _validate_quant_producers(self) -> None:
+        """Reject mixed real/dummy statistics using the method's actual TP group."""
+        if self.quantization is None:
+            return
+        layers = [layer for layer in self.quantization.layers if layer.spec.tp_collective]
+        if not layers:
+            return
+        from vllm.distributed import get_tp_group
+
+        from vllm_omni.diffusion.distributed.parallel_state import get_world_group
+
+        group = get_tp_group()
+        world = get_world_group()
+        ranks = tuple(world.ranks.index(rank) for rank in group.ranks)
+        if self.ctx.rank not in ranks or ranks[group.rank_in_group] != self.ctx.rank:
+            raise WriteError("quantization TP group does not match replica rank coordinates")
+        vector = tuple(
+            (layer.path, not self.bindings[layer.name(layer.spec.outputs[0].name)].tensor.is_meta) for layer in layers
+        )
+        gathered: list[object] = [None] * group.world_size
+        torch.distributed.all_gather_object(gathered, (ranks, vector), group=group.cpu_group)
+        if any(value != (ranks, vector) for value in gathered):
+            raise WriteError("quantization producer ownership or processing order differs within the actual TP group")
+
+    def _start_quant_layer(self, layer: QuantLayer, tracker: _WriteCoverage, coverage: dict[str, _Binding]) -> None:
+        """Materialize one layer outside permanent pools, retaining meta on nonproducers."""
+        meta = all(self.bindings[layer.name(output.name)].tensor.is_meta for output in layer.spec.outputs)
+        inputs = {}
+        for name, parameter in layer.parameters.items():
+            target = torch.empty_like(parameter, device="meta" if meta else self.ctx.device)
+            replacement = _parameter_like(parameter, target)
+            torch.utils.swap_tensors(parameter, replacement)
+            entry = ManifestEntry(
+                layer.name(name),
+                "",
+                "parameter",
+                tuple(parameter.shape),
+                parameter.dtype,
+                tuple(parameter.stride()),
+                parameter.nbytes,
+                (),
+                False,
+            )
+            binding = _Binding(entry, parameter, False, _storage(parameter), "self")
+            inputs[name] = binding
+            coverage[f"preweight:{layer.name(name)}"] = binding
+        self._preweights[layer.path] = inputs
+        layer.started = True
+        tracker.refresh()
+
+    def _finish_quant_layer(self, layer: QuantLayer, tracker: _WriteCoverage, coverage: dict[str, _Binding]) -> None:
+        """Run the real method, copy validated final bytes, and discard layer temporaries."""
+        meta = all(self.bindings[layer.name(output.name)].tensor.is_meta for output in layer.spec.outputs)
+        for name in layer.spec.inputs:
+            coverage.pop(f"preweight:{layer.name(name)}")
+        tracker.refresh()
+        for name, parameter in layer.parameters.items():
+            parameter.weight_loader = layer.loaders[name]
+        if meta:
+            for parameter in layer.parameters.values():
+                replacement = _parameter_like(parameter, torch.zeros_like(parameter, device=self.ctx.device))
+                torch.utils.swap_tensors(parameter, replacement)
+        layer.method.process_weights_after_loading(layer.module)
+        for output in layer.spec.outputs:
+            binding = self.bindings[layer.name(output.name)]
+            result = getattr(layer.module, output.name, None)
+            if not isinstance(result, torch.Tensor) or _layout(result) != (output.shape, output.dtype, output.stride):
+                raise WriteError("quantization output does not match declared layout", where=binding.entry.name)
+            binding.tensor.copy_(result)
+            if binding.host and binding.elements == 0:
+                assert self._storage is not None
+                self._storage.note_written(binding.entry.name)
+            original = layer.parameters.get(output.name)
+            if original is not None:
+                parameter = original
+            elif isinstance(result, nn.Parameter):
+                parameter = result
+            else:
+                raise WriteError("quantization output must be a registered parameter", where=binding.entry.name)
+            replacement = _parameter_like(parameter, binding.tensor)
+            torch.utils.swap_tensors(parameter, replacement)
+            for path in (binding.entry.name, *binding.entry.aliases):
+                owner, key = _parent(self.model, path)
+                owner._parameters[key] = parameter
+            binding.tensor = parameter
+        layer.complete = True
+        self._preweights.pop(layer.path)
+        tracker.refresh()
 
     def _verify_storage_ranges(self) -> None:
         """Reject overlapping canonical targets both before writing and after seal."""
@@ -290,7 +470,10 @@ class NativeWriter:
         self._storage = storage
         try:
             self._bind(transaction, storage)
-            tracker = _WriteCoverage(self.bindings, storage)
+            coverage = dict(self.bindings)
+            tracker = _WriteCoverage(coverage, storage)
+            self._wrap_quant_loaders(tracker, coverage)
+            self._validate_quant_producers()
             with torch.no_grad(), tracker:
                 for declaration in self.declarations.values():
                     streams = [
@@ -339,6 +522,10 @@ class NativeWriter:
                     if result is not None:
                         for _name in result:
                             pass
+            if self.quantization is not None:
+                missing = [layer.path for layer in self.quantization.layers if not layer.complete]
+                if missing:
+                    raise WriteError("incomplete quantized layers: " + ", ".join(missing))
             tracker.verify()
             self._verify_bindings()
             self.preflight.reader_state.trap.check_violations()
@@ -436,6 +623,12 @@ class NativeWriter:
             owner._parameters[key] = original_parameter
         for owner, key, original in reversed(self._buffers):
             owner._buffers[key] = original
+        for owner, key, original in reversed(self._quant_slots):
+            if original is None:
+                owner._parameters.pop(key, None)
+            else:
+                owner._parameters[key] = original
+        self._quant_slots.clear()
         self._parameters.clear()
         self._parameter_slots.clear()
         self._buffers.clear()
@@ -450,3 +643,6 @@ class NativeWriter:
         self._buffers.clear()
         self.bindings.clear()
         self.model = None
+        self._quant_slots.clear()
+        self._preweights.clear()
+        self.quantization = None

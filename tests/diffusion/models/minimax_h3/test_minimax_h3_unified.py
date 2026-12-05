@@ -81,6 +81,13 @@ def test_native_profile_keeps_legacy_options_untouched():
     validate_native_profile(_config(lora_path="legacy.safetensors", cache_config={}))
 
 
+def test_native_profile_accepts_online_fp8_for_registered_loader_processing(unified):
+    """Online method layouts are validated by Loader before any payload reads."""
+    from vllm_omni.quantization.factory import build_quant_config
+
+    validate_native_profile(_config(quantization_config=build_quant_config("fp8")))
+
+
 def test_unified_decoder_does_not_claim_constructor_weights():
     from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3_decoder import MiniMaxH3DecoderPipeline
 

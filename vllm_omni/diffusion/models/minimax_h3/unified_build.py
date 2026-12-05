@@ -49,7 +49,15 @@ def validate_native_profile(config: OmniDiffusionConfig, *, decoder: bool = Fals
         )
         if additional.get(key)
     ]
-    for key in ("quantization_config", "lora_path", "max_lora_rank", "controlnet_model_path", "kv_offload_config"):
+    quant_config = getattr(config, "quantization_config", None)
+    if quant_config is not None:
+        from vllm.model_executor.layers.quantization.online.base import OnlineQuantizationConfig
+
+        from vllm_omni.quantization.component_config import ComponentQuantizationConfig
+
+        if not isinstance(quant_config, (OnlineQuantizationConfig, ComponentQuantizationConfig)):
+            unsupported.append("quantization_config (requires registered online output layouts)")
+    for key in ("lora_path", "max_lora_rank", "controlnet_model_path", "kv_offload_config"):
         if getattr(config, key, None):
             unsupported.append(key)
     if not config.enforce_eager:

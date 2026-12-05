@@ -401,7 +401,7 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         if self._unified_weights and (
             decoder_source is not None
             or lightvae_decoder_path is not None
-            or quantization_config is not None
+            or resolve_h3_vae_mxfp8(quantization_config, device) is not None
             or allow_decoder_compile
         ):
             raise ValueError("native H3 unified requires the dense eager video VAE")

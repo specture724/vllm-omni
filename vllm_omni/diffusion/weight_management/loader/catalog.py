@@ -111,6 +111,7 @@ def build_catalog(
     adapter_formats: Mapping[str, Callable[[nn.Module], bool]] | None = None,
     component_facts: Mapping[str, ComponentFacts] | None = None,
     write_transient: TransientNeed = TransientNeed(0, 0),
+    tensor_replacements: Mapping[str, tuple[TensorDecl, ...]] | None = None,
 ) -> ComponentCatalog:
     """Build and register pipeline metadata without allocating or moving model tensors.
 
@@ -123,6 +124,7 @@ def build_catalog(
     returned catalog's require_complete() raises PlanningError."""
     sources = sources or {}
     component_facts = component_facts or {}
+    tensor_replacements = tensor_replacements or {}
     declarations = _DECLARATIONS.get(pipeline)
     if declarations is None:
         declarations = _infer(pipeline)
@@ -221,6 +223,8 @@ def build_catalog(
 
     component_tensors: dict[str, list[TensorDecl]] = {decl.name: [] for decl in declarations}
     for record in observed.values():
+        if record.module in tensor_replacements:
+            continue
         paths = tuple(dict.fromkeys(record.paths))
         source = next((sources[path] for path in paths if path in sources), None)
         if not record.persistent and source is None:
@@ -245,6 +249,12 @@ def build_catalog(
                 source,
             )
         )
+    for path, tensors in tensor_replacements.items():
+        output_owners = candidates.get(path, ())
+        if len(output_owners) != 1:
+            ownership_violations.append(f"quantization outputs have no unique ownership: {path}")
+            continue
+        component_tensors[output_owners[0]].extend(tensors)
     entries = {
         decl.name: CatalogEntry(
             decl,
