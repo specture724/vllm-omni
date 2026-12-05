@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Mixed real host backends and final AllGather layout admission."""
 
 from dataclasses import replace
 

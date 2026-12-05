@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Fixed resource preparation and final records through transaction ownership."""
 
 from dataclasses import replace
 from types import SimpleNamespace
