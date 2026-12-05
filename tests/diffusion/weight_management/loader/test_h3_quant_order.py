@@ -18,6 +18,7 @@ from vllm.distributed import (
     initialize_model_parallel,
 )
 
+from tests.diffusion.weight_management.fakes import make_startup_context
 from tests.diffusion.weight_management.loader import test_quant as quant_fixtures
 from tests.diffusion.weight_management.loader.test_writer import Storage, Transaction
 from vllm_omni.diffusion.model_loader.construct import WeightSource, declare_weights
@@ -28,7 +29,8 @@ from vllm_omni.diffusion.models.minimax_h3.encoder import (
     MiniMaxH3Qwen3VLRowParallelLinear,
 )
 from vllm_omni.diffusion.weight_management.components import ComponentDecl, declare_components
-from vllm_omni.diffusion.weight_management.loader.reader import LazyTensor
+from vllm_omni.diffusion.weight_management.loader.context import StructureContext
+from vllm_omni.diffusion.weight_management.loader.reader import NativeReader
 from vllm_omni.quantization.factory import build_quant_config
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
@@ -127,7 +129,7 @@ def test_real_h3_encoder_groups_qkv_and_gate_up_lazy_sources(quant_loader, monke
 
 
 @pytest.mark.parametrize("unified,quantized", [(False, True), (False, False), (True, False)])
-def test_other_h3_encoder_paths_keep_streaming_source_order(unified, quantized):
+def test_other_h3_encoder_paths_keep_streaming_source_order(tmp_path, monkeypatch, unified, quantized):
     """Legacy and unquantized encoders consume each payload before requesting the next."""
     encoder = MiniMaxH3Qwen3VLEncoder.__new__(MiniMaxH3Qwen3VLEncoder)
     nn.Module.__init__(encoder)
@@ -138,20 +140,38 @@ def test_other_h3_encoder_paths_keep_streaming_source_order(unified, quantized):
     encoder.text_model.second = nn.Linear(1, 1, bias=False)
     events: list[str] = []
 
-    def source():
-        """Expose observable lazy payloads through the native writer's public input."""
-        for local, value in (("first", 1.0), ("second", 2.0)):
-            events.append("source:" + local)
+    checkpoint = tmp_path / "model.safetensors"
+    save_file(
+        {
+            "model.language_model.first.weight": torch.tensor([[1.0]]),
+            "model.language_model.second.weight": torch.tensor([[2.0]]),
+        },
+        checkpoint,
+    )
+    with StructureContext() as context:
+        reader = NativeReader(make_startup_context(), context.trap)
+        try:
+            reader.streams = (reader.resolve("", WeightSource(str(checkpoint))),)
+            original_read = reader._read
 
-            def read(name=local, number=value):
-                """Record materialization rather than descriptor allocation."""
-                events.append("read:" + name)
-                return torch.tensor([[number]])
+            def read(file, header, plan):
+                """Observe real payload materialization after yielding its descriptor."""
+                events.append("read:" + header.name.split(".")[-2])
+                return original_read(file, header, plan)
 
-            yield "model.language_model." + local + ".weight", LazyTensor(torch.empty(1, 1, device="meta"), read)
+            monkeypatch.setattr(reader, "_read", read)
 
-    with torch.no_grad():
-        encoder.load_weights(source())
+            def source():
+                """Keep source iteration observable without constructing lazy internals."""
+                for name, tensor in reader.iter_tensors():
+                    events.append("source:" + name.split(".")[-2])
+                    yield name, tensor
+
+            with torch.no_grad():
+                encoder.load_weights(source())
+            context.check_violations()
+        finally:
+            reader.close()
     assert events == ["source:first", "read:first", "source:second", "read:second"]
     assert torch.equal(encoder.text_model.first.weight, torch.tensor([[1.0]]))
     assert torch.equal(encoder.text_model.second.weight, torch.tensor([[2.0]]))
