@@ -56,22 +56,43 @@ def test_unknown_preset_is_a_config_error(preset):
     assert (caught.value.stage_id, caught.value.rank, caught.value.world_size) == (None, None, None)
 
 
-@pytest.mark.parametrize("preset", ["layerwise", "distributed-layerwise"])
-def test_advanced_presets_are_explicitly_unavailable(preset):
-    with pytest.raises(ConfigError) as caught:
-        parse_policy_choice(preset, None, host=HOST)
-    assert caught.value.what == (
-        f"--diffusion-offload preset {preset!r} is not available; only module and none are supported by unified CPU offload"
-    )
+@pytest.mark.parametrize("preset,transfer", [("layerwise", "rank-local"), ("distributed-layerwise", "allgather")])
+def test_advanced_presets_are_pure_values(preset, transfer):
+    policy = parse_policy_choice(preset, None, host=HOST)
+    assert len(policy.selectors) == 1
+    assert policy.selectors[0].setting.mode is Mode.LAYER
+    assert policy.selectors[0].setting.weight_transfer == transfer
 
 
-@pytest.mark.parametrize("document", [{}, {"components": {"dit": {"mode": "module"}}}, "{}", []])
-def test_custom_documents_are_explicitly_unavailable(document):
-    with pytest.raises(ConfigError) as caught:
-        parse_policy_choice(None, document, host=HOST)
-    assert caught.value.what == (
-        "--diffusion-offload-policy is not available; use --diffusion-offload module for unified CPU offload"
-    )
+def test_custom_policy_normalization_and_canonical_roundtrip():
+    units = ["adaln", "blocks", "adaln"]
+    source = {
+        "mode": "layer",
+        "components": {
+            "transformer": {"units": units},
+            "dit": {"resident_layers": 2},
+            "vae": None,
+        },
+    }
+    policy = parse_policy_choice(None, source, host=HOST)
+    assert [s.key for s in policy.selectors] == ["dit", "vae", "transformer"]
+    assert policy.selectors[-1].setting.units == ("adaln", "blocks")
+    canonical = json.loads(policy.origin.canonical)
+    assert canonical == {
+        "components": {
+            "dit": {"mode": "layer", "weight_transfer": "rank-local", "resident_layers": 2, "units": []},
+            "transformer": {
+                "mode": "layer",
+                "weight_transfer": "rank-local",
+                "resident_layers": 0,
+                "units": ["adaln", "blocks"],
+            },
+            "vae": None,
+        }
+    }
+    assert parse_policy_choice(None, policy.origin.canonical, host=HOST) == policy
+    units.append("mutated")
+    assert policy.selectors[-1].setting.units == ("adaln", "blocks")
 
 
 @pytest.mark.parametrize("preset", ["module", "none"])
@@ -119,3 +140,111 @@ print(json.dumps(sorted(m for m in set(sys.modules) - baseline
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=180)
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout.strip().splitlines()[-1]) == []
+
+
+@pytest.mark.parametrize(
+    "source,what",
+    [
+        ([], "diffusion_offload_policy must be a JSON object or a mapping, got list"),
+        (
+            "{",
+            "diffusion_offload_policy is not valid JSON: Expecting property name enclosed in double quotes: "
+            "line 1 column 2 (char 1)",
+        ),
+        (
+            {"components": {"dit": {"mode": "layer"}}, "extra": 1},
+            "unknown diffusion_offload_policy field(s): extra; choose from: components, mode",
+        ),
+        ({}, "diffusion_offload_policy requires a non-empty 'components' mapping"),
+        ({"components": {"": None}}, "diffusion_offload_policy.components keys must be non-empty strings"),
+        (
+            {"components": {"other": None}},
+            "role 'other' cannot be selected for offload; components with role other stay on the accelerator",
+        ),
+        ({"components": {"dit": []}}, "components.dit must be a mapping or null, got list"),
+        (
+            {"components": {"dit": {"mode": "layer", "extra": 1}}},
+            "unknown setting(s) extra for components.dit; choose from: mode, resident_layers, units, weight_transfer",
+        ),
+        ({"components": {"dit": {"mode": "bad"}}}, "components.dit.mode must be one of: layer, module; got 'bad'"),
+        (
+            {"mode": "layer", "components": {"dit": {"weight_transfer": "bad"}}},
+            "components.dit.weight_transfer must be one of: allgather, rank-local; got 'bad'",
+        ),
+        (
+            {"mode": "layer", "components": {"dit": {"resident_layers": True}}},
+            "components.dit.resident_layers must be a non-negative integer; got True",
+        ),
+        (
+            {"mode": "layer", "components": {"dit": {"units": [""]}}},
+            "components.dit.units must be a non-empty string or a non-empty list of non-empty strings",
+        ),
+        ({"components": {"dit": {}}}, "components.dit has no mode"),
+        (
+            {"mode": "module", "components": {"dit": {"weight_transfer": "allgather"}}},
+            "components.dit: mode='module' cannot use weight_transfer='allgather'; "
+            "AllGather is used only by streamed blocks",
+        ),
+        (
+            {"mode": "layer", "components": {"dit": {"weight_transfer": "allgather", "resident_layers": 1}}},
+            "components.dit: resident_layers=1 requires weight_transfer='rank-local'",
+        ),
+        ({"mode": "module", "components": {"dit": {"units": "adaln"}}}, "components.dit: units requires mode='layer'"),
+        (
+            {"mode": "layer", "components": {"dit": {"units": "adaln", "resident_layers": 1}}},
+            "components.dit: units cannot be combined with resident_layers",
+        ),
+    ],
+)
+def test_document_diagnostics(source, what):
+    from vllm_omni.diffusion.weight_management.policy import parse_policy_document
+
+    with pytest.raises(ConfigError) as caught:
+        parse_policy_document(source)
+    assert caught.value.what == what
+    assert caught.value.phase == "config"
+    assert caught.value.rank is caught.value.world_size is None
+
+
+@pytest.mark.parametrize("value", [None, False, 1, {}, [1], "", ["valid", 1]])
+def test_invalid_units(value):
+    with pytest.raises(ConfigError, match="units must be"):
+        parse_policy_choice(None, {"mode": "layer", "components": {"dit": {"units": value}}}, host=HOST)
+
+
+def test_null_only_disables_and_scalar_units_and_order_are_normalized():
+    assert parse_policy_choice(None, {"components": {"dit": None}}, host=HOST) is None
+    first = parse_policy_choice(
+        None, {"components": {"name": {"mode": "layer", "units": "adaln"}, "dit": {"mode": "module"}}}, host=HOST
+    )
+    second = parse_policy_choice(
+        None, {"components": {"dit": {"mode": "module"}, "name": {"units": ["adaln"], "mode": "layer"}}}, host=HOST
+    )
+    assert first == second
+    assert first.origin.canonical == second.origin.canonical
+    assert first.selectors[1].setting.units == ("adaln",)
+
+
+def test_document_and_nonempty_selection_own_immutable_pickle_state():
+    from vllm_omni.diffusion.weight_management.policy import ComponentRef, parse_policy_document, resolve_selection
+
+    document = parse_policy_document({"mode": "layer", "components": {"dit": {"resident_layers": 2}}})
+    with pytest.raises(FrozenInstanceError):
+        document.canonical = "changed"
+    policy = parse_policy_choice(None, document.canonical, host=HOST)
+    selection = resolve_selection(policy, [ComponentRef("transformer", "dit", False)], pipeline="P")
+    buffer = io.BytesIO()
+    torch.save((document, selection), buffer)
+    buffer.seek(0)
+    restored_document, restored = torch.load(buffer, weights_only=False)
+    assert restored_document == document
+    assert restored == selection and restored.resident_layers == {"dit": 2}
+    with pytest.raises(TypeError):
+        restored.resident_layers["dit"] = 3
+
+
+@pytest.mark.parametrize("components", [{"dit": None}, {"dit": {"mode": "layer"}}])
+def test_invalid_top_level_mode_reports_its_own_field_even_if_unused(components):
+    with pytest.raises(ConfigError) as caught:
+        parse_policy_choice(None, {"mode": "bad", "components": components}, host=HOST)
+    assert caught.value.what == "diffusion_offload_policy.mode must be one of: layer, module; got 'bad'"

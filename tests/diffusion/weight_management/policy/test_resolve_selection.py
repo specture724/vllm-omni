@@ -18,7 +18,6 @@ from vllm_omni.diffusion.weight_management.policy import (
     Mode,
     SelectedComponent,
     Selector,
-    WeightTransfer,
     parse_policy_choice,
     resolve_selection,
 )
@@ -97,7 +96,7 @@ def test_selected_hsdp_is_rejected(policy):
     assert caught.value.what == (
         "component 'transformer' is managed by HSDP and cannot be offloaded under --weight-backend unified"
     )
-    assert caught.value.fix == "remove 'dit' from the offload policy, or disable HSDP"
+    assert "either keep HSDP and remove 'dit'" in caught.value.fix
     assert caught.value.phase == "plan"
 
 
@@ -109,19 +108,39 @@ def test_name_cannot_select_other_role_even_with_null(policy, setting):
     assert caught.value.what == "component 'auxiliary' has role 'other' and cannot be selected by key 'auxiliary'"
 
 
-@pytest.mark.parametrize(
-    "setting",
-    [
-        ComponentSetting(Mode.LAYER),
-        ComponentSetting(Mode.MODULE, WeightTransfer.ALLGATHER),
-        ComponentSetting(Mode.MODULE, resident_layers=1),
-        ComponentSetting(Mode.MODULE, units=("adaln",)),
-    ],
-)
-def test_unsupported_typed_settings_cannot_silently_execute(policy, setting):
-    policy = replace(policy, selectors=(Selector("dit", "role", setting, "ignore", "error"),))
-    with pytest.raises(PlanningError, match="only module mode with rank-local transfer is supported"):
-        resolve_selection(policy, [ComponentRef("transformer", "dit", False)], pipeline="Pipeline")
+def test_layer_selection_counts_resident_per_role_and_name_replaces_whole_setting():
+    policy = parse_policy_choice(
+        None,
+        {
+            "mode": "layer",
+            "components": {"dit": {"resident_layers": 2}, "second": {}, "text_encoder": {"resident_layers": 3}},
+        },
+        host=HostPolicy(True, 0),
+    )
+    result = resolve_selection(
+        policy,
+        [
+            ComponentRef("first", "dit", False),
+            ComponentRef("second", "dit", False),
+            ComponentRef("encoder", "text_encoder", False),
+        ],
+        pipeline="P",
+    )
+    assert [s.setting.resident_layers for s in result.selected] == [2, 0, 3]
+    assert result.resident_layers == {"dit": 2, "text_encoder": 3}
+    assert result.unmatched == ()
+
+
+def test_conflicting_nonzero_counts_fail_per_role():
+    policy = parse_policy_choice(
+        None,
+        {"mode": "layer", "components": {"dit": {"resident_layers": 2}, "second": {"resident_layers": 3}}},
+        host=HostPolicy(True, 0),
+    )
+    with pytest.raises(PlanningError, match="resident layers are counted per role"):
+        resolve_selection(
+            policy, [ComponentRef("first", "dit", False), ComponentRef("second", "dit", False)], pipeline="P"
+        )
 
 
 def test_selection_and_refs_are_frozen_and_picklable(policy):
@@ -139,3 +158,41 @@ def test_selection_and_refs_are_frozen_and_picklable(policy):
     restored_policy, restored_refs, restored_result = torch.load(buffer, weights_only=False)
     assert restored_result == result
     assert restored_result == resolve_selection(restored_policy, restored_refs, pipeline="Pipeline")
+
+
+@pytest.mark.parametrize(
+    "dp,cache,role,transfer,rejected",
+    [
+        (2, True, "text_encoder", "allgather", True),
+        (1, True, "text_encoder", "allgather", False),
+        (2, False, "text_encoder", "allgather", False),
+        (2, True, "image_encoder", "allgather", False),
+        (2, True, "text_encoder", "rank-local", False),
+    ],
+)
+def test_named_encoder_cache_validation_uses_explicit_facts(dp, cache, role, transfer, rejected):
+    policy = parse_policy_choice(
+        None, {"components": {"encoder": {"mode": "layer", "weight_transfer": transfer}}}, host=HostPolicy(True, 0)
+    )
+    if rejected:
+        with pytest.raises(PlanningError, match="text encoder component 'encoder'"):
+            resolve_selection(
+                policy,
+                [ComponentRef("encoder", role, False)],
+                pipeline="P",
+                data_parallel_size=dp,
+                enable_prompt_embed_cache=cache,
+            )
+    else:
+        assert (
+            len(
+                resolve_selection(
+                    policy,
+                    [ComponentRef("encoder", role, False)],
+                    pipeline="P",
+                    data_parallel_size=dp,
+                    enable_prompt_embed_cache=cache,
+                ).selected
+            )
+            == 1
+        )

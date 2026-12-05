@@ -655,27 +655,62 @@ eligibility, overrides and lifecycle on CPU/meta. `test_discovery_expectations.p
 checks small actual H3 native structures. Registry rows preserve existing
 construction failures; they do not imply all-pipeline inference support.
 
-## Basic module offload policy
+## Pure offload policy
 
-`policy.py` defines frozen, picklable policy and selection values without
-importing legacy offload, concrete weight managers or mutable configuration.
-`parse_policy_choice()` currently accepts `none` and `module`. The module
-preset selects DiT, text-encoder and image-encoder roles with rank-local
-transfer and ignores absent roles. Advanced presets and custom policy
-documents raise an explicit `ConfigError`; their parser, canonical JSON and
-legacy translation remain deferred.
+`policy.py` implements RFC #9878 unit 05-1 with frozen, picklable values and
+pure functions. `parse_policy_document()` accepts JSON or mappings, validates
+P04–P18, and returns complete strict selectors with canonical JSON.
+Invalid top-level mode names `diffusion_offload_policy.mode` in its diagnostic;
+invalid component modes use the P10 component path.
+`parse_policy_choice()` adds preset selection and same-source exclusion.
+Role selectors precede names, each sorted by key. Names replace entire role
+settings; null excludes a component. Origins are excluded from policy equality.
+Canonical JSON retains nulls and all four setting fields and can be reused as
+a custom policy. Empty `units` means no named groups; scalar names normalize
+to tuples and duplicates retain first occurrence.
 
-`resolve_selection()` preserves component declaration order. Exact names
-replace role settings, null excludes before HSDP validation, and strict local
-misses are returned for later replica-wide confirmation. Selected HSDP
-components, named components with role `other`, and advanced settings are
-rejected. Selection retains the published resident-count mapping but basic
-module offload produces no resident block counts. These pure APIs do not
-activate offload or change legacy configuration behavior.
+`json_schema()` returns a fresh documentation schema, including resolved mode
+and combination constraints. Runtime uses no schema dependency. JSON Schema
+considers integral floats integers; runtime deliberately requires Python `int`
+counts and rejects booleans. Schema/parser equivalence tests cover native JSON
+integer values and record that numeric representation difference explicitly.
 
-`policy/test_policy_parse.py` and `policy/test_resolve_selection.py` cover the
-basic choices, explicit unsupported-feature errors, selection and worker
-serialization on CPU. Full RFC #9878 unit 05-1 remains incomplete.
+`resolve_selection()` preserves declaration order, supplies per-role resident
+counts, and returns sorted strict local misses for replica-wide L01 confirmation.
+The existing cross-rank checker remains unchanged; full RFC L01 pipeline/local
+context formatting belongs to the later startup integration. It raises L02 for
+conflicting positive counts within a role, L03 for selected HSDP components, and L04 for name selectors matching role `other`. Null exclusions
+precede HSDP checks. L05 uses explicit optional `data_parallel_size` and
+`enable_prompt_embed_cache` keyword facts because component references do not
+contain configuration. Callers must supply these facts when enabling AllGather.
+This narrow addition to the RFC signature avoids configuration or global state
+inside selection. Missing blocks remain the planner's responsibility.
+
+`parse_legacy_offload_config()` independently validates the old structured schema
+and translates it to strict selectors. Equivalence tests compare its diagnostics
+and settings against the existing legacy parser without production imports.
+`translate_legacy_flags()` uses distributed-layerwise, layerwise, then module
+priority. Flags ignore absent roles, and layerwise text encoders skip missing
+blocks. Resident counts are pending only for distributed rank-local flags;
+`resolve_for_model()` applies them to the frozen resident-path model set and
+clears pending state. The current set also includes `MiniMaxH3ImagePipeline`,
+`MOSSImagePipeline`, and `PAN2ModularPipeline`, whose registered classes now declare
+resident paths beyond the RFC's frozen table. These entries preserve legacy
+translation and do not activate or migrate these pipelines. An AST test
+checks the exact registered resident-path classes. Startup owns warnings.
+Old invalid AllGather/count combinations retain the existing validation even
+without active DLO. Ignoring counts without DLO applies after that validation.
+
+The current configuration boundary still permits only `none` and `module`.
+The current module planner rejects advanced selected settings before discovery
+or placement, so wider pure parsing cannot execute layer policies as module
+policies. Full activation, source propagation, environment checks and execution
+facts remain RFC #9878 units 05-2/05-3. Legacy remains the default.
+
+`policy/test_policy_parse.py`, `test_schema.py`, `test_legacy_translation.py`, and
+`test_resolve_selection.py` cover parsing, normalization, compatibility,
+selection, diagnostics and serialization on CPU. `offload/test_planner_module.py`
+covers the temporary execution capability boundary.
 
 ## Module placement planning
 

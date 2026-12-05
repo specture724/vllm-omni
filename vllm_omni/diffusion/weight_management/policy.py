@@ -1,15 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Pure module CPU-offload policy values and component selection.
+"""Pure offload documents, compatibility translation and component selection.
 
-Configuration activation belongs to startup. Advanced presets and custom
-policy documents remain unavailable while the basic H3 path is implemented.
+Frozen records cross worker boundaries; parsers raise ConfigError and selection
+raises PlanningError. Configuration activation and execution belong to callers.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+import json
+from collections.abc import Collection, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Literal
 
@@ -20,21 +21,21 @@ ALL_ROLES: tuple[str, ...] = SELECTABLE_ROLES + ("other",)
 
 
 class Mode(str, Enum):
-    """Published offload granularities; only module mode is currently supported."""
+    """Published offload granularities, independent of execution capability."""
 
     MODULE = "module"
     LAYER = "layer"
 
 
 class WeightTransfer(str, Enum):
-    """Published transports; basic module offload uses rank-local transfer."""
+    """Published weight transports, independent of process groups."""
 
     RANK_LOCAL = "rank-local"
     ALLGATHER = "allgather"
 
 
 class Preset(str, Enum):
-    """Published choices, with advanced choices rejected until implemented."""
+    """Published preset choices."""
 
     NONE = "none"
     MODULE = "module"
@@ -73,7 +74,7 @@ class HostPolicy:
 
 @dataclass(frozen=True)
 class PolicyOrigin:
-    """Source metadata; canonical JSON is deferred with custom policy support."""
+    """Source metadata excluded from policy equality; canonical JSON is reusable."""
 
     kind: Literal["preset", "custom", "legacy"]
     preset: Preset | None
@@ -89,6 +90,32 @@ class OffloadPolicy:
     host: HostPolicy
     origin: PolicyOrigin = field(compare=False)
     pending_resident_layers: int = 0
+
+    def any_allgather(self) -> bool:
+        """Return whether any included setting requests AllGather."""
+        return any(
+            s.setting is not None and s.setting.weight_transfer is WeightTransfer.ALLGATHER for s in self.selectors
+        )
+
+    def resolve_for_model(self, model_class_name: str | None) -> OffloadPolicy:
+        """Apply pending legacy counts only to declared resident-path models.
+
+        Return a new policy with no pending state. Startup owns warning emission.
+        """
+        if not self.pending_resident_layers:
+            return self
+        selectors = tuple(
+            replace(s, setting=replace(s.setting, resident_layers=self.pending_resident_layers))
+            if s.key == "dit" and s.setting is not None and model_class_name in LEGACY_RESIDENT_DIT_MODELS
+            else s
+            for s in self.selectors
+        )
+        return replace(
+            self,
+            selectors=selectors,
+            pending_resident_layers=0,
+            origin=replace(self.origin, canonical=_canonical(selectors)),
+        )
 
 
 @dataclass(frozen=True)
@@ -146,17 +173,152 @@ class Selection:
         object.__setattr__(self, "resident_layers", _ResidentLayers(tuple(self.resident_layers.items())))
 
 
+@dataclass(frozen=True)
+class PolicyDocument:
+    """Normalized strict selectors and reusable canonical JSON, without host state."""
+
+    selectors: tuple[Selector, ...]
+    canonical: str
+
+
+def _canonical(selectors: tuple[Selector, ...]) -> str:
+    """Serialize normalized selectors with every field and retained nulls."""
+    return json.dumps(
+        {
+            "components": {
+                s.key: None
+                if s.setting is None
+                else {
+                    "mode": s.setting.mode.value,
+                    "weight_transfer": s.setting.weight_transfer.value,
+                    "resident_layers": s.setting.resident_layers,
+                    "units": list(s.setting.units),
+                }
+                for s in selectors
+            }
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+
+
+def _policy(
+    selectors: Sequence[Selector],
+    host: HostPolicy,
+    *,
+    kind: Literal["preset", "custom", "legacy"],
+    preset: Preset | None = None,
+    legacy_fields: tuple[str, ...] = (),
+    pending_resident_layers: int = 0,
+) -> OffloadPolicy | None:
+    """Own ordered selectors and provenance; return None when nothing is selected."""
+    ordered = tuple(sorted(selectors, key=lambda s: (s.by != "role", s.key)))
+    if not any(s.setting is not None for s in ordered):
+        return None
+    return OffloadPolicy(
+        ordered,
+        host,
+        PolicyOrigin(kind, preset, tuple(sorted(legacy_fields)), _canonical(ordered)),
+        pending_resident_layers,
+    )
+
+
+def _setting(value: Mapping[object, object], key: str, default_mode: object) -> ComponentSetting:
+    """Normalize one raw setting, raising ConfigError for P09–P18."""
+    unknown = set(value) - {"mode", "weight_transfer", "resident_layers", "units"}
+    if unknown:
+        names = ", ".join(sorted(map(str, unknown)))
+        raise ConfigError(
+            f"unknown setting(s) {names} for components.{key}; "
+            "choose from: mode, resident_layers, units, weight_transfer"
+        )
+    mode = value.get("mode", default_mode)
+    if "mode" not in value and default_mode is None:
+        raise ConfigError(f"components.{key} has no mode", fix=f"set components.{key}.mode or the top-level mode")
+    if mode not in ("module", "layer"):
+        raise ConfigError(f"components.{key}.mode must be one of: layer, module; got {mode!r}")
+    transfer = value.get("weight_transfer", "rank-local")
+    if transfer not in ("rank-local", "allgather"):
+        raise ConfigError(f"components.{key}.weight_transfer must be one of: allgather, rank-local; got {transfer!r}")
+    resident = value.get("resident_layers", 0)
+    if type(resident) is not int or resident < 0:
+        raise ConfigError(f"components.{key}.resident_layers must be a non-negative integer; got {resident!r}")
+    units = value.get("units", [])
+    if isinstance(units, str):
+        units = [units]
+    if not isinstance(units, list) or any(not isinstance(unit, str) or not unit for unit in units):
+        raise ConfigError(f"components.{key}.units must be a non-empty string or a non-empty list of non-empty strings")
+    if mode == "module" and transfer == "allgather":
+        raise ConfigError(
+            f"components.{key}: mode='module' cannot use weight_transfer='allgather'; "
+            "AllGather is used only by streamed blocks",
+            fix="use mode='layer', or weight_transfer='rank-local'",
+        )
+    if resident and transfer == "allgather":
+        raise ConfigError(f"components.{key}: resident_layers={resident} requires weight_transfer='rank-local'")
+    if (units or resident) and mode != "layer":
+        raise ConfigError(
+            f"components.{key}: units requires mode='layer'"
+            if units
+            else f"components.{key}: resident_layers requires mode='layer'"
+        )
+    if units and resident:
+        raise ConfigError(f"components.{key}: units cannot be combined with resident_layers")
+    return ComponentSetting(Mode(mode), WeightTransfer(transfer), resident, tuple(dict.fromkeys(units)))
+
+
+def parse_policy_document(value: object) -> PolicyDocument:
+    """Parse JSON or a mapping into complete strict selectors; raise P04–P18 ConfigError.
+
+    Empty units denotes no named groups so canonical default settings round-trip.
+    No configuration, model, environment or implementation is consulted.
+    """
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError as exc:
+            raise ConfigError(f"diffusion_offload_policy is not valid JSON: {exc}") from exc
+    if not isinstance(value, Mapping):
+        raise ConfigError(f"diffusion_offload_policy must be a JSON object or a mapping, got {type(value).__name__}")
+    unknown = set(value) - {"mode", "components"}
+    if unknown:
+        names = ", ".join(sorted(map(str, unknown)))
+        raise ConfigError(f"unknown diffusion_offload_policy field(s): {names}; choose from: components, mode")
+    components = value.get("components")
+    if not isinstance(components, Mapping) or not components:
+        raise ConfigError(
+            "diffusion_offload_policy requires a non-empty 'components' mapping",
+            fix="use --diffusion-offload none to disable offload",
+        )
+    if any(not isinstance(key, str) or not key for key in components):
+        raise ConfigError("diffusion_offload_policy.components keys must be non-empty strings")
+    if "other" in components:
+        raise ConfigError(
+            "role 'other' cannot be selected for offload; components with role other stay on the accelerator"
+        )
+    if "mode" in value and value["mode"] not in ("module", "layer"):
+        raise ConfigError(f"diffusion_offload_policy.mode must be one of: layer, module; got {value['mode']!r}")
+    selectors = []
+    for key in sorted(components, key=lambda key: (key not in ALL_ROLES, key)):
+        raw = components[key]
+        if raw is not None and not isinstance(raw, Mapping):
+            raise ConfigError(f"components.{key} must be a mapping or null, got {type(raw).__name__}")
+        setting = None if raw is None else _setting(raw, key, value.get("mode"))
+        selectors.append(Selector(key, "role" if key in ALL_ROLES else "name", setting, "error", "error"))
+    ordered = tuple(selectors)
+    return PolicyDocument(ordered, _canonical(ordered))
+
+
 def parse_policy_choice(preset: object, document: object, *, host: HostPolicy) -> OffloadPolicy | None:
-    """Parse module/none choices and reject unavailable policy features."""
+    """Parse one source's exclusive preset/document, raising P02/P03 or document errors."""
     if preset is not None and document is not None:
         raise ConfigError(
             "--diffusion-offload and --diffusion-offload-policy are mutually exclusive within one config source",
             fix="keep only one of them",
         )
     if document is not None:
-        raise ConfigError(
-            "--diffusion-offload-policy is not available; use --diffusion-offload module for unified CPU offload"
-        )
+        parsed = parse_policy_document(document)
+        return _policy(parsed.selectors, host, kind="custom")
     if preset is None or preset == Preset.NONE:
         return None
     if preset not in tuple(Preset):
@@ -164,20 +326,31 @@ def parse_policy_choice(preset: object, document: object, *, host: HostPolicy) -
             f"unknown --diffusion-offload preset {preset!r}; "
             "choose from: none, module, layerwise, distributed-layerwise"
         )
-    if preset != Preset.MODULE:
-        raise ConfigError(
-            f"--diffusion-offload preset {preset!r} is not available; "
-            "only module and none are supported by unified CPU offload"
-        )
-    selectors = tuple(
-        Selector(role, "role", ComponentSetting(Mode.MODULE), "ignore", "error")
-        for role in ("dit", "image_encoder", "text_encoder")
+    choice = Preset(preset)
+    mode = Mode.MODULE if choice is Preset.MODULE else Mode.LAYER
+    transfer = WeightTransfer.ALLGATHER if choice is Preset.DISTRIBUTED_LAYERWISE else WeightTransfer.RANK_LOCAL
+    roles = ("dit", "image_encoder", "text_encoder") if choice is Preset.MODULE else ("dit",)
+    return _policy(
+        tuple(Selector(role, "role", ComponentSetting(mode, transfer), "ignore", "error") for role in roles),
+        host,
+        kind="preset",
+        preset=choice,
     )
-    return OffloadPolicy(selectors, host, PolicyOrigin("preset", Preset.MODULE, (), ""))
 
 
-def resolve_selection(policy: OffloadPolicy, refs: Sequence[ComponentRef], *, pipeline: str) -> Selection:
-    """Resolve name overrides and null exclusions in component declaration order."""
+def resolve_selection(
+    policy: OffloadPolicy,
+    refs: Sequence[ComponentRef],
+    *,
+    pipeline: str,
+    data_parallel_size: int = 1,
+    enable_prompt_embed_cache: bool = False,
+) -> Selection:
+    """Resolve complete name overrides, counts and local misses in declaration order.
+
+    Raise L02–L05 PlanningError using explicit cache/DP facts; unmatched keys are
+    returned for replica-wide L01 confirmation. No configuration is read.
+    """
     roles = {s.key: s for s in policy.selectors if s.by == "role"}
     names = {s.key: s for s in policy.selectors if s.by == "name"}
     selected: list[SelectedComponent] = []
@@ -192,22 +365,26 @@ def resolve_selection(policy: OffloadPolicy, refs: Sequence[ComponentRef], *, pi
         if selector is None or selector.setting is None:
             continue
         setting = selector.setting
-        if (
-            setting.mode is not Mode.MODULE
-            or setting.weight_transfer is not WeightTransfer.RANK_LOCAL
-            or setting.resident_layers
-            or setting.units
-            or policy.pending_resident_layers
-        ):
-            raise PlanningError(
-                f"component {ref.name!r} requests unavailable offload settings; "
-                "only module mode with rank-local transfer is supported"
-            )
         if ref.hsdp_managed:
+            suggested = json.dumps({"components": {ref.name: {"mode": "layer", "weight_transfer": "allgather"}}})
             raise PlanningError(
                 f"component {ref.name!r} is managed by HSDP and cannot be offloaded "
                 "under --weight-backend unified",
-                fix=f"remove {selector.key!r} from the offload policy, or disable HSDP",
+                fix=f"either keep HSDP and remove {selector.key!r} from the offload policy, "
+                f"or disable HSDP and use '{suggested}'",
+            )
+        if (
+            selector.by == "name"
+            and ref.role == "text_encoder"
+            and setting.weight_transfer is WeightTransfer.ALLGATHER
+            and data_parallel_size > 1
+            and enable_prompt_embed_cache
+        ):
+            raise PlanningError(
+                f"prompt embedding cache cannot be combined with text encoder component {ref.name!r} "
+                f"weight_transfer='allgather' when data_parallel_size={data_parallel_size} > 1: "
+                "rank-local cache hits would skip different encoder collectives",
+                fix="use weight_transfer='rank-local' for the text encoder, or disable enable_prompt_embed_cache",
             )
         selected.append(SelectedComponent(ref.name, ref.role, selector.key, setting, selector.if_no_blocks))
     ref_names = {ref.name for ref in refs}
@@ -219,4 +396,282 @@ def resolve_selection(policy: OffloadPolicy, refs: Sequence[ComponentRef], *, pi
             if s.if_absent == "error" and s.key not in (ref_roles if s.by == "role" else ref_names)
         )
     )
-    return Selection(tuple(selected), {}, unmatched)
+    resident_counts: dict[str, int] = {}
+    for role in sorted({item.role for item in selected}):
+        counted = [
+            item
+            for item in selected
+            if item.role == role
+            and item.setting.mode is Mode.LAYER
+            and item.setting.weight_transfer is WeightTransfer.RANK_LOCAL
+            and item.setting.resident_layers
+        ]
+        counts = sorted({item.setting.resident_layers for item in counted})
+        if len(counts) > 1:
+            keys = sorted({item.key for item in counted})
+            raise PlanningError(
+                f"role {role!r} has different resident_layers {counts} on keys {keys}; "
+                "resident layers are counted per role",
+                fix="give resident_layers once, on the role key",
+            )
+        if counts:
+            resident_counts[role] = counts[0]
+    return Selection(tuple(selected), resident_counts, unmatched)
+
+
+LEGACY_RESIDENT_DIT_MODELS: frozenset[str] = frozenset(
+    {
+        "MiniMaxH3Pipeline",
+        "MiniMaxH3ModularPipeline",
+        "MiniMaxH3ImagePipeline",
+        "Kandinsky6TI2VAPipeline",
+        "MOSSImagePipeline",
+        "PAN2ModularPipeline",
+    }
+)
+
+
+def _legacy_enum(value: object, choices: tuple[str, ...], label: str) -> str:
+    """Return a validated old enum string, raising ConfigError with its original text."""
+    if not isinstance(value, str):
+        raise ConfigError(f"{label} must be a string, got {type(value).__name__}")
+    if value not in choices:
+        raise ConfigError(f"Unknown {label} {value!r}; choose from: {', '.join(choices)}")
+    return value
+
+
+def _legacy_keys(value: Mapping[object, object], label: str) -> None:
+    """Validate old mapping keys, raising ConfigError with the supplied label."""
+    if any(not isinstance(key, str) for key in value):
+        raise ConfigError(f"{label} keys must be strings")
+
+
+def parse_legacy_offload_config(value: object, *, host: HostPolicy) -> OffloadPolicy | None:
+    """Translate the old structured schema independently, preserving its diagnostics.
+
+    Host pinning uses explicit old pin_memory when supplied. All translated
+    selectors require presence and repeated blocks. Raise ConfigError on invalid
+    old schema/combination values; never import or invoke the legacy Offloader.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, Mapping):
+        raise ConfigError(f"diffusion_offload_config must be a mapping, got {type(value).__name__}")
+    _legacy_keys(value, "diffusion_offload_config")
+    unknown = sorted(set(value) - {"mode", "components", "layer_options", "pin_memory"})
+    if unknown:
+        raise ConfigError(
+            f"Unknown diffusion_offload_config field(s): {', '.join(unknown)}; "
+            "choose from: mode, components, layer_options, pin_memory"
+        )
+    for required in ("mode", "components"):
+        if required not in value:
+            raise ConfigError(f"diffusion_offload_config requires '{required}'")
+    mode = Mode(_legacy_enum(value["mode"], ("module", "layer"), "diffusion offload mode"))
+    components = value["components"]
+    if isinstance(components, (str, Mapping)) or not isinstance(components, Collection):
+        raise ConfigError("diffusion_offload_config.components must be a non-empty list of component names")
+    if any(not isinstance(item, str) for item in components):
+        raise ConfigError("offload component entries must be strings")
+    if not components:
+        raise ConfigError("offload components must not be empty")
+    unknown = sorted(set(components) - {"dit", "text_encoder"})
+    if unknown:
+        raise ConfigError(
+            f"Unknown diffusion offload component(s): {', '.join(unknown)}; choose from: dit, text_encoder"
+        )
+    options = value.get("layer_options", {})
+    if not isinstance(options, Mapping):
+        raise ConfigError("diffusion_offload_config.layer_options must be a mapping")
+    _legacy_keys(options, "diffusion_offload_config.layer_options")
+    unselected = sorted(set(options) - set(components))
+    if unselected:
+        raise ConfigError(
+            "diffusion_offload_config.layer_options requires selecting the same component(s): " + ", ".join(unselected)
+        )
+    selectors = []
+    for component in sorted(set(components)):
+        raw = options.get(component, {})
+        label = f"diffusion_offload_config.layer_options[{component!r}]"
+        if not isinstance(raw, Mapping):
+            raise ConfigError(f"{label} must be a mapping, got {type(raw).__name__}")
+        _legacy_keys(raw, label)
+        unknown = sorted(set(raw) - {"weight_transfer", "resident_layers"})
+        if unknown:
+            raise ConfigError(
+                f"Unknown diffusion offload setting(s) for {component}: {', '.join(unknown)}; "
+                "choose from: weight_transfer, resident_layers"
+            )
+        transfer = (
+            WeightTransfer(_legacy_enum(raw["weight_transfer"], ("allgather", "rank-local"), "offload transfer"))
+            if "weight_transfer" in raw
+            else WeightTransfer.RANK_LOCAL
+        )
+        count = raw.get("resident_layers", 0)
+        if type(count) is not int or count < 0:
+            raise ConfigError(f"resident_layers for {component} must be a non-negative integer")
+        if component != "dit" and count:
+            raise ConfigError("resident_layers currently supports only the 'dit' component")
+        selectors.append(Selector(component, "role", ComponentSetting(mode, transfer, count), "error", "error"))
+    pin = value.get("pin_memory")
+    if pin is not None and type(pin) is not bool:
+        raise ConfigError("diffusion_offload_config.pin_memory must be a bool")
+    if mode is Mode.MODULE and options:
+        raise ConfigError(
+            "diffusion_offload_config.layer_options requires mode='layer'; configured for: "
+            + ", ".join(sorted(options))
+        )
+    if any(
+        s.setting and s.setting.resident_layers and s.setting.weight_transfer is WeightTransfer.ALLGATHER
+        for s in selectors
+    ):
+        raise ConfigError("resident_layers requires dit.weight_transfer='rank-local'")
+    return _policy(
+        selectors,
+        replace(host, pin_cpu_memory=host.pin_cpu_memory if pin is None else pin),
+        kind="legacy",
+        legacy_fields=("diffusion_offload_config",),
+    )
+
+
+def translate_legacy_flags(
+    *,
+    host: HostPolicy,
+    enable_cpu_offload: bool = False,
+    enable_layerwise_offload: bool = False,
+    enable_distributed_layerwise_offload: bool = False,
+    dlo_use_allgather: bool = True,
+    dlo_resident_layers: int = 0,
+) -> OffloadPolicy | None:
+    """Translate old flags with DLO/layer/module priority and deferred resident counts.
+
+    Raise ConfigError with old tuning diagnostics. Counts without distributed
+    enablement are ignored; startup owns warnings and model-specific resolution.
+    """
+    if type(dlo_resident_layers) is not int or dlo_resident_layers < 0:
+        raise ConfigError(f"dlo_resident_layers must be a non-negative integer, got {dlo_resident_layers!r}")
+    if dlo_resident_layers and dlo_use_allgather:
+        raise ConfigError(
+            "dlo_resident_layers requires the DiT DLO transfer to be rank-local; set dlo_use_allgather=False"
+        )
+    fields = tuple(
+        key
+        for key, enabled in (
+            ("enable_cpu_offload", enable_cpu_offload),
+            ("enable_layerwise_offload", enable_layerwise_offload),
+            ("enable_distributed_layerwise_offload", enable_distributed_layerwise_offload),
+            ("dlo_use_allgather", not dlo_use_allgather),
+            ("dlo_resident_layers", bool(dlo_resident_layers)),
+        )
+        if enabled
+    )
+    selectors: tuple[Selector, ...]
+    if enable_distributed_layerwise_offload or enable_layerwise_offload:
+        transfer = (
+            WeightTransfer.ALLGATHER
+            if enable_distributed_layerwise_offload and dlo_use_allgather
+            else WeightTransfer.RANK_LOCAL
+        )
+        selectors = (
+            Selector("dit", "role", ComponentSetting(Mode.LAYER, transfer), "ignore", "error"),
+            Selector("text_encoder", "role", ComponentSetting(Mode.LAYER), "ignore", "skip"),
+        )
+    elif enable_cpu_offload:
+        selectors = tuple(
+            Selector(role, "role", ComponentSetting(Mode.MODULE), "ignore", "error")
+            for role in ("dit", "image_encoder", "text_encoder")
+        )
+    else:
+        return None
+    return _policy(
+        selectors,
+        host,
+        kind="legacy",
+        legacy_fields=fields,
+        pending_resident_layers=dlo_resident_layers if enable_distributed_layerwise_offload else 0,
+    )
+
+
+def json_schema() -> dict[str, object]:
+    """Return a fresh documentation schema including resolved-mode combinations.
+
+    JSON Schema considers integral floats integers; runtime requires Python int
+    counts. Empty units is accepted for canonical round-tripping. No dependency
+    on a schema validator is required by the runtime parser.
+    """
+    properties = {
+        "mode": {"enum": ["module", "layer"]},
+        "weight_transfer": {"enum": ["rank-local", "allgather"], "default": "rank-local"},
+        "resident_layers": {"type": "integer", "minimum": 0, "default": 0},
+        "units": {
+            "oneOf": [
+                {"type": "string", "minLength": 1},
+                {"type": "array", "items": {"type": "string", "minLength": 1}},
+            ]
+        },
+    }
+    definitions: dict[str, object] = {}
+    for default_mode in (None, "module", "layer"):
+        variants = []
+        for mode in ("module", "layer"):
+            variant: dict[str, object] = {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {**properties, "mode": {"const": mode}},
+            }
+            if mode != default_mode:
+                variant["required"] = ["mode"]
+            if mode == "module":
+                variant["properties"] = {
+                    **properties,
+                    "mode": {"const": mode},
+                    "weight_transfer": {"const": "rank-local"},
+                    "resident_layers": {"const": 0},
+                    "units": {"type": "array", "maxItems": 0},
+                }
+            else:
+                variant["allOf"] = [
+                    {
+                        "if": {
+                            "required": ["weight_transfer"],
+                            "properties": {"weight_transfer": {"const": "allgather"}},
+                        },
+                        "then": {"properties": {"resident_layers": {"const": 0}}},
+                    },
+                    {
+                        "if": {"required": ["resident_layers"], "properties": {"resident_layers": {"minimum": 1}}},
+                        "then": {"properties": {"units": {"type": "array", "maxItems": 0}}},
+                    },
+                ]
+            variants.append(variant)
+        definitions[default_mode or "setting"] = {"oneOf": [{"type": "null"}, *variants]}
+    return {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$id": "https://docs.vllm.ai/projects/vllm-omni/schemas/diffusion-offload-policy-v1.json",
+        "title": "diffusion_offload_policy",
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["components"],
+        "properties": {
+            "mode": {"enum": ["module", "layer"]},
+            "components": {
+                "type": "object",
+                "minProperties": 1,
+                "propertyNames": {"type": "string", "minLength": 1, "not": {"const": "other"}},
+            },
+        },
+        "$defs": definitions,
+        "allOf": [
+            {
+                "if": {"required": ["mode"], "properties": {"mode": {"const": mode}}},
+                "then": {"properties": {"components": {"additionalProperties": {"$ref": f"#/$defs/{mode}"}}}},
+            }
+            for mode in ("module", "layer")
+        ]
+        + [
+            {
+                "if": {"not": {"required": ["mode"]}},
+                "then": {"properties": {"components": {"additionalProperties": {"$ref": "#/$defs/setting"}}}},
+            }
+        ],
+    }

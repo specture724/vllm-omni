@@ -145,6 +145,11 @@ def validate_weight_backend(config: object) -> str:
                 fix="select unified, or use the existing legacy offload options",
             )
         parse_policy_choice(preset, None, host=HostPolicy(_as_bool(values.get("pin_cpu_memory", True)), 0))
+        if preset not in ("none", "module"):
+            raise ConfigError(
+                f"--diffusion-offload preset {preset!r} is not available; "
+                "only module and none are supported by unified CPU offload"
+            )
     if stack is WeightStack.UNIFIED:
         unsupported = [
             name

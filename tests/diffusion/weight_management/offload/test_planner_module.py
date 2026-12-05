@@ -255,3 +255,11 @@ def test_module_preparation_requires_confirmed_plan(offloader, module_policy):
     )
     with pytest.raises(LifecycleError, match="groups must be bound"):
         offloader.prepare_materialization(object(), plan, object())
+
+
+@pytest.mark.parametrize("preset", ["layerwise", "distributed-layerwise"])
+def test_advanced_pure_policy_cannot_silently_execute_as_module(offloader, preset):
+    entries = catalog(component("dit", "dit"), component("encoder", "text_encoder"))
+    policy = parse_policy_choice(preset, None, host=HostPolicy(True, 0))
+    with pytest.raises(PlanningError, match="only module mode with rank-local transfer"):
+        offloader.plan(entries, topology(), policy)

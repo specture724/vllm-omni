@@ -30,7 +30,14 @@ from vllm_omni.diffusion.weight_management.offload.plan import (
     storage_span,
     unit_layout,
 )
-from vllm_omni.diffusion.weight_management.policy import ComponentRef, OffloadPolicy, Selection, resolve_selection
+from vllm_omni.diffusion.weight_management.policy import (
+    ComponentRef,
+    Mode,
+    OffloadPolicy,
+    Selection,
+    WeightTransfer,
+    resolve_selection,
+)
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.weight_management.offload.transaction import UnifiedLoadTransaction
@@ -97,6 +104,14 @@ class UnifiedOffloader:
             selection = self._select(
                 policy, refs, pipeline=self.ctx.custom_pipeline_name or self.ctx.od_config.model_class_name or ""
             )
+            if policy.pending_resident_layers or any(
+                item.setting.mode is not Mode.MODULE
+                or item.setting.weight_transfer is not WeightTransfer.RANK_LOCAL
+                or item.setting.resident_layers
+                or item.setting.units
+                for item in selection.selected
+            ):
+                raise PlanningError("only module mode with rank-local transfer is supported by the current planner")
             selected = {item.name: item for item in selection.selected}
             unmatched = frozenset(selection.unmatched)
         discovered = discover_blocks(catalog)
