@@ -304,6 +304,10 @@ fail startup. Full strided destinations and contiguous packed slices are
 supported; partial noncontiguous destinations are explicitly unsupported.
 Native model loaders retain their own mappings and fused-source validation.
 Loader does not separately invoke model post-load hooks.
+Rollback clears unwound traceback locals in cause/context chains and retained
+write violations before restoring bindings, preserving diagnostics and chains.
+Exception arguments or application caches retaining destination views remain
+unsupported.
 
 Finalization verifies actual canonical/alias bindings and creates the RFC #9875
 section 10.3 `FinalEntry`/`FinalManifest` records from live tensors. Host storage

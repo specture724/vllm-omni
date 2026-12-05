@@ -84,8 +84,8 @@ def allocate(preflight, plan, sysapi=None):
 
 
 @pytest.mark.parametrize("whole", [False, True])
-@pytest.mark.parametrize("caught", [False, True])
-def test_third_inflight_shard_write_fails_before_touch_or_source_read(tmp_path, monkeypatch, unified, whole, caught):
+@pytest.mark.parametrize("handling", ["raise", "swallow", "cause", "context", "unrelated", "cycle"])
+def test_third_inflight_shard_write_fails_before_touch_or_source_read(tmp_path, monkeypatch, unified, whole, handling):
     """Two unfinished destinations also exclude a third complete write in flight."""
     shape = (4 * PAGE // 4,)
     counts = []
@@ -105,10 +105,19 @@ def test_third_inflight_shard_write_fails_before_touch_or_source_read(tmp_path, 
                 count = target.numel() if name == "c" and whole else target.numel() // 2
                 try:
                     target[:count].copy_(value[:count])
-                except WriteError:
+                except WriteError as error:
                     counts.append({name: binding.written for name, binding in loader._writer.bindings.items()})
-                    if not caught:
+                    if handling in ("cause", "cycle"):
+                        wrapper = RuntimeError("native loader wrapper")
+                        if handling == "cycle":
+                            error.__cause__ = wrapper
+                        raise wrapper from error
+                    if handling == "context":
+                        raise RuntimeError("native loader wrapper")
+                    if handling == "raise":
                         raise
+            if handling == "unrelated":
+                raise RuntimeError("independent native failure")
 
         declare_weights(model.part, sources=WeightSource(str(tmp_path)), writer=write)
         return model
@@ -130,9 +139,26 @@ def test_third_inflight_shard_write_fails_before_touch_or_source_read(tmp_path, 
             return read(file, header, selection)
 
         monkeypatch.setattr(preflight.reader_state, "_read", record)
-        with pytest.raises(WriteError, match="at most 2 in-flight sharded tensors") as error:
+        if handling == "unrelated":
+            message = "independent native failure"
+        elif handling in ("cause", "context", "cycle"):
+            message = "native loader wrapper"
+        else:
+            message = "at most 2 in-flight sharded tensors"
+        with pytest.raises(WriteError, match=message) as error:
             loader.write(model, storage, Transaction(storage))
-        assert "part.c" in str(error.value)
+        if handling in ("cause", "context", "cycle"):
+            wrapper = error.value.__cause__
+            assert isinstance(wrapper, RuntimeError) and str(wrapper) == "native loader wrapper"
+            budget = wrapper.__context__ if handling == "context" else wrapper.__cause__
+            assert isinstance(budget, WriteError) and "part.c" in str(budget)
+            if handling == "cycle":
+                assert budget.__cause__ is wrapper
+        elif handling == "unrelated":
+            assert isinstance(error.value.__cause__, RuntimeError)
+            assert error.value.__cause__.__context__ is None
+        else:
+            assert "part.c" in str(error.value)
         assert reads == ["a", "b"]
         assert counts == [{"part.a": shape[0] // 2, "part.b": shape[0] // 2, "part.c": 0}]
         assert all(
@@ -146,6 +172,7 @@ def test_third_inflight_shard_write_fails_before_touch_or_source_read(tmp_path, 
         assert torch.count_nonzero(storage.view("part.c")) == 0
     finally:
         loader.close()
+        assert loader._writer is None and preflight.reader_state._closed and not preflight.reader_state.streams
         if storage is not None:
             storage.close()
             assert storage._closed and not storage._maps and not storage._views

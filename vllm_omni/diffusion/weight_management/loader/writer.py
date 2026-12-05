@@ -508,8 +508,9 @@ class NativeWriter:
     def write(self, storage: HostStorage, transaction: LoadTransaction) -> None:
         """Stream native declarations and pipeline writers under actual write coverage.
 
-        Clear unwound traceback locals before rollback so retained errors cannot
-        keep destination views alive and prevent restoring parameter bindings.
+        Clear unwound cause/context and retained-violation traceback locals before
+        rollback so destination views cannot prevent restoring parameter bindings.
+        Keep active frames and exception diagnostics intact, including cycles.
         """
         if self._storage is not None or self.model is None:
             raise LifecycleError("native writer can write only once")
@@ -589,7 +590,17 @@ class NativeWriter:
             self.preflight.reader_state.trap.check_violations()
             self._written = True
         except BaseException as exc:
-            traceback.clear_frames(exc.__traceback__)
+            pending = [exc]
+            if self._tracker is not None:
+                pending.extend(self._tracker.violations)
+            seen: set[int] = set()
+            while pending:
+                error = pending.pop()
+                if id(error) in seen:
+                    continue
+                seen.add(id(error))
+                traceback.clear_frames(error.__traceback__)
+                pending.extend(parent for parent in (error.__cause__, error.__context__) if parent is not None)
             self.abort()
             if isinstance(exc, Exception) and not isinstance(exc, WeightStackError):
                 raise WriteError(f"native model writer failed: {exc}") from exc
