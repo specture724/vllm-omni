@@ -356,6 +356,18 @@ Nonempty Units still fail explicitly at preparation until module transfers and
 runtime hooks land. Discovery, layer/group partitioning, rings, AllGather,
 structured events and compilation remain outside this slice.
 
+`offload/transfer.py` supplies the private staged-transfer primitive for 04-5.
+It captures detached final host views before rebinding live tensors to empty
+execution-device placeholders. A Unit uses one allocation and the same typed
+extent layout as planning. Two shared CPU chunks bound copy memory; pinned
+copies wait for completion events before chunk reuse and live publication,
+while unpinned copies run synchronously. Yield restores placeholders and drops
+device storage without writing back to host. Local cleanup uses the existing
+resource ledger and remains idempotent after partial allocation or copy failure.
+`offload/test_module_transfer.py` checks bytes, strides, aliases, tensor identity
+and event ordering on CPU. Event doubles establish no native pinned-memory claim.
+Startup transaction integration and runtime hooks remain separate work.
+
 ## Basic unified activation
 
 `--weight-backend unified --diffusion-offload module` selects module

@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import enum
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Literal, NoReturn
@@ -215,3 +215,26 @@ class PlacementPlan:
 def storage_span(shape: tuple[int, ...], dtype: torch.dtype, stride: tuple[int, ...]) -> int:
     """Calculate a nonnegative-strided tensor's storage span without allocating."""
     return 0 if 0 in shape else (1 + sum((size - 1) * step for size, step in zip(shape, stride))) * dtype.itemsize
+
+
+def unit_layout(tensors: Sequence[TensorDecl]) -> tuple[tuple[tuple[TensorExtent, int], ...], int]:
+    """Pack canonical extents in dtype/name order with 256-byte dtype groups."""
+    offset = 0
+    previous = None
+    layout = []
+    for tensor in sorted(tensors, key=lambda tensor: (str(tensor.dtype), tensor.name)):
+        if tensor.dtype != previous:
+            offset = (offset + 255) // 256 * 256
+            previous = tensor.dtype
+        itemsize = tensor.dtype.itemsize
+        offset = (offset + itemsize - 1) // itemsize * itemsize
+        extent = TensorExtent(
+            tensor.name,
+            tensor.shape,
+            tensor.dtype,
+            tensor.stride,
+            storage_span(tensor.shape, tensor.dtype, tensor.stride),
+        )
+        layout.append((extent, offset))
+        offset += extent.nbytes
+    return tuple(layout), (offset + 255) // 256 * 256

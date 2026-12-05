@@ -27,6 +27,7 @@ from vllm_omni.diffusion.weight_management.offload.plan import (
     _HostRequest,
     _HostUnitRequest,
     storage_span,
+    unit_layout,
 )
 from vllm_omni.diffusion.weight_management.policy import ComponentRef, OffloadPolicy, Selection, resolve_selection
 
@@ -58,20 +59,6 @@ def _yielders(component: str, role: str, refs: Sequence[ComponentRef], selected:
         if yields:
             result.add(ref.name)
     return frozenset(result)
-
-
-def _device_bytes(tensors: Sequence[TensorDecl]) -> int:
-    """Pack dtype groups and the final allocation on 256-byte boundaries."""
-    offset = 0
-    previous = None
-    for tensor in tensors:
-        if tensor.dtype != previous:
-            offset = (offset + 255) // 256 * 256
-            previous = tensor.dtype
-        itemsize = tensor.dtype.itemsize
-        offset = (offset + itemsize - 1) // itemsize * itemsize
-        offset += storage_span(tensor.shape, tensor.dtype, tensor.stride)
-    return (offset + 255) // 256 * 256
 
 
 def _validate_alias_owners(catalog: ComponentCatalog, movable: set[tuple[str, str]]) -> None:
@@ -122,7 +109,7 @@ class UnifiedOffloader:
                 continue
             if not eligible:
                 continue
-            ordered = tuple(sorted(eligible, key=lambda t: (str(t.dtype), t.name)))
+            layout, device_bytes = unit_layout(eligible)
             unit_id = f"{name}/module"
             units[unit_id] = Unit(
                 unit_id,
@@ -132,9 +119,9 @@ class UnifiedOffloader:
                 Transport.RANK_LOCAL,
                 entry.roots,
                 tuple(dict.fromkeys((*entry.roots, *(t.module for t in eligible)))),
-                tuple(t.name for t in ordered),
-                sum(storage_span(t.shape, t.dtype, t.stride) for t in ordered),
-                _device_bytes(ordered),
+                tuple(extent.name for extent, _ in layout),
+                sum(extent.nbytes for extent, _ in layout),
+                device_bytes,
                 -1,
             )
             yielders[unit_id] = local_yielders
