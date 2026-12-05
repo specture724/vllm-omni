@@ -16,7 +16,15 @@ from ..errors import AllocationError, FinalizeError, LifecycleError, WriteError
 from . import forksafe
 from .election import ElectionRecord, ElectionResources
 from .layout import HostLayout, LocalFileLayout
-from .local_storage import MemoryRange, mapping_views, merged_ranges, rebind_to_view, validate_final
+from .local_storage import (
+    MemoryRange,
+    PrivateHostStorage,
+    mapping_views,
+    merged_ranges,
+    rebind_to_view,
+    validate_final,
+    validate_host_names,
+)
 from .protocol import (
     HandoffReceiver,
     ProtocolError,
@@ -26,6 +34,7 @@ from .protocol import (
     receive_packet,
     send_packet,
 )
+from .shard_storage import ShardHostStorage
 from .share import SharePlan, data_endpoint, resolve_roles
 from .sysapi import REQUIRED_SEALS, HostMapping, SysApi
 
@@ -80,18 +89,26 @@ class CompositeHostStorage:
         self._views: dict[str, torch.Tensor] = {}
         self._ranges: dict[str, MemoryRange] = {}
         self._written: set[str] = set()
+        self._private: PrivateHostStorage | None = None
+        self._shards: ShardHostStorage | None = None
+        self._shard_names = frozenset(t.name for c in layout.sharded for t in c.tensors)
+        self._local_names = frozenset(t.name for f in layout.local_files for t in f.tensors)
         self._owned = frozenset(
             name for name, owner in owners.items() if owner == ctx.rank and self._role in ("coordinator", "producer")
         )
         views: dict[str, torch.Tensor] = {}
         try:
+            if self._role in ("none", "private"):
+                if layout.local_files:
+                    self._private = PrivateHostStorage(layout)
+            else:
+                self._views = {
+                    tensor.name: torch.empty_strided(tensor.shape, tensor.stride, dtype=tensor.dtype, device="meta")
+                    for file in layout.local_files
+                    for tensor in file.tensors
+                }
             if layout.sharded:
-                raise AllocationError("host shard allocation requires the separate shard backend")
-            self._views = {
-                tensor.name: torch.empty_strided(tensor.shape, tensor.stride, dtype=tensor.dtype, device="meta")
-                for file in layout.local_files
-                for tensor in file.tensors
-            }
+                self._shards = ShardHostStorage(layout, sysapi)
             if self._role == "coordinator":
                 if ctx.faults is not None:
                     ctx.faults.hit("hwm_allocate_memfd", ctx.rank)
@@ -230,6 +247,13 @@ class CompositeHostStorage:
             raise LifecycleError("host writer already connected")
         assert self._resources is not None
         try:
+            if self._shards is not None:
+                self._shards.connect_writer()
+            if self._private is not None:
+                self._private.connect_writer()
+            if self._role in ("none", "private"):
+                self._connected = True
+                return
             if self._role == "coordinator":
                 assert self._resources.listener is not None
                 self._resources.listener.configure_producers(
@@ -258,6 +282,11 @@ class CompositeHostStorage:
     def view(self, tensor_key: str) -> torch.Tensor:
         """Return an owned writable tensor or a shape-correct no-op meta target."""
         self._require_writable()
+        if tensor_key in self._shard_names:
+            assert self._shards is not None
+            return self._shards.view(tensor_key)
+        if self._private is not None:
+            return self._private.view(tensor_key)
         try:
             return self._views[tensor_key]
         except KeyError as error:
@@ -266,6 +295,13 @@ class CompositeHostStorage:
     def note_written(self, tensor_key: str) -> None:
         """Record Loader-verified coverage without granting another owner's target."""
         self.view(tensor_key)
+        if tensor_key in self._shard_names:
+            assert self._shards is not None
+            self._shards.note_written(tensor_key)
+            return
+        if self._private is not None:
+            self._private.note_written(tensor_key)
+            return
         self._written.add(tensor_key)
 
     def _rebind_live(self, final_manifest: FinalManifest, views: dict[str, torch.Tensor]) -> None:
@@ -347,6 +383,14 @@ class CompositeHostStorage:
         self._sealing = True
         assert self._resources is not None
         try:
+            validate_host_names(self._layout, final_manifest)
+            if self._shards is not None:
+                self._shards.seal(final_manifest)
+            if self._private is not None:
+                self._private.seal(final_manifest)
+            if self._role in ("none", "private"):
+                self._sealed = True
+                return
             validate_final(self._layout, final_manifest, self._views, self._written)
             names = tuple(tensor.name for file in self._layout.local_files for tensor in file.tensors)
             digest = final_manifest.digest(names)
@@ -391,6 +435,18 @@ class CompositeHostStorage:
         self._require_live()
         if not self._sealed:
             raise LifecycleError("host ranges require sealed storage")
+        names = tuple(unit.tensors)
+        if len(names) != len(set(names)):
+            raise LifecycleError("Unit contains duplicate host tensors")
+        if set(names).intersection(self._shard_names):
+            if not set(names) <= self._shard_names:
+                raise LifecycleError("Unit mixes local and shard tensors")
+            assert self._shards is not None
+            return self._shards.ranges(unit)
+        if not set(names) <= self._local_names:
+            raise LifecycleError("Unit contains an unknown host tensor")
+        if self._private is not None:
+            return self._private.ranges(unit)
         return merged_ranges(self._ranges, unit.tensors)
 
     def close(self) -> None:
@@ -401,6 +457,12 @@ class CompositeHostStorage:
         if self._closed:
             return
         self._closed = True
+        if self._shards is not None:
+            self._shards.close()
+            self._shards = None
+        if self._private is not None:
+            self._private.close()
+            self._private = None
         if self._resources is not None:
             self._resources.close()
             self._resources = None

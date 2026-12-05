@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Literal
 import torch
 
 from ..errors import AllocationError, FinalizeError, LifecycleError, WriteError
-from .layout import HostLayout, LocalFileLayout
+from .layout import HostLayout, LocalFileLayout, TensorLayout
 from .sysapi import HostMapping
 
 if TYPE_CHECKING:
@@ -30,7 +30,7 @@ class Mapping:
     mapping_id: str
     address: int
     length: int
-    kind: Literal["private", "shared"] = "private"
+    kind: Literal["private", "shared", "shard"] = "private"
 
 
 @dataclass(frozen=True)
@@ -113,6 +113,7 @@ class PrivateHostStorage:
     def seal(self, final_manifest: FinalManifest) -> None:
         """Verify all final host metadata and live aliases before publishing ranges."""
         self._require_writable()
+        validate_host_names(self._layout, final_manifest)
         validate_final(self._layout, final_manifest, self._views, self._written)
         self._sealed = True
 
@@ -142,7 +143,7 @@ class PrivateHostStorage:
 def mapping_views(
     file: LocalFileLayout,
     mapping: HostMapping,
-    kind: Literal["private", "shared"],
+    kind: Literal["private", "shared", "shard"],
     *,
     read_only: bool = False,
     names: frozenset[str] | None = None,
@@ -181,14 +182,28 @@ def validate_final(
     layout: HostLayout, final_manifest: FinalManifest, views: dict[str, torch.Tensor], written: set[str]
 ) -> None:
     """Check complete writes, final metadata and every canonical/alias binding."""
+    declared = {t.name: t for file in layout.local_files for t in file.tensors}
+    if written != set(declared):
+        raise FinalizeError(f"host tensors not fully written: {sorted(set(declared) - written)}")
+    validate_bindings(declared, final_manifest, views)
+
+
+def validate_host_names(layout: HostLayout, final_manifest: FinalManifest) -> None:
+    """Check the complete host partition once before any backend publishes bindings."""
+    names = {t.name for file in layout.local_files for t in file.tensors}
+    names.update(t.name for component in layout.sharded for t in component.tensors)
     entries = {entry.name: entry for entry in final_manifest.entries}
     if len(entries) != len(final_manifest.entries):
         raise FinalizeError("duplicate final manifest tensor")
-    declared = {t.name: t for file in layout.local_files for t in file.tensors}
-    if {entry.name for entry in final_manifest.entries if entry.residency == "host"} != set(declared):
+    if {entry.name for entry in final_manifest.entries if entry.residency == "host"} != names:
         raise FinalizeError("final host tensor names differ from allocated layout")
-    if written != set(declared):
-        raise FinalizeError(f"host tensors not fully written: {sorted(set(declared) - written)}")
+
+
+def validate_bindings(
+    declared: dict[str, TensorLayout], final_manifest: FinalManifest, views: dict[str, torch.Tensor]
+) -> None:
+    """Check one backend's metadata and canonical/alias live bindings."""
+    entries = {entry.name: entry for entry in final_manifest.entries}
     for name, tensor in declared.items():
         entry = entries.get(name)
         if entry is None:

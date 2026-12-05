@@ -19,7 +19,7 @@ validation_paths:
   - tests/diffusion/weight_management/**
 upstream_refs:
   - torch.distributed
-last_reviewed: 2026-12-05
+last_reviewed: 2026-12-06
 ---
 
 # Diffusion weight management
@@ -413,9 +413,46 @@ against the estimates before marking the layout bound.
 Capacity terms include pages covering each rank's shard intervals, the largest
 padded thin Unit plus the two largest tensors across thin Units, and complete
 full-then-trim reservations. Staging reserves two 256 MiB buffers when host Units
-exist. The transient bound includes the largest host tensor. These are layout and admission
-contracts. Local host storage supports shared mappings below. Actual shard
-allocation, reclamation, and replacement relayout remain separate work.
+exist. The transient bound includes the largest host tensor. Shard storage uses
+these terms as described below. The thin cold bound also requires Reader ordering
+to limit incomplete boundary extents globally. Layout geometry alone does not
+establish that bound.
+
+`host/shard_storage.py` owns one anonymous `MAP_NORESERVE`, `MADV_DONTFORK`
+reservation per sharded component. Creating strided views does not touch payload
+pages. Thin wholly outside extents are meta. Intersecting extents retain full
+views. Full-then-trim initially exposes every tensor as a full CPU view.
+`CompositeHostStorage` owns shards alongside shared local files or private local
+fallback. A local waiter and a rank with no local content still allocate their
+own private shards. The outer owner verifies the complete host-name union before
+sealing its shard, private local, and shared local storage in that order.
+
+Thin completion notifications accumulate out-of-owned boundary bytes once per
+canonical name. One pending list spans all thin components. At the largest padded
+thin Unit's byte threshold, the writing thread synchronously discards queued
+whole pages that cannot contain owned bytes. Partial writes receive no credit.
+Seal flushes all eligible pages, including Loader-approved missing completions.
+The Loader remains responsible for semantic completeness. Discard failures abort
+startup. Retained pages preserve owned bytes and segment padding. Discarded
+anonymous pages read zero. Sealed ranges expose one owned interval per nonempty
+dtype group in shared flatten order, with mapping kind `shard`.
+
+Full-then-trim seal accepts declared changed replacements using their final shape,
+dtype, and stride. It recomputes Units through `flatten_shard_unit`, rejecting
+growth in tensor extents, padded Unit bytes, owned-covering host pages, aligned
+device shard slots, or component reservation bytes. New virtual reservations
+receive only owned intervals from the final live tensors. Copying avoids a second
+full physical model. Live canonical and alias objects rebind before old pages are
+discarded. Actual ring admission and final device-view rebuilding remain Offloader
+integration work.
+
+`host/test_shard_storage.py` checks real Linux residency and private bytes, zero
+readback, partial and duplicate notifications, global threshold reclamation,
+strided and empty targets, alias relayout, growth rejection, fork guards, exporter
+lifetimes, allocation cleanup, and mixed ownership through the real manager and
+election. Synthetic shard coordinates and final manifests establish the host
+backend contract. These checks do not establish bounded Reader ordering, mixed
+quantization output handling, GPU registration, AllGather execution, or H3 parity.
 
 The direct-worker ID path validates 32 lowercase hexadecimal characters before
 topology exchange. `StageRuntime` generates one ID per runtime lifetime and
@@ -721,6 +758,6 @@ resident. Python, CLI and stage configuration preserve the preset through the
 same engine projection as the stack selector. Legacy remains the default and
 keeps its existing offload options. New module presets require unified; legacy
 offload flags remain rejected in unified. Advanced presets, custom policies,
-actual shard storage, quantization gates and registration fast paths remain
+shard execution, quantization gates and registration fast paths remain
 outside this profile. Native-extension forks that bypass Python's hooks remain
 unsupported.

@@ -46,14 +46,19 @@ def _unmap(pid: int, address: int, size: int) -> None:
 class HostMapping:
     """A DONTFORK mapping without CPython's hidden descriptor or stale child unmap."""
 
-    def __init__(self, fd: int, size: int, *, read_only: bool = False) -> None:
+    def __init__(self, fd: int, size: int, *, read_only: bool = False, noreserve: bool = False) -> None:
         """Map bytes and attach final release to the buffer retained by Torch views."""
         self._pid = os.getpid()
         self._size = size
         self._read_only = read_only
+        self._private = fd < 0
         self._buffer: ctypes.Array[ctypes.c_ubyte] | None = None
         api = _mapping_api()
         flags = mmap.MAP_SHARED if fd >= 0 else mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS
+        if noreserve:
+            if fd >= 0:
+                raise ValueError("MAP_NORESERVE requires an anonymous mapping")
+            flags |= 0x4000  # Linux MAP_NORESERVE is absent from some Python mmap builds.
         with forksafe.creation():
             address = api.mmap(None, size, mmap.PROT_READ | (0 if read_only else mmap.PROT_WRITE), flags, fd, 0)
             if address == ctypes.c_void_p(-1).value:
@@ -103,6 +108,19 @@ class HostMapping:
         self._buffer = None
         if exported() is not None:
             raise BufferError("host mapping has exported buffers")
+
+    def discard(self, offset: int, length: int) -> None:
+        """Synchronously discard checked whole pages in a writable private reservation."""
+        self._require_live()
+        if not self._private or self._read_only or offset < 0 or length < 0 or offset + length > self._size:
+            raise ValueError("discard range is outside a writable mapping")
+        if offset % mmap.PAGESIZE or length % mmap.PAGESIZE:
+            raise ValueError("discard range must contain whole pages")
+        if length:
+            assert self._buffer is not None
+            if _mapping_api().madvise(ctypes.addressof(self._buffer) + offset, length, mmap.MADV_DONTNEED):
+                error = ctypes.get_errno()
+                raise OSError(error, os.strerror(error))
 
 
 class SysApi:
@@ -156,6 +174,14 @@ class SysApi:
     def map_file(self, fd: int, size: int, *, read_only: bool) -> HostMapping:
         """Map shared file bytes without duplicating the file descriptor."""
         return HostMapping(fd, size, read_only=read_only)
+
+    def reserve(self, size: int) -> HostMapping:
+        """Reserve anonymous shard addresses without committing or reserving swap."""
+        return HostMapping(-1, size, noreserve=True)
+
+    def discard(self, mapping: HostMapping, offset: int, length: int) -> None:
+        """Discard completed private shard pages through the syscall boundary."""
+        mapping.discard(offset, length)
 
     def reopen_readonly(self, fd: int) -> int:
         """Reopen before sealing so kernels before 6.7 permit shared RO mappings."""

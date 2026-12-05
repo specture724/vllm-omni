@@ -194,7 +194,7 @@ class HostWeightManagerImpl:
                     assert shared is not None
                     (owner,) = set(shared.members).intersection(selected[group.key])
                     owners.update((name, owner) for name in group.tensors)
-        if role in ("none", "private"):
+        if role in ("none", "private") and not layout.sharded:
             private = PrivateHostStorage(layout)
             elections.local.take_resources().close()
             self._allocated = True
