@@ -1622,17 +1622,22 @@ class MiniMaxH3Pipeline(
                 )
             self.text_encoder_tp_size = text_encoder_tp_size
             self.text_encoder_group = self._build_text_encoder_group(text_encoder_tp_size)
+            replicate_encoder_weights = self._unified_weights and text_encoder_tp_size == 1
+            load_encoder_weights = rank < text_encoder_tp_size or replicate_encoder_weights
+            encoder_weight_group = (
+                _SingleRankEncoderGroup(rank=0) if replicate_encoder_weights else self.text_encoder_group
+            )
             with torch.device("meta") if file_backed else nullcontext():
                 self.text_encoder = MiniMaxH3Qwen3VLEncoder(
                     os.path.join(encoder_model_path, "text_encoder"),
                     device=self.device,
-                    load_model=rank < text_encoder_tp_size,
-                    encoder_group=self.text_encoder_group,
+                    load_model=load_encoder_weights,
+                    encoder_group=encoder_weight_group,
                     quant_config=self._record_component_quantization(
                         "text_encoder", _resolve_minimax_h3_text_encoder_quant_config(od_config.quantization_config)
                     ),
                 )
-            if rank < text_encoder_tp_size:
+            if load_encoder_weights:
                 self.weights_sources.append(
                     DiffusersPipelineLoader.ComponentSource(
                         model_or_path=str(encoder_model_path),

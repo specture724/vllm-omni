@@ -6,8 +6,11 @@ import importlib
 import json
 import os
 import shutil
+from contextlib import nullcontext
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -259,6 +262,130 @@ def test_native_qwen_builds_50_custom_layers_without_weight_reads(unified, tmp_p
         assert encoder.vision.rotary_pos_emb._inv_freq.device.type == "cpu"
         assert encoder.vision.rotary_pos_emb._inv_freq.dtype == torch.float32
         context.check_violations()
+
+
+@pytest.mark.parametrize("stack,tp_size", [("unified", 1), ("legacy", 1), ("unified", 2)])
+def test_encoder_weight_structure_preserves_execution_ownership(monkeypatch, tmp_path, stack, tp_size):
+    from tests.diffusion.weight_management.fakes import make_startup_context
+    from tests.diffusion.weight_management.offload.conftest import topology
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+    from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as h3
+    from vllm_omni.diffusion.weight_management.host.layout import build_layout
+    from vllm_omni.diffusion.weight_management.loader.manifest import expected_manifest
+    from vllm_omni.diffusion.weight_management.loader.reader import NativeReader
+    from vllm_omni.diffusion.weight_management.offload.planner import UnifiedOffloader
+    from vllm_omni.diffusion.weight_management.policy import HostPolicy, parse_policy_choice
+
+    class DiT(nn.Module):
+        def __init__(self, *args, **kwargs):
+            super().__init__()
+            self.blocks = nn.ModuleList([nn.Linear(2, 2, bias=False)])
+
+    class Encoder(nn.Module):
+        def __init__(self, *args, load_model, encoder_group, **kwargs):
+            super().__init__()
+            self.encoder_group = encoder_group
+            self.is_loaded = load_model
+            if load_model:
+                self.vision = nn.Module()
+                self.vision.blocks = nn.ModuleList([nn.Linear(2, 2, bias=False)])
+                self.text_model = nn.Module()
+                self.text_model.layers = nn.ModuleList([nn.Linear(2, 2, bias=False)])
+
+    root = tmp_path / "FL2VA"
+    root.mkdir()
+    (root / "model_index.json").write_text(json.dumps({"_minimax_h3": {"partition": "fl2va"}}))
+    for name in ("transformer", "text_encoder"):
+        folder = root / name
+        folder.mkdir()
+        save_file({"weight": torch.ones(2, 2)}, folder / "model.safetensors")
+    monkeypatch.setattr(h3, "MiniMaxH3DiTModel", DiT)
+    monkeypatch.setattr(h3, "MiniMaxH3Qwen3VLEncoder", Encoder)
+    monkeypatch.setattr(h3, "MiniMaxH3VideoVAE", lambda *a, **k: None)
+    monkeypatch.setattr(h3, "MiniMaxH3AudioVAE", lambda *a, **k: None)
+    monkeypatch.setattr(h3, "get_local_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(h3.Qwen2TokenizerFast, "from_pretrained", Mock())
+    monkeypatch.setattr(
+        h3.Qwen3VLProcessor,
+        "from_pretrained",
+        Mock(return_value=SimpleNamespace(image_processor=SimpleNamespace(merge_size=1))),
+    )
+
+    def broadcast_error(error):
+        if error is not None:
+            raise error
+
+    monkeypatch.setattr(h3, "_broadcast_rank0_exception", broadcast_error)
+    monkeypatch.setattr(h3, "_broadcast_tensor", lambda value, **k: value)
+    ids, tags = torch.tensor([1]), torch.tensor([0])
+    monkeypatch.setattr(h3, "build_minimax_h3_presentation", lambda *a, **k: (ids, tags))
+    monkeypatch.setattr(NativeReader, "_read", Mock(side_effect=AssertionError("payload read")))
+    config = OmniDiffusionConfig(
+        model=str(root),
+        task_type="fl2va",
+        enforce_eager=True,
+        cache_config={"minimax_h3_adaln_cache": False},
+        weight_backend=stack,
+        parallel_config={"text_encoder_tp_size": tp_size},
+    )
+    owner = object()
+    set_process_weight_stack(WeightStack(stack), owner=owner)
+    signatures = []
+    try:
+        for rank in (0, 1) if tp_size == 1 else (0, 1, 2):
+            monkeypatch.setattr(h3, "_dit_rank_world", lambda: (None, rank, 4))
+            execution_group = h3._SingleRankEncoderGroup(rank)
+            if tp_size > 1:
+                execution_group = SimpleNamespace(world_size=tp_size, rank_in_group=rank if rank < tp_size else -1)
+            monkeypatch.setattr(h3.MiniMaxH3Pipeline, "_build_text_encoder_group", lambda *a: execution_group)
+            with StructureContext() if stack == "unified" else nullcontext() as context:
+                pipeline = h3.MiniMaxH3Pipeline(od_config=config)
+                assert pipeline.text_encoder_group is execution_group
+                assert pipeline.text_encoder.is_loaded == ((stack == "unified" and tp_size == 1) or rank < tp_size)
+                assert (
+                    any(s.prefix == "text_encoder." for s in pipeline.weights_sources)
+                    == pipeline.text_encoder.is_loaded
+                )
+                encode = Mock(return_value=torch.ones(1, 2))
+                monkeypatch.setattr(pipeline, "_distribute_encode_inputs", lambda *a: ids)
+                monkeypatch.setattr(pipeline, "_encode_text_hidden", encode)
+                prepared = SimpleNamespace(
+                    images=[],
+                    qwen_videos=[],
+                    prompt="test",
+                    media=SimpleNamespace(task="fl2va"),
+                    condition_labels=[],
+                    video_timestamps=[],
+                )
+                pipeline.encode_prompt(prepared if rank == 0 else None)
+                assert encode.call_count == int(rank < tp_size)
+                if context is None:
+                    continue
+                modules = _modules(pipeline)
+                sources, _ = _sources(modules, context.declarations)
+                catalog = build_catalog(pipeline, sources=sources)
+                catalog.require_complete()
+                if not pipeline.text_encoder.is_loaded:
+                    assert "text_encoder" not in catalog.entries
+                    context.check_violations()
+                    continue
+                group = catalog.entries["text_encoder"].decl.shard_group
+                assert (group.size, group.rank) == (tp_size, 0 if tp_size == 1 else rank)
+                manifest = expected_manifest(catalog)
+                ctx = replace(make_startup_context(), od_config=config)
+                reader = NativeReader(ctx, context.trap)
+                identities = reader.prepare(pipeline, catalog, context.declarations, modules, manifest)
+                policy = parse_policy_choice("module", None, host=HostPolicy(False, 0))
+                plan = UnifiedOffloader(ctx).plan(catalog, topology(), policy)
+                layout = build_layout(plan.host_request(), manifest)
+                signatures.append((catalog.entries, identities, manifest.digest(), layout.plan_fingerprint))
+                assert layout.local_files
+                context.check_violations()
+                reader.close()
+        if stack == "unified" and tp_size == 1:
+            assert signatures[0] == signatures[1]
+    finally:
+        clear_process_weight_stack(owner=owner)
 
 
 @pytest.fixture

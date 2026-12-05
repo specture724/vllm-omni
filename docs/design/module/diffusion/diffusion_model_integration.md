@@ -154,6 +154,16 @@ gate/up keys therefore complete one layer before another layer allocates
 preweights. The cache contains descriptors, not checkpoint payloads. Legacy
 encoder consumption order remains unchanged.
 
+With unified text-encoder TP1, every DiT rank constructs the full encoder
+metadata and declares its native source with singleton weight coordinate zero.
+Component declarations use the constructed encoder's weight group. The pipeline
+retains its original execution group and rank gate, so only rank zero encodes
+and broadcasts. Equivalent SP ranks can therefore plan identical host layouts
+and source identities for cooperative loading. Legacy construction keeps its
+parameter-free stubs outside the execution group. Text-encoder TP greater than
+one retains its original sharded profile and requires separate shared-loading
+integration.
+
 VAE final storage remains FP32, with the existing backend-specific video
 decoder linear FP16 rounding applied before catalog assembly. The native
 writer captures each tensor's construction dtype before those final casts:

@@ -247,7 +247,7 @@ def declare_native_components(pipeline: nn.Module) -> None:
         declarations.append(ComponentDecl("transformer", "dit", "transformer", repeated_blocks=("blocks",)))
     encoder = getattr(pipeline, "text_encoder", None)
     if encoder is not None:
-        group = pipeline.text_encoder_group
+        group = encoder.encoder_group
         declarations.append(
             ComponentDecl(
                 "text_encoder",

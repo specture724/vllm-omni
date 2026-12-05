@@ -1125,9 +1125,9 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
     """Frozen, TP-capable Qwen3-VL backbone returning layer-50 states.
 
     ``encoder_group`` is a ``GroupCoordinator`` over the encoder tensor-parallel
-    ranks (by default the first ``text_encoder_tp_size`` DiT ranks).  Only
-    ranks inside the group load weights; other ranks construct a parameter-free
-    stub that never runs the forward.
+    ranks. Legacy ranks outside that group construct a parameter-free stub.
+    Unified TP1 constructs replicated weight structure on every DiT rank;
+    the pipeline's execution group still controls which ranks encode.
     """
 
     quant_config: QuantizationConfig | None = None
