@@ -11,17 +11,18 @@ from typing import TYPE_CHECKING
 from ..errors import ConfigError, LifecycleError, StackUnavailableError
 from .election import Election, ElectionRecord, SharePlan
 from .layout import HostLayout, build_layout
+from .local_storage import PrivateHostStorage
 from .record import LocalRecord, read_local_record
 from .sysapi import SysApi
 
 if TYPE_CHECKING:
-    from ..interfaces import Fingerprints, StartupContext, Topology
+    from ..interfaces import Elections, Fingerprints, StartupContext, Topology
     from ..loader import ExpectedManifest
     from ..offload import PlacementPlan
 
 
 class HostWeightManagerImpl:
-    """Observe this worker's host; later RFC units add layout and storage ownership."""
+    """Coordinate local observations, private layout, election and storage ownership."""
 
     def __init__(self, ctx: StartupContext, *, sysapi: SysApi | None = None) -> None:
         """Keep ctx and the chosen OS boundary without sampling or acquiring resources."""
@@ -29,6 +30,8 @@ class HostWeightManagerImpl:
         self._sysapi = sysapi if sysapi is not None else SysApi()
         self._layout: HostLayout | None = None
         self._election: Election | None = None
+        self._admitted = False
+        self._allocated = False
 
     def local_record(self) -> LocalRecord:
         """Sample fresh values on every call, including the memfd capability probe."""
@@ -87,6 +90,16 @@ class HostWeightManagerImpl:
         )
         self._election = Election(record)
         return self._election
+
+    def allocate(self, layout: HostLayout, share_plan: SharePlan, elections: Elections) -> PrivateHostStorage:
+        """Allocate admitted private mappings once; elections own no external resources."""
+        if layout is not self._require_layout() or elections.local is not self._election:
+            raise LifecycleError("host allocation does not match confirmed layout and election")
+        if not self._admitted or self._allocated:
+            raise LifecycleError("host allocation requires unused successful admission")
+        storage = PrivateHostStorage(layout)
+        self._allocated = True
+        return storage
 
 
 def create_host_weight_manager(ctx: StartupContext) -> HostWeightManagerImpl:

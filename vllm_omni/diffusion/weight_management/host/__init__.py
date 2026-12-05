@@ -4,6 +4,7 @@
 
 from .election import Election, ElectionRecord, SharePlan
 from .layout import HostDemand, HostLayout, HostRequest, HostUnitRequest, LocalFileLayout, TensorLayout
+from .local_storage import Mapping, MemoryRange, PrivateHostStorage
 from .manager import HostWeightManagerImpl, create_host_weight_manager
 from .record import LocalKey, LocalRecord
 
@@ -18,6 +19,9 @@ __all__ = [
     "LocalFileLayout",
     "LocalKey",
     "LocalRecord",
+    "Mapping",
+    "MemoryRange",
+    "PrivateHostStorage",
     "SharePlan",
     "TensorLayout",
     "create_host_weight_manager",

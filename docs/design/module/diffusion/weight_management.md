@@ -269,6 +269,14 @@ The private sharing plan contains no shared sets. Election records carry each
 rank's exact layout demand and a fresh capacity observation for replica-wide
 admission. No socket, listener, descriptor or external writer is created.
 
+Private storage uses anonymous process-private mappings with `MADV_DONTFORK`.
+The Loader receives strided canonical CPU views during writing. Seal checks
+complete writes, metadata and every live alias binding before exposing Unit
+ranges. Service never writes weights back. Close drops local references; a live
+tensor retains its mapping until its final owner releases it. Calls after close
+or from a forked child fail. Finalization replacements are unsupported in this
+native profile and fail in preflight before any mapping is allocated.
+
 ## Unified resident Offloader
 
 `offload/` implements no-policy planning and the resident transaction (RFC #9877,
