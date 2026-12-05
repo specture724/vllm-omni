@@ -6,6 +6,7 @@ import json
 import struct
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
+from typing import Literal
 
 import pytest
 import torch
@@ -27,6 +28,31 @@ class Entry:
     nbytes: int = 24
     aliases: tuple[str, ...] = ()
     replaced_at_finalize: bool = False
+
+
+@dataclass
+class ShardUnitRequest:
+    unit_id: str
+    component: str
+    backend: Literal["local", "sharded"]
+    tensors: tuple[str, ...]
+
+
+@dataclass
+class ShardComponentRequest:
+    component: str
+    group_size: int
+    group_index: int
+    cold_start: Literal["thin", "full_then_trim"]
+
+
+@dataclass
+class ShardRequest:
+    units: tuple[ShardUnitRequest, ...]
+    sharded: dict[str, ShardComponentRequest]
+    staging_bytes: int = 512 * 1024**2
+    transient_bytes: int = 0
+    shapes_final: bool = True
 
 
 def request(*names):
@@ -156,15 +182,16 @@ def test_ineligible_local_layout_remains_private(reason):
     assert result.local_files[0].tensors[0].nbytes == entry.nbytes
 
 
-def sharded_request(*names, group_size=3, group_index=1, cold_start="thin"):
-    req = request(*names)
-    req.units[0].backend = "sharded"
-    req.sharded = {
-        "encoder": SimpleNamespace(
-            component="encoder", group_size=group_size, group_index=group_index, cold_start=cold_start
-        )
-    }
-    return req
+def sharded_request(
+    *names: str,
+    group_size: int = 3,
+    group_index: int = 1,
+    cold_start: Literal["thin", "full_then_trim"] = "thin",
+) -> ShardRequest:
+    return ShardRequest(
+        units=(ShardUnitRequest("encoder", "encoder", "sharded", names),),
+        sharded={"encoder": ShardComponentRequest("encoder", group_size, group_index, cold_start)},
+    )
 
 
 def test_shard_layout_page_placement_and_demand():
@@ -297,7 +324,7 @@ def test_invalid_shard_requests_fail_preflight(failure):
     elif failure == "rank":
         spec.group_index = 3
     elif failure == "cold":
-        spec.cold_start = "unknown"
+        setattr(spec, "cold_start", "unknown")
     elif failure == "component":
         spec.component = "dit"
     elif failure == "unit":
@@ -325,7 +352,7 @@ def test_flatten_rejects_bad_group_size_and_extent(group_size, nbytes):
     from vllm_omni.diffusion.weight_management.host import flatten_shard_unit
 
     with pytest.raises(PreflightError):
-        flatten_shard_unit((SimpleNamespace(name="a", dtype=torch.float32, nbytes=nbytes),), group_size)
+        flatten_shard_unit((Entry("a", nbytes=nbytes),), group_size)
 
 
 def test_shard_zero_extent_needs_no_pages():
@@ -354,9 +381,7 @@ def test_shard_units_preserve_plan_order_without_sharing_pages():
     entries = tuple(Entry(name, shape=(1,), stride=(1,), nbytes=4) for name in ("encoder.a", "encoder.z"))
     req = sharded_request(entries[1].name)
     req.units[0].unit_id = "last-name-first"
-    req.units += (
-        SimpleNamespace(unit_id="first-name-last", component="encoder", backend="sharded", tensors=(entries[0].name,)),
-    )
+    req.units += (ShardUnitRequest("first-name-last", "encoder", "sharded", (entries[0].name,)),)
     result = layout(entries, req)
     component = result.sharded[0]
     assert [unit.unit_id for unit in component.units] == ["last-name-first", "first-name-last"]
