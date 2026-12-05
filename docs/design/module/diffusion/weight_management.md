@@ -309,10 +309,15 @@ tensor retains its mapping until its final owner releases it. Calls after close
 or from a forked child fail. Finalization replacements are unsupported in this
 native profile and fail in preflight before any mapping is allocated.
 
-Private admission sums every colocated rank's mapping, staging and transient
-demand against the minimum topology/election capacity observation on that
-machine. It runs before allocation and does not reread system state. Missing
-observations produce a warning. Allocation requires the admitted layout and
+Pure admission uses fixed election roles and the minimum collected capacity
+observation per machine. It counts one local allocation per sharing set produced
+by this replica, every private allocation, and every rank's shard, cold-extra,
+and staging bytes. Transients count for all local producers and private ranks,
+including ranks materializing shards while waiting for external local weights.
+External storage adds no local allocation. Each unsealed external sharing set
+subtracts its remaining unallocated bytes once from observed capacity. Admission
+runs before allocation without system reads. Missing observations produce one
+warning per machine. Allocation requires the admitted layout and
 election and succeeds at most once per manager.
 
 `execution_device()` delegates to the rank-local distributed device utility.

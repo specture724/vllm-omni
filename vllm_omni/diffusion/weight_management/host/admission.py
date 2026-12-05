@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Pure per-machine admission of private weights and bounded host transients."""
+"""Pure per-machine admission of shared/private weights and host transients."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 from ..errors import HostCapacityError
 from .election import ElectionRecord
+from .share import SharePlan, resolve_roles
 
 if TYPE_CHECKING:
     from ..interfaces import Topology
@@ -16,36 +17,60 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def admit_private(topology: Topology, elections: tuple[ElectionRecord, ...]) -> None:
-    """Sum private demand and compare conservative observations before allocation."""
-    if len(elections) != topology.world_size or tuple(e.rank for e in elections) != tuple(range(topology.world_size)):
-        raise HostCapacityError("election records must cover each replica rank exactly once")
+def admit(topology: Topology, share_plan: SharePlan, elections: tuple[ElectionRecord, ...]) -> None:
+    """Compare role-resolved demand with collected machine capacity observations."""
+    ranks = tuple(range(topology.world_size))
+    if tuple(e.rank for e in elections) != ranks or tuple(r.rank for r in topology.records) != ranks:
+        raise HostCapacityError("topology and election records must cover each replica rank exactly once")
+    roles = resolve_roles(share_plan, elections)
     machines: dict[str, list[int]] = {}
+    external: dict[str, int] = {}
     for record in topology.records:
         machines.setdefault(record.machine, []).append(record.rank)
-    for machine, ranks in machines.items():
-        demand = 0
-        available = []
-        for rank in ranks:
+    for shared in share_plan.sets:
+        representative = elections[shared.representative]
+        if representative.outcome == "remote" and representative.remote_sealed is not True:
+            remaining = representative.remote_bytes_remaining
+            if remaining is None:
+                raise HostCapacityError("external unsealed writer has no remaining-byte observation")
+            external[shared.machine] = external.get(shared.machine, 0) + remaining
+    for machine, members in machines.items():
+        shared_local = private_local = shard = cold_extra = staging = transient = 0
+        observations: list[tuple[int, str]] = []
+        for rank in members:
             election = elections[rank]
-            if election.outcome not in ("none", "private"):
-                raise HostCapacityError("basic profile received a shared election outcome")
             terms = election.demand
-            demand += (
-                terms.local_bytes
-                + terms.shard_bytes
-                + terms.cold_extra_bytes
-                + terms.staging_bytes
-                + terms.transient_bytes
-            )
-            for observation in (topology.records[rank].available_bytes, election.available_bytes):
-                if observation is not None:
-                    available.append(observation)
-        if not available:
-            logger.warning("Host capacity unavailable for machine=%s; skipping private admission", machine)
-        elif demand > min(available):
+            role = roles[rank]
+            if role == "coordinator":
+                shared_local += terms.local_bytes
+            elif role == "private":
+                private_local += terms.local_bytes
+            shard += terms.shard_bytes
+            cold_extra += terms.cold_extra_bytes
+            staging += terms.staging_bytes
+            if role in ("coordinator", "producer", "private") or terms.shard_bytes or terms.cold_extra_bytes:
+                transient += terms.transient_bytes
+            record = topology.records[rank]
+            if record.available_bytes is not None:
+                observations.append((record.available_bytes, f"rank={rank}:{record.memory_source}"))
+            if election.available_bytes is not None:
+                observations.append((election.available_bytes, f"rank={rank}:election"))
+        demand = shared_local + private_local + shard + cold_extra + staging + transient
+        remaining = external.get(machine, 0)
+        hostnames = sorted({topology.records[rank].hostname for rank in members})
+        breakdown = (
+            f"machine={machine}, hostnames={hostnames}, ranks={members}, demand={demand}, "
+            f"shared_local={shared_local}, private_local={private_local}, shard={shard}, "
+            f"cold_extra={cold_extra}, staging={staging}, transient={transient}, external_remaining={remaining}"
+        )
+        if not observations:
+            logger.warning("host_admission %s; capacity unavailable, skipping admission", breakdown)
+            continue
+        observed, source = min(observations, key=lambda item: item[0])
+        available = observed - remaining
+        logger.info("host_admission %s, available=%s, observed=%s, source=%s", breakdown, available, observed, source)
+        if demand > available:
             raise HostCapacityError(
-                f"private host capacity exceeded: machine={machine}, ranks={ranks}, demand={demand}, "
-                f"available={min(available)} (minimum topology/election observation)",
-                fix="reduce local replicas or the selected model recipe",
+                f"host capacity exceeded: {breakdown}, available={available}, observed={observed}, source={source}",
+                fix="use distributed-layerwise offload or reduce local replicas",
             )
