@@ -163,7 +163,6 @@ def test_global_threshold_duplicate_notifications_partial_writes_and_seal_bytes(
 
 
 def test_large_thin_reservation_stays_within_physical_cold_bound():
-    """Tiny completed boundaries receive credit for every unowned page they touch."""
     count = 16 * 1024**2 // (2 * PAGE)
     entries = tuple(
         entry(f"a.u{i:04}.{name}", size)
@@ -208,7 +207,6 @@ def test_large_thin_reservation_stays_within_physical_cold_bound():
 
 
 def test_pending_completed_page_and_two_partial_boundaries_fit_physical_admission():
-    """Incomplete boundary storage is charged in base pages rather than raw bytes."""
     sizes = (PAGE // 2 - 1, PAGE // 2 - 1, 1, 2, PAGE // 2 - 1, PAGE // 2 - 1, 1)
     entries = tuple(entry(f"a.u{i}.{j}", size) for i in range(3) for j, size in enumerate(sizes))
     units = tuple(

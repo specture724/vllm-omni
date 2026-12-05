@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Legacy H3 reader inventory changes only when executable source changes."""
 
 import importlib
 
@@ -12,7 +11,6 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
 
 def resolve(qualname):
-    """Resolve module and nested attributes without importing unrelated families."""
     parts = qualname.split(".")
     module_end = next(
         i

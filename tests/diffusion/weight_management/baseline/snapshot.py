@@ -24,7 +24,6 @@ Snapshot = dict[str, Any]
 
 
 def _tiles(tensor: torch.Tensor, limit: int) -> Iterator[torch.Tensor]:
-    """Yield logical-order views containing at most limit elements, without flattening."""
     if tensor.numel() <= limit:
         yield tensor
         return
@@ -35,7 +34,6 @@ def _tiles(tensor: torch.Tensor, limit: int) -> Iterator[torch.Tensor]:
 
 
 def _hash(tensor: torch.Tensor, limit: int) -> str:
-    """Hash bounded compact byte views, preserving bfloat16/float8 bit patterns."""
     digest = hashlib.sha256()
     for tile in _tiles(tensor.detach(), limit):
         compact = torch.empty(tile.numel(), dtype=tile.dtype, device="cpu")

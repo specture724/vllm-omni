@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""One isolated legacy or all-resident unified load, with JSON output separate from logs."""
 
 from __future__ import annotations
 
@@ -19,19 +18,14 @@ from tests.diffusion.weight_management.baseline.snapshot import snapshot_model
 
 
 class OrdinaryPools:
-    """Use ordinary allocations without a worker sleep pool."""
-
     def weights(self):
-        """Return the ordinary weight allocation scope."""
         return nullcontext()
 
     def slots(self):
-        """Return the ordinary slot allocation scope."""
         return nullcontext()
 
 
 def configuration(value: object) -> object:
-    """Normalize effective configuration/quant metadata without process addresses."""
     if value is None or isinstance(value, (str, int, float, bool)):
         return value
     if isinstance(value, (torch.dtype, torch.device, Path)):
@@ -54,11 +48,6 @@ def configuration(value: object) -> object:
 
 
 def declared_paths(model: nn.Module) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """Include family metadata and unified declarations, with native H3 external state.
-
-    H3 vision RoPE deliberately stores _inv_freq outside buffers to preserve
-    fp32 during module casts. VAE wrappers hold remote trees via ordinary objects.
-    """
     from vllm_omni.diffusion.weight_management.components import _DECLARATIONS
 
     roots = list(getattr(model, "baseline_roots", ()))
@@ -75,7 +64,6 @@ def declared_paths(model: nn.Module) -> tuple[tuple[str, ...], tuple[str, ...]]:
 
 
 def _sources() -> dict[str, dict[str, str]]:
-    """Record actual imported loader/writer paths and hashes; reject another checkout."""
     from vllm_omni.diffusion.weight_management.loader import loader, writer
 
     repository = Path(__file__).resolve().parents[4]
@@ -89,7 +77,6 @@ def _sources() -> dict[str, dict[str, str]]:
 
 
 def main(request_path: str) -> None:
-    """Load the requested single-rank family and export before local cleanup."""
     from vllm.config import VllmConfig, set_current_vllm_config
     from vllm.config.load import LoadConfig
     from vllm.utils.network_utils import get_file_store_init_method
@@ -157,7 +144,6 @@ def main(request_path: str) -> None:
         allocate = HostWeightManagerImpl.allocate
 
         def empty_allocate(manager, layout, share_plan, elections):
-            """Reject host weight allocation while retaining the real resident startup."""
             if layout.local_files:
                 raise ValueError("baseline requires an empty host storage layout")
             return allocate(manager, layout, share_plan, elections)

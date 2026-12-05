@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Run legacy and resident unified loading in separate, auditable subprocesses."""
 
 from __future__ import annotations
 
@@ -23,7 +22,6 @@ def _export(
     device: str,
     timeout: float,
 ) -> Path:
-    """Write request/log/return code separately; propagate nonzero and timeout failures."""
     directory.mkdir(parents=True, exist_ok=True)
     request = directory / f"{mode}-request.json"
     result = directory / f"{mode}-snapshot.json"

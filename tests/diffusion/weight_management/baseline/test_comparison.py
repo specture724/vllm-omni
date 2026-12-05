@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Public snapshot and comparison behavior on independently constructed fixtures."""
 
 import hashlib
 from dataclasses import replace
@@ -17,7 +16,6 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
 
 def fixture_model():
-    """Return a small independent graph, including state outside registered trees."""
     model = nn.Module()
     model.layer = nn.Linear(3, 2, bias=False)
     model.layer.weight.data.copy_(torch.arange(6).reshape(2, 3))
@@ -54,7 +52,6 @@ def test_hash_is_logical_and_bounded_for_noncontiguous_views(dtype, monkeypatch)
     reshape = torch.Tensor.reshape
 
     def bounded_reshape(tensor, *shape):
-        """Fail if exporting attempts a potentially copying reshape above the tile bound."""
         assert tensor.numel() <= 3
         return reshape(tensor, *shape)
 

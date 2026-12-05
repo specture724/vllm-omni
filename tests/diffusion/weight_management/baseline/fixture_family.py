@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Independent tiny native family for exercising both public loading paths, not H3."""
 
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,13 +14,10 @@ from vllm_omni.diffusion.weight_management.components import ComponentDecl, decl
 
 
 class TinyPipeline(nn.Module):
-    """One source-backed linear with persistent, derived, external and aliased state."""
-
     baseline_roots = ("external.module",)
     baseline_data = ("external.table",)
 
     def __init__(self, od_config):
-        """Construct the same graph and native source declaration in both stacks."""
         super().__init__()
         self.part = nn.Linear(3, 2, bias=False)
         self.part.register_buffer("scale", torch.zeros(2))
@@ -42,7 +38,6 @@ class TinyPipeline(nn.Module):
             declare_weights(self.part, sources=WeightSource(od_config.model, files=("model.safetensors",)))
 
     def load_weights(self, weights):
-        """Consume the ordinary native loader stream without a private test loader."""
         loaded = set()
         for name, tensor in weights:
             default_weight_loader(getattr(self.part, name.removeprefix("part.")), tensor)
@@ -51,7 +46,6 @@ class TinyPipeline(nn.Module):
 
 
 def generate_checkpoint(directory: Path) -> None:
-    """Write a small deterministic real safetensors checkpoint for TinyPipeline."""
     from safetensors.torch import save_file
 
     save_file(
