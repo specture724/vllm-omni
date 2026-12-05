@@ -1,5 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
+"""Component declarations and catalog contracts shared across the weight stack.
+
+ComponentDecl describes model roots; ComponentCatalog owns metadata and the
+single-assignment planning/commit writes. Declaration and catalog lookups use
+weak pipeline registration. Concrete loading, placement, and host storage stay
+outside this module."""
+
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
@@ -18,6 +26,8 @@ Role = Literal["dit", "text_encoder", "image_encoder", "audio_encoder", "vae", "
 
 @dataclass(frozen=True)
 class ShardGroupSpec:
+    """Named group size and this rank's local coordinate, validated during assembly."""
+
     name: str
     size: int
     rank: int
@@ -25,6 +35,8 @@ class ShardGroupSpec:
 
 @dataclass(frozen=True)
 class AdapterLocation:
+    """Adapter path or Hub repository, optional file/revision, and format; no file reads."""
+
     location: str
     filename: str | None
     revision: str | None
@@ -33,6 +45,10 @@ class AdapterLocation:
 
 @dataclass(frozen=True)
 class FixedAdapter:
+    """Component-local adapter name and source with root-relative target patterns.
+
+    The apply mode selects fusion or a fixed overlay."""
+
     name: str
     source: AdapterLocation
     targets: tuple[str, ...]
@@ -41,6 +57,11 @@ class FixedAdapter:
 
 @dataclass(frozen=True)
 class ComponentDecl:
+    """Named component role, one or more pipeline roots, and closed planning fields.
+
+    Repeated-block and adapter targets are relative to roots. Assembly validates
+    fields; declaration registration alone does not consume them."""
+
     name: str
     role: Role
     path: str | tuple[str, ...]
@@ -52,6 +73,11 @@ class ComponentDecl:
 
 @dataclass(frozen=True)
 class TensorDecl:
+    """Canonical tensor name, aliases, layout, and write-source metadata.
+
+    The owning module path is canonical. Required/source describe write coverage;
+    no live tensor is retained."""
+
     name: str
     aliases: tuple[str, ...]
     module: str
@@ -65,6 +91,11 @@ class TensorDecl:
 
 @dataclass
 class CatalogEntry:
+    """One component's canonical roots, carved subtrees, tensors, and loading facts.
+
+    Residency is None until commit; the catalog sets it once. Other facts describe
+    the structure before writing."""
+
     decl: ComponentDecl
     roots: tuple[str, ...]
     carved: tuple[str, ...]
@@ -78,12 +109,16 @@ class CatalogEntry:
 
 @dataclass(frozen=True)
 class TransientNeed:
+    """Byte upper bounds for adapter deltas and one layer's pre-quantization parameters."""
+
     adapter_delta_bytes: int
     quant_layer_bytes: int
 
 
 @dataclass(frozen=True)
 class OverlaySlotDecl:
+    """Permanent dynamic slot name, canonical layer path, shape, and dtype; no component owner."""
+
     name: str
     layer: str
     shape: tuple[int, ...]
@@ -92,13 +127,19 @@ class OverlaySlotDecl:
 
 @dataclass(frozen=True)
 class DynamicLoraSpec:
+    """Slot rank, whether it came from a flag, and an optional startup adapter path."""
+
     slot_rank: int
     from_flag: bool
     startup_adapter: str | None
 
 
 class ComponentCatalog:
-    """Tensor metadata and the three single-assignment planning/commit writes."""
+    """Component/tensor metadata with read-only indexes and single-assignment writes.
+
+    Ownership and dtype diagnostics remain deferred until require_complete().
+    The catalog retains no pipeline reference; bound overlay tensors are separate
+    runtime resources."""
 
     entries: Mapping[str, CatalogEntry]
     declaration_order: tuple[str, ...]
@@ -122,6 +163,11 @@ class ComponentCatalog:
         dtype_violations: tuple[str, ...] = (),
         module_owners: Mapping[str, str] | None = None,
     ) -> None:
+        """Index entries in name order while preserving declaration selection order.
+
+        Slot, wrapper, transient, and violation arguments are construction facts.
+        module_owners maps canonical and alias paths to unique component names.
+        Raise ConstructionError for duplicate overlay slot names."""
         self.entries = MappingProxyType(dict(sorted(entries.items())))
         self.declaration_order = declaration_order
         self.overlay_slots = overlay_slots
@@ -145,36 +191,47 @@ class ComponentCatalog:
 
     @property
     def discovered_blocks(self) -> Mapping[str, tuple[str, ...]]:
+        """Return a read-only view of component block paths recorded by planning."""
         return MappingProxyType(self._discovered_blocks)
 
     @property
     def bound_overlay_slots(self) -> Mapping[str, torch.Tensor]:
+        """Return a read-only view of committed slot names and their live tensors."""
         return MappingProxyType(self._bound_overlay_slots)
 
     def require_complete(self) -> None:
+        """Raise PlanningError with every recorded ownership and dtype violation."""
         violations = self.ownership_violations + self.dtype_violations
         if violations:
             raise PlanningError("incomplete component catalog:\n" + "\n".join(violations))
 
     def owner(self, tensor_name: str) -> str:
+        """Return the owner of a canonical/alias tensor name, or raise PlanningError."""
         try:
             return self._owners[tensor_name]
         except KeyError as exc:
             raise PlanningError("tensor has no unique component owner", where=tensor_name) from exc
 
     def module_owner(self, module_path: str) -> str:
+        """Return a module path's unique component owner, or raise PlanningError."""
         try:
             return self._module_owners[module_path]
         except KeyError as exc:
             raise PlanningError("module has no unique component owner", where=module_path) from exc
 
     def set_discovered_blocks(self, component: str, paths: tuple[str, ...]) -> None:
+        """Record component block paths once during planning.
+
+        Raise LifecycleError for an unknown component or a repeated write."""
         self._entry(component)
         if component in self._discovered_blocks:
             raise LifecycleError("discovered blocks already recorded", component=component)
         self._discovered_blocks[component] = paths
 
     def bind_overlay_slot(self, name: str, tensor: torch.Tensor) -> None:
+        """Bind a named slot once to a tensor with its declared shape and dtype.
+
+        Raise LifecycleError for an unknown/already-bound slot or a shape/dtype mismatch."""
         if name not in self._slot_decls:
             raise LifecycleError("unknown overlay slot", where=name)
         if name in self._bound_overlay_slots:
@@ -185,6 +242,9 @@ class ComponentCatalog:
         self._bound_overlay_slots[name] = tensor
 
     def set_fully_resident(self, component: str, value: bool) -> None:
+        """Commit component residency once to a boolean value.
+
+        Raise LifecycleError for an unknown component, repeated write, or non-bool."""
         entry = self._entry(component)
         if entry.fully_resident is not None:
             raise LifecycleError("component residency already committed", component=component)
@@ -193,6 +253,7 @@ class ComponentCatalog:
         entry.fully_resident = value
 
     def _entry(self, component: str) -> CatalogEntry:
+        """Return a named entry, or raise LifecycleError for an unknown component."""
         try:
             return self.entries[component]
         except KeyError as exc:
@@ -204,13 +265,17 @@ _CATALOGS: WeakKeyDictionary[nn.Module, ComponentCatalog] = WeakKeyDictionary()
 
 
 def declare_components(pipeline: nn.Module, decls: Sequence[ComponentDecl]) -> None:
-    """Record one instance's declarations once."""
+    """Record this pipeline instance's declaration sequence without attaching state.
+
+    Explicit declarations replace inference, including an empty sequence.
+    Raise ConstructionError on a repeated call; field checks occur at assembly."""
     if pipeline in _DECLARATIONS:
         raise ConstructionError("declare_components may be called only once")
     _DECLARATIONS[pipeline] = tuple(decls)
 
 
 def catalog(pipeline: nn.Module) -> ComponentCatalog:
+    """Return the registered pipeline catalog, or raise LifecycleError if absent."""
     try:
         return _CATALOGS[pipeline]
     except KeyError as exc:
@@ -218,6 +283,9 @@ def catalog(pipeline: nn.Module) -> ComponentCatalog:
 
 
 def pipeline_of(catalog: ComponentCatalog) -> nn.Module:
+    """Return the live pipeline registered for this catalog.
+
+    Raise LifecycleError if no matching pipeline remains; lookup does not retain it."""
     for pipeline, candidate in _CATALOGS.items():
         if candidate is catalog:
             return pipeline

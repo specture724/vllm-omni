@@ -1,5 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
+"""Assemble component ownership metadata from a constructed diffusion pipeline.
+
+build_catalog resolves declared or inferred roots, carves nested components,
+and records completeness diagnostics. It reads no checkpoints, moves no weights,
+and leaves ownership/dtype rejection to ComponentCatalog.require_complete()."""
+
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
@@ -43,6 +50,7 @@ _IMAGE_ENCODERS = frozenset(
 
 
 def _resolve(root: nn.Module, path: str) -> object:
+    """Resolve a dotted attribute path, including ordinary objects; return None if missing."""
     try:
         return attrgetter(path)(root) if path else root
     except AttributeError:
@@ -50,6 +58,10 @@ def _resolve(root: nn.Module, path: str) -> object:
 
 
 def _infer(pipeline: nn.Module) -> tuple[ComponentDecl, ...]:
+    """Return declarations in legacy discovery attribute order, without typed fields.
+
+    Skip missing/non-module attributes and duplicate module objects within a role
+    group; encoder roles follow the last path segment."""
     groups: tuple[tuple[Sequence[str], Role], ...]
     if isinstance(pipeline, SupportsComponentDiscovery):
         groups = (
@@ -87,7 +99,15 @@ def build_catalog(
     dtype_violations: tuple[str, ...] = (),
     adapter_formats: Mapping[str, Callable[[nn.Module], bool]] | None = None,
 ) -> ComponentCatalog:
-    """Build metadata without allocating, moving, or retaining model tensors."""
+    """Build and register pipeline metadata without allocating or moving model tensors.
+
+    sources maps tensor paths to binding IDs, including source-backed data buffers.
+    overlay_slots and dtype_violations come from structure producers;
+    adapter_formats maps formats to supported-target predicates, or uses defaults.
+    Explicit declarations replace inference; first paths are canonical, nested roots
+    are carved, and tensorless components are absent. Raise ConstructionError for
+    invalid declarations. Ownership/dtype diagnostics are reported only when the
+    returned catalog's require_complete() raises PlanningError."""
     sources = sources or {}
     declarations = _DECLARATIONS.get(pipeline)
     if declarations is None:
@@ -228,15 +248,22 @@ def build_catalog(
 
 
 def _join(parent: str, name: str) -> str:
+    """Return a child name qualified by parent, treating an empty parent as the root."""
     return f"{parent}.{name}" if parent else name
 
 
 def _contains(root: str, path: str) -> bool:
+    """Return whether path equals or descends from root at a dot-segment boundary."""
     return not root or root == path or path.startswith(root + ".")
 
 
 @dataclass
 class _Tensor:
+    """Temporary live tensor, canonical module, kind, aliases, and persistence facts.
+
+    Assembly groups occurrences by tensor identity; this record never enters the
+    returned catalog."""
+
     tensor: torch.Tensor
     module: str
     kind: Literal["parameter", "buffer"]
@@ -249,6 +276,10 @@ _ROLES = frozenset(("dit", "text_encoder", "image_encoder", "audio_encoder", "va
 
 
 def _valid_path(path: object, *, wildcard: bool = False, empty: bool = False) -> bool:
+    """Return whether a literal or single-segment-wildcard path has valid syntax.
+
+    empty allows the root path. wildcard permits * only as a whole segment;
+    literal attribute names retain attrgetter semantics."""
     return isinstance(path, str) and (
         (empty and not path)
         or bool(path)
@@ -263,7 +294,15 @@ def _validate_fields(
     adapter_formats: Mapping[str, Callable[[nn.Module], bool]] | None,
     sources: Mapping[str, str],
 ) -> bool:
+    """Validate a declaration and return whether its roots contain catalog tensors.
+
+    sources identifies nonpersistent data; adapter_formats selects target checks.
+    shard_groups records/checks same-name coordinates across declarations.
+    Raise ConstructionError for invalid fields. Tensorless declarations still get
+    syntax checks but skip checks requiring block or adapter-target subtrees."""
+
     def fail(what: str) -> NoReturn:
+        """Raise ConstructionError for this declaration with the supplied diagnostic."""
         raise ConstructionError(what, component=decl.name)
 
     if not isinstance(decl.role, str) or decl.role not in _ROLES:
@@ -360,11 +399,13 @@ def _validate_fields(
 
 
 def _matches(pattern: str, path: str) -> bool:
+    """Return whether a glob matches path segment by segment; wildcards cannot cross dots."""
     parts, segments = pattern.split("."), path.split(".")
     return len(parts) == len(segments) and all(fnmatchcase(segment, part) for part, segment in zip(parts, segments))
 
 
 def _linear_layer(module: nn.Module) -> bool:
+    """Return whether a target is nn.Linear or a vLLM LinearBase subclass."""
     from vllm.model_executor.layers.linear import LinearBase
 
     return isinstance(module, (nn.Linear, LinearBase))
