@@ -80,6 +80,31 @@ def test_platform_overrides_replace_typed_stage_policy(higher):
     assert stage.diffusion_offload_policy == higher.get("diffusion_offload_policy")
 
 
+@pytest.mark.parametrize("via_platform", [False, True])
+@pytest.mark.parametrize("lower", [{"diffusion_offload": "module"}, {"diffusion_offload_policy": POLICY}])
+def test_higher_policy_replaces_legacy_extras_in_both_projections(via_platform, lower):
+    from vllm_omni.config.omni_config import VllmOmniConfig
+    from vllm_omni.config.pipeline_registry import resolve_pipeline_config
+    from vllm_omni.config.stage_config import DeployConfig, _apply_platform_overrides, merge_pipeline_deploy
+
+    source = {"stage_id": 0, "weight_backend": "unified", "engine_extras": lower}
+    higher = {"diffusion_offload": "none"}
+    if not via_platform:
+        source["engine_args"] = higher
+    deploy = DeployConfig(stages=[_parse_stage_deploy(source)])
+    if via_platform:
+        deploy.platforms = {"cuda": {"stages": [{"stage_id": 0, "engine_args": higher}]}}
+        _apply_platform_overrides(deploy, "cuda")
+    pipeline = resolve_pipeline_config("dreamzero")
+    config = VllmOmniConfig.from_pipeline_config(pipeline, user_deploy_config=deploy)
+    stage = config.stage_by_id(0).diffusion_config
+    assert stage.diffusion_offload == "none"
+    assert stage.diffusion_offload_policy is None
+    legacy = merge_pipeline_deploy(pipeline, deploy)[0].to_omegaconf().engine_args
+    assert legacy.diffusion_offload == "none"
+    assert legacy.get("diffusion_offload_policy") is None
+
+
 @pytest.fixture(scope="module")
 def serve_parser():
     from vllm_omni.entrypoints.cli.serve import OmniServeCommand
