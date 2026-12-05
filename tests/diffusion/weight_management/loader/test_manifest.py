@@ -9,8 +9,8 @@ import torch
 from torch import nn
 
 from vllm_omni.diffusion.weight_management.components import ComponentDecl, declare_components
-from vllm_omni.diffusion.weight_management.errors import PreflightError
-from vllm_omni.diffusion.weight_management.loader import ExpectedManifest, ManifestEntry
+from vllm_omni.diffusion.weight_management.errors import FinalizeError, PreflightError
+from vllm_omni.diffusion.weight_management.loader import ExpectedManifest, FinalEntry, FinalManifest, ManifestEntry
 from vllm_omni.diffusion.weight_management.loader.catalog import build_catalog
 from vllm_omni.diffusion.weight_management.loader.manifest import expected_manifest
 
@@ -75,3 +75,20 @@ def test_nonfinal_catalog_shapes_cannot_produce_allocation_manifest():
     catalog.entries["dit"].shapes_final = False
     with pytest.raises(PreflightError, match="final tensor shapes"):
         expected_manifest(catalog)
+
+
+def test_final_manifest_digests_layout_without_write_provenance_or_live_objects():
+    entry = FinalEntry("a", "dit", (2,), torch.float32, (1,), "host", "a", ("alias",), "self")
+    tensor = torch.tensor([1.0, 2.0])
+    final = FinalManifest(1, "expected", (entry,), _live={"a": (tensor,), "alias": (tensor,)})
+    assert final.live("a")[0] is tensor is final.live("alias")[0]
+    assert final.digest() == replace(final, entries=(replace(entry, written="shared"),), _live={}).digest()
+    assert final.digest(("a",)) == final.digest()
+    assert final.digest(()) == replace(final, entries=()).digest()
+    assert final.digest() != replace(final, entries=(replace(entry, residency="device", storage_key=None),)).digest()
+    with pytest.raises(FinalizeError, match="unknown"):
+        final.digest(("missing",))
+    with pytest.raises(FinalizeError, match="no live tensor"):
+        final.live("missing")
+    with pytest.raises(TypeError, match="cannot be pickled"):
+        final.__reduce__()

@@ -142,8 +142,9 @@ during CONSTRUCT. Legacy prefetch retry behavior remains unchanged.
 
 The structure factory does not imply a complete loading implementation.
 Unavailable rule, quantization, adapter, and overlay producers fail explicitly.
-Writing and finalization fail explicitly until their own tasks supply those
-stages. No successful placeholder final manifest is returned.
+Dense native safetensors use the preflight and materialization paths below.
+Other unsupported loading producers fail explicitly; construction alone does
+not establish that a model's native sources and writers are available.
 
 The five Loader test seams cover context, traps, model-facing APIs, HF entry,
 and registry construction. The support matrix records actual construction,
@@ -195,8 +196,52 @@ slice reads and concurrent prefetch are deferred. Every read closes its file
 handle, and Loader close invalidates retained lazy tensors.
 
 `loader/test_reader.py` and `loader/test_manifest.py` use generated real
-safetensors files to verify these contracts. Passing preflight does not imply a
-working writer, native H3 inference, or CPU offload.
+safetensors files to verify these contracts. Passing preflight does not imply
+native H3 inference or CPU offload.
+
+## Native materialization
+
+`loader/writer.py` binds every canonical final tensor to the actual
+`transaction.target(name)` host view, or allocates permanent execution-device
+storage in the weights pool when the target is `None`. Parameters retain
+identity, subclass, grad flags, loader attributes, and ties through tensor
+swaps. Registered buffers and their aliases bind to the same final view.
+Wrong target layouts, meta host targets, and overlapping canonical storage
+ranges fail before writing. This private dense profile rejects quantized
+outputs, fixed overlays, and finalization replacement tensors.
+
+Declared writers, module `load_weights`, and the native pipeline's existing
+`load_weights` consume the lazy streams. The generic path uses existing
+parameter loaders. Returned names receive no completeness credit. A dispatch
+mode observes actual `copy_` destination storage/offsets and counts disjoint
+semantic element regions, including packed QKV/MLP slices and `.data` aliases.
+Only complete host tensors call `storage.note_written`, once. Missing regions,
+overlapping writes, unsupported mutation operations, and caught write failures
+fail startup. Full strided destinations and contiguous packed slices are
+supported; partial noncontiguous destinations are explicitly unsupported.
+Native model loaders retain their own mappings and fused-source validation.
+Loader does not separately invoke model post-load hooks.
+
+Finalization verifies actual canonical/alias bindings and creates the RFC #9875
+section 10.3 `FinalEntry`/`FinalManifest` records from live tensors. Host storage
+keys are canonical names. `live(name)` returns the actual bound objects;
+process-local live references cannot be pickled and are excluded from the
+metadata digest. Write provenance is also excluded from the final digest.
+
+Storage seals before model evaluation. A dispatch guard rejects managed tensor
+byte writes during seal/eval, binding checks reject replacements or movement,
+and retained read-trap violations fail finalization. Loader keeps read traps
+until close; the startup driver closes Loader before commit. Closing or failing
+before successful finalization restores original parameter/buffer bindings and
+drops new device references. Closing after success preserves final model
+tensors. Host storage remains owned by the transaction throughout.
+
+`loader/test_writer.py` uses generated safetensors, real host views sharing a
+storage arena, and actual native-style packed loaders to verify values,
+intermediate dtype rounding, subclass/alias preservation, missing fused bytes,
+false name reports, cleanup, and post-seal mutation rejection. This is a dense
+materialization proof; actual H3 decoder/inference and service-time offload
+remain separate integration evidence.
 
 ## Local host observations
 

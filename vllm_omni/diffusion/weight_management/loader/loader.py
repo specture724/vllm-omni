@@ -11,7 +11,7 @@ from __future__ import annotations
 import importlib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Literal, NoReturn
+from typing import TYPE_CHECKING
 
 import torch
 from torch import nn
@@ -37,8 +37,9 @@ from vllm_omni.diffusion.weight_management.loader.catalog import (
     build_catalog,
 )
 from vllm_omni.diffusion.weight_management.loader.context import StructureContext, swap_meta_parameter
-from vllm_omni.diffusion.weight_management.loader.manifest import expected_manifest
+from vllm_omni.diffusion.weight_management.loader.manifest import FinalManifest, expected_manifest
 from vllm_omni.diffusion.weight_management.loader.reader import NativeReader, Preflight
+from vllm_omni.diffusion.weight_management.loader.writer import NativeWriter
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.weight_management.offload import PlacementPlan
@@ -205,6 +206,7 @@ class UnifiedLoader:
         self._closed = False
         self._preflight: Preflight | None = None
         self._catalog: ComponentCatalog | None = None
+        self._writer: NativeWriter | None = None
 
     def _construct(self) -> nn.Module:
         """Invoke existing native/custom constructors without device or sleep pools."""
@@ -327,28 +329,44 @@ class UnifiedLoader:
             reader.close()
             raise
 
-    def write(self, model: nn.Module, storage: HostStorage, transaction: LoadTransaction) -> NoReturn:
-        """Reject unavailable writing until RFC02-5 supplies materialization."""
-        self._unavailable("write")
+    def write(self, model: nn.Module, storage: HostStorage, transaction: LoadTransaction) -> None:
+        """Bind final destinations and stream the native model's real writers once."""
+        if (
+            self._closed
+            or self.context is None
+            or self.context.phase != "SEALED"
+            or self._preflight is None
+            or self._catalog is None
+            or self._writer is not None
+        ):
+            raise LifecycleError("Loader write requires successful preflight and runs only once")
+        from vllm_omni.diffusion.weight_management.components import pipeline_of
 
-    def finalize(self, model: nn.Module, storage: HostStorage) -> NoReturn:
-        """Reject unavailable finalization; never return a successful stub manifest."""
-        self._unavailable("finalize")
+        if model is not pipeline_of(self._catalog):
+            raise LifecycleError("Loader write requires its own constructed model")
+        self.context.set_operation("write")
+        self.context.check_violations()
+        self._writer = NativeWriter(self.ctx, self._preflight, model, self.context.declarations)
+        self._writer.write(storage, transaction)
 
-    def _unavailable(self, stage: Literal["preflight", "write", "finalize"]) -> NoReturn:
-        """Reject closed/unbuilt use or an unfinished stage with explicit guidance."""
-        if self._closed or self.context is None or self.context.phase != "SEALED":
-            raise LifecycleError("Loader operation requires a live sealed structure")
-        if stage in ("write", "finalize"):
-            self.context.set_operation("write" if stage == "write" else "finalize")
-        raise StackUnavailableError(
-            f"unified Loader {stage} is unavailable", phase=stage, fix="use --weight-backend legacy"
-        )
+    def finalize(self, model: nn.Module, storage: HostStorage) -> FinalManifest:
+        """Seal actual final bytes and return live canonical and alias bindings."""
+        if self._closed or self.context is None or self._writer is None or model is not self._writer.model:
+            raise LifecycleError("Loader finalize requires its own successful native write")
+        self.context.set_operation("finalize")
+        self.context.check_violations()
+        return self._writer.finalize(storage)
 
     def close(self) -> None:
         """Idempotently close the context without destroying pipeline catalog queries."""
         self._closed = True
-        if self._preflight is not None:
-            self._preflight.reader_state.close()
-        if self.context is not None:
-            self.context.close()
+        writer = self._writer
+        self._writer = None
+        try:
+            if writer is not None:
+                writer.close()
+        finally:
+            if self._preflight is not None:
+                self._preflight.reader_state.close()
+            if self.context is not None:
+                self.context.close()

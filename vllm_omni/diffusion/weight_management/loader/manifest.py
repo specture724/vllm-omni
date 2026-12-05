@@ -6,13 +6,14 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Iterable
-from dataclasses import asdict, dataclass
+from collections.abc import Iterable, Mapping
+from dataclasses import asdict, dataclass, field
+from typing import Literal, NoReturn
 
 import torch
 
 from vllm_omni.diffusion.weight_management.components import ComponentCatalog
-from vllm_omni.diffusion.weight_management.errors import PreflightError
+from vllm_omni.diffusion.weight_management.errors import FinalizeError, PreflightError
 
 
 @dataclass(frozen=True)
@@ -52,6 +53,56 @@ class ExpectedManifest:
             if selected is None or entry.name in selected
         ]
         return metadata_digest({"version": self.version, "entries": entries})
+
+
+@dataclass(frozen=True)
+class FinalEntry:
+    """Actual final tensor layout and its canonical host storage key, if any."""
+
+    name: str
+    component: str
+    shape: tuple[int, ...]
+    dtype: torch.dtype
+    stride: tuple[int, ...]
+    residency: Literal["host", "device", "hsdp"]
+    storage_key: str | None
+    aliases: tuple[str, ...]
+    written: Literal["self", "shared", "out_of_range"]
+
+
+@dataclass(frozen=True)
+class FinalManifest:
+    """Final metadata plus process-local live canonical/alias tensor bindings."""
+
+    version: int
+    expected_digest: str
+    entries: tuple[FinalEntry, ...]
+    _live: Mapping[str, tuple[torch.Tensor, ...]] = field(default_factory=dict, repr=False, compare=False, kw_only=True)
+
+    def digest(self, names: Iterable[str] | None = None) -> str:
+        """Digest selected final layouts, excluding write provenance and live objects."""
+        selected = None if names is None else frozenset(names)
+        if selected is not None and selected - {entry.name for entry in self.entries}:
+            raise FinalizeError("final manifest digest requested unknown tensor names")
+        entries = []
+        for entry in sorted(self.entries, key=lambda entry: entry.name):
+            if selected is None or entry.name in selected:
+                value = asdict(entry)
+                value.pop("written")
+                value["dtype"] = str(entry.dtype)
+                entries.append(value)
+        return metadata_digest({"version": self.version, "entries": entries})
+
+    def live(self, name: str) -> tuple[torch.Tensor, ...]:
+        """Return the actual bound canonical and alias objects for a tensor name."""
+        try:
+            return self._live[name]
+        except KeyError as exc:
+            raise FinalizeError("final manifest has no live tensor binding", where=name) from exc
+
+    def __reduce__(self) -> NoReturn:
+        """Reject serialization of process-local live tensor references."""
+        raise TypeError("FinalManifest live bindings cannot be pickled")
 
 
 def metadata_digest(value: object) -> str:

@@ -1,0 +1,397 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""Native tensor binding and observed write coverage for private materialization.
+
+Native model loaders keep their mappings and TP slicing. Completeness comes
+from writes into bound destinations, never from their returned name sets.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from types import MappingProxyType
+from typing import Any, NoReturn
+
+import torch
+from torch import nn
+from torch.utils._python_dispatch import TorchDispatchMode
+from torch.utils._pytree import tree_flatten
+
+from vllm_omni.diffusion.model_loader.construct import WeightDeclaration
+from vllm_omni.diffusion.weight_management.errors import FinalizeError, LifecycleError, WeightStackError, WriteError
+from vllm_omni.diffusion.weight_management.interfaces import HostStorage, LoadTransaction, StartupContext
+from vllm_omni.diffusion.weight_management.loader.catalog import _resolve
+from vllm_omni.diffusion.weight_management.loader.manifest import FinalEntry, FinalManifest, ManifestEntry
+from vllm_omni.diffusion.weight_management.loader.reader import Preflight
+
+
+def _storage(tensor: torch.Tensor) -> tuple[int, int]:
+    """Identify the backing storage and byte offset, including .data aliases."""
+    return tensor.untyped_storage()._cdata, tensor.storage_offset() * tensor.element_size()
+
+
+def _layout(tensor: torch.Tensor) -> tuple[tuple[int, ...], torch.dtype, tuple[int, ...]]:
+    """Return final tensor metadata without touching its values."""
+    return tuple(tensor.shape), tensor.dtype, tuple(tensor.stride())
+
+
+def _parent(model: nn.Module, path: str) -> tuple[nn.Module, str]:
+    """Resolve a registered parameter/buffer owner through ordinary object roots."""
+    prefix, _, name = path.rpartition(".")
+    owner = _resolve(model, prefix) if prefix else model
+    if not isinstance(owner, nn.Module):
+        raise WriteError("tensor owner is not a module", where=path)
+    return owner, name
+
+
+def _parameter_like(parameter: nn.Parameter, target: torch.Tensor) -> nn.Parameter:
+    """Share target storage while preserving subclass, loader metadata, and grad flags."""
+    if type(parameter) is nn.Parameter:
+        replacement = nn.Parameter(target, requires_grad=parameter.requires_grad)
+    else:
+        replacement = parameter.__class__.__new__(parameter.__class__, target)
+        replacement.requires_grad_(parameter.requires_grad)
+    replacement.__dict__.update(parameter.__dict__)
+    return replacement
+
+
+@dataclass
+class _Binding:
+    """One canonical destination, its immutable layout, and observed write regions."""
+
+    entry: ManifestEntry
+    tensor: torch.Tensor
+    host: bool
+    storage: tuple[int, int]
+    regions: list[tuple[int, int]] = field(default_factory=list)
+    written: int = 0
+
+    @property
+    def elements(self) -> int:
+        """Return semantic elements, excluding gaps in strided storage."""
+        return math.prod(self.entry.shape)
+
+
+class _WriteCoverage(TorchDispatchMode):
+    """Observe supported native writes and reject duplicates or sealed mutations."""
+
+    def __init__(self, bindings: Mapping[str, _Binding], storage: HostStorage, *, sealed: bool = False) -> None:
+        """Index actual destination storages; retain caught violations until verification."""
+        super().__init__()
+        self.bindings = bindings
+        self.storage = storage
+        self.sealed = sealed
+        self.violations: list[WeightStackError] = []
+        self.by_storage: dict[int, list[_Binding]] = {}
+        for binding in bindings.values():
+            self.by_storage.setdefault(binding.storage[0], []).append(binding)
+
+    def _fail(self, message: str, name: str) -> NoReturn:
+        """Retain errors even if native model code catches the raised exception."""
+        error = FinalizeError(message, where=name) if self.sealed else WriteError(message, where=name)
+        self.violations.append(error)
+        raise error
+
+    def _region(self, tensor: torch.Tensor) -> tuple[_Binding, int, int] | None:
+        """Map a full or contiguous packed slice to exactly one destination region."""
+        identity, offset = _storage(tensor)
+        candidates = self.by_storage.get(identity, ())
+        for binding in candidates:
+            begin = binding.storage[1]
+            if tensor.numel() == 0:
+                if offset == begin and _layout(tensor) == _layout(binding.tensor):
+                    return binding, 0, 0
+                continue
+            extent = 1 + sum((size - 1) * stride for size, stride in zip(tensor.shape, tensor.stride()))
+            end = offset + extent * tensor.element_size()
+            if offset < begin or end > begin + binding.entry.nbytes:
+                continue
+            if tensor.dtype != binding.entry.dtype:
+                self._fail("write changes the destination element dtype", binding.entry.name)
+            if offset == begin and _layout(tensor) == _layout(binding.tensor):
+                return binding, 0, binding.elements
+            if not tensor.is_contiguous() or not binding.tensor.is_contiguous():
+                self._fail(
+                    "native writer does not support partial noncontiguous destination writes", binding.entry.name
+                )
+            first = (offset - begin) // tensor.element_size()
+            return binding, first, first + tensor.numel()
+        if candidates:
+            # A host arena may contain gaps, but a writer must never address them.
+            self._fail("write escapes the declared tensor storage extent", candidates[0].entry.name)
+        return None
+
+    def __torch_dispatch__(self, func: Any, types: Any, args: tuple = (), kwargs: dict | None = None) -> Any:
+        """Validate write regions before the op and credit only successful byte writes."""
+        kwargs = kwargs or {}
+        writes: list[torch.Tensor] = []
+        for index, argument in enumerate(func._schema.arguments):
+            if argument.alias_info is not None and argument.alias_info.is_write:
+                value = args[index] if index < len(args) else kwargs.get(argument.name)
+                writes.extend(item for item in tree_flatten(value)[0] if isinstance(item, torch.Tensor))
+        regions = []
+        for tensor in writes:
+            region = self._region(tensor)
+            if region is None:
+                continue
+            binding, begin, end = region
+            if self.sealed:
+                self._fail("final tensor bytes are immutable after sealing", binding.entry.name)
+            if str(func) != "aten.copy_.default":
+                self._fail(f"unsupported native destination write: {func}", binding.entry.name)
+            if any(begin < old_end and old_begin < end for old_begin, old_end in binding.regions):
+                self._fail("duplicate or overlapping tensor write", binding.entry.name)
+            regions.append(region)
+        try:
+            result = func(*args, **kwargs)
+        except BaseException as exc:
+            if regions:
+                error = WriteError(f"destination write failed: {exc}", where=regions[0][0].entry.name)
+                error.__cause__ = exc
+                self.violations.append(error)
+            raise
+        for binding, begin, end in regions:
+            binding.regions.append((begin, end))
+            binding.written += end - begin
+            if binding.written == binding.elements and binding.elements and binding.host:
+                self.storage.note_written(binding.entry.name)
+        return result
+
+    def verify(self, *, complete: bool = True) -> None:
+        """Reject retained errors and every partially written canonical destination."""
+        if self.violations:
+            raise self.violations[0]
+        if complete:
+            missing = [binding.entry.name for binding in self.bindings.values() if binding.written != binding.elements]
+            if missing:
+                raise WriteError("incomplete native tensor writes: " + ", ".join(missing), where=", ".join(missing))
+
+
+class NativeWriter:
+    """Own reversible bindings until finalization hands final bytes to storage."""
+
+    def __init__(
+        self,
+        ctx: StartupContext,
+        preflight: Preflight,
+        model: nn.Module,
+        declarations: Mapping[int, WeightDeclaration],
+    ) -> None:
+        """Retain the actual native model and ordered construction declarations."""
+        self.ctx = ctx
+        self.preflight = preflight
+        self.model: nn.Module | None = model
+        self.declarations = declarations
+        self.bindings: dict[str, _Binding] = {}
+        self._parameters: list[tuple[nn.Parameter, nn.Parameter]] = []
+        self._parameter_slots: list[tuple[nn.Module, str, nn.Parameter]] = []
+        self._buffers: list[tuple[nn.Module, str, torch.Tensor]] = []
+        self._storage: HostStorage | None = None
+        self._written = False
+        self._finalized = False
+
+    def _bind(self, transaction: LoadTransaction, storage: HostStorage) -> None:
+        """Bind every final destination once, preserving parameter identities and ties."""
+        assert self.model is not None
+        with self.ctx.memory_pools.weights():
+            for entry in self.preflight.expected_manifest.entries:
+                if entry.replaced_at_finalize or entry.kind in ("quant_output", "fixed_overlay"):
+                    raise WriteError("native materialization requires fixed dense destinations", where=entry.name)
+                target = transaction.target(entry.name)
+                host = target is not None
+                if target is None:
+                    target = torch.empty_strided(entry.shape, entry.stride, dtype=entry.dtype, device=self.ctx.device)
+                if target.is_meta or _layout(target) != (entry.shape, entry.dtype, entry.stride):
+                    raise WriteError("transaction target has an invalid final layout", where=entry.name)
+                if host and target.device.type != "cpu":
+                    raise WriteError("host transaction target must be on CPU", where=entry.name)
+                original = _resolve(self.model, entry.name)
+                if not isinstance(original, torch.Tensor):
+                    raise WriteError("canonical destination is not a tensor", where=entry.name)
+                for alias in entry.aliases:
+                    if _resolve(self.model, alias) is not original:
+                        raise WriteError("declared tensor alias no longer shares object identity", where=alias)
+                if isinstance(original, nn.Parameter):
+                    slots = set()
+                    for name in (entry.name, *entry.aliases):
+                        owner, key = _parent(self.model, name)
+                        if (id(owner), key) not in slots:
+                            slots.add((id(owner), key))
+                            self._parameter_slots.append((owner, key, original))
+                    replacement = _parameter_like(original, target)
+                    torch.utils.swap_tensors(original, replacement)
+                    self._parameters.append((original, replacement))
+                    bound = original
+                else:
+                    bound = target
+                    seen = set()
+                    for name in (entry.name, *entry.aliases):
+                        owner, key = _parent(self.model, name)
+                        if (id(owner), key) not in seen:
+                            seen.add((id(owner), key))
+                            self._buffers.append((owner, key, owner._buffers[key]))
+                            owner._buffers[key] = target
+                self.bindings[entry.name] = _Binding(entry, bound, host, _storage(bound))
+                if host and math.prod(entry.shape) == 0:
+                    storage.note_written(entry.name)
+        extents: dict[int, list[tuple[int, int, str]]] = {}
+        for binding in self.bindings.values():
+            identity, offset = binding.storage
+            if binding.entry.nbytes:
+                extents.setdefault(identity, []).append((offset, offset + binding.entry.nbytes, binding.entry.name))
+        for ranges in extents.values():
+            previous_end = 0
+            for begin, end, name in sorted(ranges):
+                if begin < previous_end:
+                    raise WriteError("transaction targets overlap across canonical tensors", where=name)
+                previous_end = end
+
+    def _verify_bindings(self) -> None:
+        """Reject post-load replacement, movement, dtype/layout changes, or broken ties."""
+        assert self.model is not None
+        for binding in self.bindings.values():
+            entry = binding.entry
+            for name in (entry.name, *entry.aliases):
+                tensor = _resolve(self.model, name)
+                if (
+                    tensor is not binding.tensor
+                    or _layout(tensor) != (entry.shape, entry.dtype, entry.stride)
+                    or _storage(tensor) != binding.storage
+                ):
+                    error = FinalizeError if self._written else WriteError
+                    raise error("native writer changed a bound tensor or alias", where=name)
+
+    def write(self, storage: HostStorage, transaction: LoadTransaction) -> None:
+        """Stream native declarations and pipeline writers under actual write coverage."""
+        if self._storage is not None or self.model is None:
+            raise LifecycleError("native writer can write only once")
+        self._storage = storage
+        try:
+            self._bind(transaction, storage)
+            tracker = _WriteCoverage(self.bindings, storage)
+            with torch.no_grad(), tracker:
+                for declaration in self.declarations.values():
+                    streams = [
+                        stream
+                        for stream in self.preflight.reader_state.streams
+                        if not stream.pipeline and (declaration.module is _resolve(self.model, stream.binding))
+                    ]
+                    if not streams:
+                        continue
+                    binding = streams[0].binding
+                    tensors = self.preflight.reader_state.iter_tensors(binding)
+                    if declaration.writer is not None:
+                        result = declaration.writer(declaration.module, tensors)
+                    elif callable(getattr(declaration.module, "load_weights", None)):
+                        result = declaration.module.load_weights(tensors)
+                    else:
+                        from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+
+                        targets = dict(declaration.module.named_parameters(remove_duplicate=False))
+                        targets.update(dict(declaration.module.named_buffers(remove_duplicate=False)))
+                        for name, tensor in tensors:
+                            target = targets.get(name)
+                            if target is None:
+                                raise WriteError("unexpected native checkpoint key", where=f"{binding}.{name}")
+                            getattr(target, "weight_loader", default_weight_loader)(target, tensor)
+                        result = None
+                    if result is not None:
+                        # A writer may return a generator that performs its writes while consumed.
+                        for _name in result:
+                            pass
+                if any(stream.pipeline for stream in self.preflight.reader_state.streams):
+                    load = getattr(self.model, "load_weights", None)
+                    if not callable(load):
+                        raise WriteError("native pipeline sources require pipeline.load_weights")
+                    result = load(self.preflight.reader_state.iter_tensors(pipeline=True))
+                    if result is not None:
+                        for _name in result:
+                            pass
+            tracker.verify()
+            self._verify_bindings()
+            self.preflight.reader_state.trap.check_violations()
+            self._written = True
+        except BaseException as exc:
+            self.abort()
+            if isinstance(exc, Exception) and not isinstance(exc, WeightStackError):
+                raise WriteError(f"native model writer failed: {exc}") from exc
+            raise
+
+    def finalize(self, storage: HostStorage) -> FinalManifest:
+        """Verify live final tensors, seal storage, then enter eval without byte writes."""
+        if not self._written or self._finalized or self.model is None or storage is not self._storage:
+            raise LifecycleError("native finalization requires one successful write with the same storage")
+        try:
+            self._verify_bindings()
+            entries = []
+            live = {}
+            for binding in self.bindings.values():
+                entry, tensor = binding.entry, binding.tensor
+                tensors = tuple(
+                    {
+                        id(item): item for item in (_resolve(self.model, name) for name in (entry.name, *entry.aliases))
+                    }.values()
+                )
+                for name in (entry.name, *entry.aliases):
+                    live[name] = tensors
+                entries.append(
+                    FinalEntry(
+                        entry.name,
+                        entry.component,
+                        tuple(tensor.shape),
+                        tensor.dtype,
+                        tuple(tensor.stride()),
+                        "host" if binding.host else "device",
+                        entry.name if binding.host else None,
+                        entry.aliases,
+                        "self",
+                    )
+                )
+            manifest = FinalManifest(
+                1,
+                self.preflight.expected_manifest.digest(),
+                tuple(entries),
+                _live=MappingProxyType(live),
+            )
+            guard = _WriteCoverage(self.bindings, storage, sealed=True)
+            with torch.no_grad(), guard:
+                storage.seal(manifest)
+                self._verify_bindings()
+                self.model.eval()
+            guard.verify(complete=False)
+            self._verify_bindings()
+            self.preflight.reader_state.trap.check_violations()
+            self._finalized = True
+            return manifest
+        except BaseException as exc:
+            self.abort()
+            if isinstance(exc, Exception) and not isinstance(exc, WeightStackError):
+                raise FinalizeError(f"native finalization failed: {exc}") from exc
+            raise
+
+    def abort(self) -> None:
+        """Restore original meta/CPU bindings locally after any pre-finalization failure."""
+        if self._finalized:
+            return
+        for parameter, original in reversed(self._parameters):
+            torch.utils.swap_tensors(parameter, original)
+        for owner, key, original_parameter in reversed(self._parameter_slots):
+            owner._parameters[key] = original_parameter
+        for owner, key, original in reversed(self._buffers):
+            owner._buffers[key] = original
+        self._parameters.clear()
+        self._parameter_slots.clear()
+        self._buffers.clear()
+        self.bindings.clear()
+        self._written = False
+
+    def close(self) -> None:
+        """Release transient bindings, preserving successfully finalized model tensors."""
+        self.abort()
+        self._parameters.clear()
+        self._parameter_slots.clear()
+        self._buffers.clear()
+        self.bindings.clear()
+        self.model = None
