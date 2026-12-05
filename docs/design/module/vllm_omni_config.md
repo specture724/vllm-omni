@@ -125,6 +125,34 @@ For inherited vLLM fields, tests should separately cover constructor behavior
 and effective `EngineArgs` projection. Do not infer a stable contract from
 this placeholder page.
 
+## Diffusion policy transport
+
+Diffusion configuration carries raw `diffusion_offload_policy` mappings or JSON
+strings, optional `max_lora_rank`, `host_registration_limit_gib` (zero means
+unlimited), and the existing `pin_cpu_memory` control. CLI and deployment
+controls default to `None` so an unspecified flag preserves stage settings.
+The terminal registration limit defaults to zero and rejects negative or
+nonfinite values.
+
+The preset and custom policy are one source choice. Specifying both in one
+source raises `ConfigError`. A higher source specifying either choice clears
+both lower choices; custom policy mappings replace whole values. This applies
+to platform overlays, nested YAML `engine_args`, global and stage-specific
+Python/CLI inputs, and both stage projection paths. Unrelated nested mappings
+retain their existing recursive merge behavior.
+
+`--diffusion-max-lora-rank` uses a separate CLI ingress name and normalizes to
+`max_lora_rank` only for diffusion stages. It does not change the inherited
+vLLM AR rank default or global AR LoRA routing. Mixed pipelines can set rank
+through explicit `stage_<id>_max_lora_rank` Python kwargs or stage overrides.
+Parsed policy objects are not stored on config or included in content identity.
+
+Unified `none` and `module` remain available. Custom policies, positive unified
+registration limits, dynamic diffusion LoRA rank, and advanced presets remain
+explicitly rejected until their activation work lands. Legacy keeps its
+existing `none` compatibility and rejects the new active controls. Both pinning
+CLI flags write the existing field in either stack.
+
 ## Promotion gate
 
 - Finish or stabilize the configuration refactor and identify the canonical

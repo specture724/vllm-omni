@@ -131,13 +131,37 @@ def _as_bool(value: object) -> bool:
 
 
 def validate_weight_backend(config: object) -> str:
-    """Validate the stack, basic module preset and unsupported legacy options."""
+    """Return the selected stack after validating raw or terminal config values.
+
+    Raises ConfigError for invalid limits, same-source policy pairs, new active
+    fields under legacy, and currently unsupported unified settings.
+    """
     from vllm_omni.diffusion.weight_management.errors import ConfigError
     from vllm_omni.diffusion.weight_management.startup import WeightStack, parse_weight_stack
 
     values = config if isinstance(config, Mapping) else vars(config)
+    limit = values.get("host_registration_limit_gib", 0)
+    if limit is None:
+        limit = 0
+    if isinstance(limit, bool) or not isinstance(limit, (int, float)) or not math.isfinite(limit) or limit < 0:
+        raise ConfigError("host_registration_limit_gib must be finite and >= 0")
     stack = parse_weight_stack(values.get("weight_backend"))
     preset = values.get("diffusion_offload")
+    from vllm_omni.diffusion.weight_management.policy import merge_offload_pair
+
+    merge_offload_pair({}, values)
+    if stack is WeightStack.LEGACY:
+        for name in ("diffusion_offload_policy", "max_lora_rank"):
+            if values.get(name) is not None:
+                raise ConfigError(
+                    f"{name} requires --weight-backend unified",
+                    fix=f"pass --weight-backend unified, or remove {name}",
+                )
+        if limit > 0:
+            raise ConfigError(
+                "host_registration_limit_gib requires --weight-backend unified",
+                fix="pass --weight-backend unified, or remove host_registration_limit_gib",
+            )
     if preset is not None:
         from vllm_omni.diffusion.weight_management.policy import HostPolicy, parse_policy_choice
 
@@ -196,12 +220,41 @@ def validate_weight_backend(config: object) -> str:
     return stack.value
 
 
+def validate_diffusion_policy_options(config: object) -> None:
+    """Parse raw policy documents and reject controls awaiting unified activation.
+
+    Called after the existing legacy parser. ConfigError reports malformed
+    policies and temporarily unavailable custom policy, registration or rank
+    controls; this function never stores a parsed policy on config.
+    """
+    from vllm_omni.diffusion.weight_management.errors import ConfigError
+    from vllm_omni.diffusion.weight_management.policy import parse_policy_document
+
+    values = config if isinstance(config, Mapping) else vars(config)
+    document = values.get("diffusion_offload_policy")
+    if document is not None:
+        parse_policy_document(document)
+    unsupported = [name for name in ("diffusion_offload_policy", "max_lora_rank") if values.get(name) is not None]
+    if float(values.get("host_registration_limit_gib", 0) or 0) > 0:
+        unsupported.append("host_registration_limit_gib")
+    if values.get("weight_backend") == "unified" and unsupported:
+        raise ConfigError(
+            f"unified does not yet support {', '.join(unsupported)}",
+            fix="remove these settings until unified policy activation is available",
+        )
+
+
 def normalize_omni_diffusion_kwargs(
     raw_kwargs: Mapping[str, Any],
     *,
     apply_defaults: bool = True,
 ) -> dict[str, Any]:
-    """Normalize diffusion kwargs, deferring defaults until sources are merged."""
+    """Return normalized diffusion inputs without mutating raw_kwargs.
+
+    apply_defaults defers terminal defaults until sources are merged when false.
+    Conflicting field spellings and invalid dtype values raise ValueError or
+    TypeError before downstream configuration construction.
+    """
     config_kwargs = dict(raw_kwargs)
 
     dtype = config_kwargs.get("dtype")
@@ -212,6 +265,12 @@ def normalize_omni_diffusion_kwargs(
         config_kwargs["dtype"] = str(dtype).removeprefix("torch.")
     elif not isinstance(dtype, str):
         raise TypeError(f"Provided dtype must be a string or torch.dtype, got {type(dtype).__name__}")
+
+    rank = config_kwargs.pop("diffusion_max_lora_rank", None)
+    if rank is not None:
+        if config_kwargs.get("max_lora_rank") is not None:
+            raise ValueError("diffusion_max_lora_rank and max_lora_rank cannot both be provided to a diffusion stage")
+        config_kwargs["max_lora_rank"] = rank
 
     for legacy, canonical in (
         ("static_lora_scale", "lora_scale"),
@@ -1312,6 +1371,9 @@ class OmniDiffusionConfig:
 
     weight_backend: str = "legacy"
     diffusion_offload: str | None = None
+    diffusion_offload_policy: Mapping[str, Any] | str | None = None
+    host_registration_limit_gib: float = 0.0
+    max_lora_rank: int | None = None
     # Shard meta parameters before reading rank-local HF safetensors slices.
     hsdp_weight_load_strategy: str = "full"
 
@@ -1548,6 +1610,12 @@ class OmniDiffusionConfig:
         )
 
     def __post_init__(self):
+        """Normalize terminal settings and initialize validated runtime metadata.
+
+        Malformed or incompatible policy and legacy controls raise ConfigError
+        or ValueError before runtime initialization. Existing engine fields keep
+        their own validation, defaulting and metadata-loading behavior.
+        """
         self.weight_backend = validate_weight_backend(self)
         if self.weight_backend == "unified":
             for name in _UNIFIED_UNSUPPORTED_FLAGS:
@@ -1723,6 +1791,7 @@ class OmniDiffusionConfig:
         from vllm_omni.diffusion.weight_management.startup import is_unified
 
         offload_strategy = OffloadStrategy.NONE if is_unified(self) else materialize_legacy_offload_flags(self)
+        validate_diffusion_policy_options(self)
         # Parsed before the 'full' check, which needs the normalized value: a schedule without
         # profiles parses to None.
         self.diffusion_attention_schedule = parse_attention_schedule_config(self.diffusion_attention_schedule)

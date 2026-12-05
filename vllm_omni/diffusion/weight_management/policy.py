@@ -309,13 +309,31 @@ def parse_policy_document(value: object) -> PolicyDocument:
     return PolicyDocument(ordered, _canonical(ordered))
 
 
+def merge_offload_pair(base: Mapping[str, object], overlay: Mapping[str, object]) -> dict[str, object]:
+    """Merge sources atomically for the preset/custom pair, returning a new mapping.
+
+    Either non-None overlay choice clears both lower choices. Both inputs are
+    checked separately and raise ConfigError for a same-source pair; unrelated
+    fields keep ordinary shallow-overlay semantics. Inputs are never mutated.
+    """
+    keys = ("diffusion_offload", "diffusion_offload_policy")
+    for source in (base, overlay):
+        if all(source.get(key) is not None for key in keys):
+            raise ConfigError(
+                "--diffusion-offload and --diffusion-offload-policy are mutually exclusive within one config source",
+                fix="keep only one of them",
+            )
+    merged = dict(base)
+    if any(overlay.get(key) is not None for key in keys):
+        for key in keys:
+            merged.pop(key, None)
+    merged.update(overlay)
+    return merged
+
+
 def parse_policy_choice(preset: object, document: object, *, host: HostPolicy) -> OffloadPolicy | None:
     """Parse one source's exclusive preset/document, raising P02/P03 or document errors."""
-    if preset is not None and document is not None:
-        raise ConfigError(
-            "--diffusion-offload and --diffusion-offload-policy are mutually exclusive within one config source",
-            fix="keep only one of them",
-        )
+    merge_offload_pair({}, {"diffusion_offload": preset, "diffusion_offload_policy": document})
     if document is not None:
         parsed = parse_policy_document(document)
         return _policy(parsed.selectors, host, kind="custom")

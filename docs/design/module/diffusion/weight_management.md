@@ -1038,3 +1038,17 @@ assembly. That implementation must quarantine buffers/events/streams accessible
 to failed assembly until process exit and avoid waiting on stuck assembly during
 close. The existing ledger cleanup is not that quarantine mechanism. The public
 none/module activation boundary and legacy default remain unchanged.
+
+## Policy source boundary
+
+RFC #9878 policy configuration retains raw documents through stage and worker
+transport. `policy.merge_offload_pair` owns same-source preset/custom exclusion
+and whole-choice replacement across sources. Both stage projections reconcile
+that pair before applying runtime overrides. Registration limits and diffusion
+LoRA ranks remain separate config values and do not affect content identity.
+
+The currently active unified presets remain `none` and `module`. The additional
+policy, registration, rank and advanced-preset inputs are propagated and
+validated, but stay behind explicit availability errors until the corresponding
+activation steps land. Legacy offloading and its pinning precedence retain
+existing behavior.

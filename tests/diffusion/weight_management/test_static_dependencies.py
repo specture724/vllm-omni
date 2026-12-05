@@ -44,6 +44,10 @@ CONFIG_FIELDS = frozenset(
         "host_weight_runtime_mode",
         "host_weight_runtime_root",
         "weight_backend",
+        "diffusion_offload",
+        "diffusion_offload_policy",
+        "host_registration_limit_gib",
+        "max_lora_rank",
     }
 )
 
