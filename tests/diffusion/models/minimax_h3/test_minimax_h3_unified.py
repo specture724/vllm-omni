@@ -267,7 +267,20 @@ def test_native_qwen_builds_50_custom_layers_without_weight_reads(unified, tmp_p
 
 
 @pytest.mark.parametrize("stack,tp_size", [("unified", 1), ("legacy", 1), ("unified", 2)])
-def test_encoder_weight_structure_preserves_execution_ownership(monkeypatch, tmp_path, stack, tp_size):
+@pytest.mark.parametrize(
+    "additional_config,expected_cudnn_sdp",
+    [
+        ({}, True),
+        ({"text_encoder_cudnn_sdp": False}, False),
+        ({"text_encoder_cudnn_sdp": None}, None),
+        ({"text_encoder_cudnn_sdp": 0}, None),
+        ({"text_encoder_cudnn_sdp": "false"}, None),
+    ],
+    ids=["default", "disabled", "none", "integer", "string"],
+)
+def test_encoder_weight_structure_preserves_execution_ownership(
+    monkeypatch, tmp_path, stack, tp_size, additional_config, expected_cudnn_sdp
+):
     from tests.diffusion.weight_management.fakes import make_startup_context
     from tests.diffusion.weight_management.offload.conftest import topology
     from vllm_omni.diffusion.data import OmniDiffusionConfig
@@ -284,6 +297,8 @@ def test_encoder_weight_structure_preserves_execution_ownership(monkeypatch, tmp
             self.blocks = nn.ModuleList([nn.Linear(2, 2, bias=False)])
 
     class Encoder(nn.Module):
+        cudnn_sdp = True
+
         def __init__(self, *args, load_model, encoder_group, **kwargs):
             super().__init__()
             self.encoder_group = encoder_group
@@ -328,6 +343,7 @@ def test_encoder_weight_structure_preserves_execution_ownership(monkeypatch, tmp
         enforce_eager=True,
         cache_config={"minimax_h3_adaln_cache": False},
         weight_backend=stack,
+        additional_config=additional_config,
         parallel_config={"text_encoder_tp_size": tp_size},
     )
     owner = object()
@@ -341,7 +357,12 @@ def test_encoder_weight_structure_preserves_execution_ownership(monkeypatch, tmp
                 execution_group = SimpleNamespace(world_size=tp_size, rank_in_group=rank if rank < tp_size else -1)
             monkeypatch.setattr(h3.MiniMaxH3Pipeline, "_build_text_encoder_group", lambda *a: execution_group)
             with StructureContext() if stack == "unified" else nullcontext() as context:
+                if expected_cudnn_sdp is None:
+                    with pytest.raises(ValueError, match="text_encoder_cudnn_sdp must be a bool"):
+                        h3.MiniMaxH3Pipeline(od_config=config)
+                    return
                 pipeline = h3.MiniMaxH3Pipeline(od_config=config)
+                assert pipeline.text_encoder.cudnn_sdp is expected_cudnn_sdp
                 assert pipeline.text_encoder_group is execution_group
                 assert pipeline.text_encoder.is_loaded == ((stack == "unified" and tp_size == 1) or rank < tp_size)
                 assert (

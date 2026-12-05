@@ -168,6 +168,13 @@ parameter-free stubs outside the execution group. Text-encoder TP greater than
 one retains its original sharded profile and requires separate shared-loading
 integration.
 
+Native H3 Video and H3-Image accept the strict boolean
+`additional_config.text_encoder_cudnn_sdp`, which defaults to `true`.
+Set it to `false` to exclude cuDNN SDPA from the Qwen encoder when checking
+reproducibility across process restarts. The backend choice can change encoded
+states relative to the default. The option applies to legacy and unified
+construction; it does not change weight loading or offload policy.
+
 VAE final storage remains FP32, with the existing backend-specific video
 decoder linear FP16 rounding applied before catalog assembly. The native
 writer captures each tensor's construction dtype before those final casts:

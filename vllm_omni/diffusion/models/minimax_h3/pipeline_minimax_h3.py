@@ -1637,6 +1637,10 @@ class MiniMaxH3Pipeline(
                         "text_encoder", _resolve_minimax_h3_text_encoder_quant_config(od_config.quantization_config)
                     ),
                 )
+            cudnn_sdp = additional_config.get("text_encoder_cudnn_sdp", True)
+            if type(cudnn_sdp) is not bool:
+                raise ValueError(f"text_encoder_cudnn_sdp must be a bool, got {cudnn_sdp!r}")
+            self.text_encoder.cudnn_sdp = cudnn_sdp
             if load_encoder_weights:
                 self.weights_sources.append(
                     DiffusersPipelineLoader.ComponentSource(
