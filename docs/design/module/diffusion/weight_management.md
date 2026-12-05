@@ -423,7 +423,19 @@ The Loader receives strided canonical CPU views during writing. Seal checks
 complete writes, metadata and every live alias binding before exposing Unit
 ranges. Service never writes weights back. Close drops local references; a live
 tensor retains its mapping until its final owner releases it. Calls after close
-or from a forked child fail. Finalization replacements are unsupported in this
+or from a forked child fail. Host mappings use native Linux mapping calls without
+CPython's hidden duplicate descriptors. Their actual buffer exporters retain the
+mapping through derived tensors, and their final release unmaps only in the
+creating process. Retained writable exports still prevent writer sealing.
+
+The first manager installs Python fork hooks once. One process registry covers
+memory-file, listener, accepted-peer, waiter, received, duplicate, wakeup and
+selector descriptors. Creation, receive registration and native-owner close are
+atomic relative to fork. Socket readiness waits run outside the registry lock.
+Child cleanup closes and invalidates native owners without acquiring listener
+locks or joining vanished threads. Later cleanup cannot close a reused child
+descriptor or unmap a reused DONTFORK address. Direct forks from native extensions
+that bypass Python's hooks remain unsupported. Finalization replacements are unsupported in this
 native profile and fail in preflight before any mapping is allocated.
 
 Pure admission uses fixed election roles and the minimum collected capacity

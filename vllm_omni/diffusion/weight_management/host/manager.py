@@ -9,6 +9,7 @@ import sys
 from typing import TYPE_CHECKING
 
 from ..errors import ConfigError, LifecycleError, StackUnavailableError
+from . import forksafe
 from .admission import admit
 from .assignment import assign_collective_groups
 from .election import Election, ElectionRecord, SharePlan, elect_shared
@@ -30,6 +31,7 @@ class HostWeightManagerImpl:
 
     def __init__(self, ctx: StartupContext, *, sysapi: SysApi | None = None) -> None:
         """Keep ctx and the chosen OS boundary without sampling or acquiring resources."""
+        forksafe.install()
         self._ctx = ctx
         self._sysapi = sysapi if sysapi is not None else SysApi()
         self._layout: HostLayout | None = None
@@ -106,6 +108,7 @@ class HostWeightManagerImpl:
                 available_bytes=local.available_bytes,
                 file_count=len(layout.local_files),
                 member_pids={record.rank: record.pid for record in self._topology.records},
+                faults=self._ctx.faults,
             )
             return self._election
         has_local = bool(layout.local_files)

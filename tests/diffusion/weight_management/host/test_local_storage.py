@@ -119,7 +119,7 @@ def test_adjacent_extents_merge_without_crossing_mapping():
 def test_partial_allocation_releases_mappings_with_exception_traceback_retained(monkeypatch):
     import vllm_omni.diffusion.weight_management.host.local_storage as module
 
-    original = module.mmap.mmap
+    original = module.HostMapping
     created: list[weakref.ReferenceType[object]] = []
 
     def fail_second(*args, **kwargs):
@@ -129,7 +129,7 @@ def test_partial_allocation_releases_mappings_with_exception_traceback_retained(
         created.append(weakref.ref(base))
         return base
 
-    monkeypatch.setattr(module.mmap, "mmap", fail_second)
+    monkeypatch.setattr(module, "HostMapping", fail_second)
     plan = layout((Entry("encoder.a"), replace(Entry("encoder.b"), dtype=torch.float16, nbytes=12)))
     plan.bind_groups({})
     with pytest.raises(AllocationError) as captured:

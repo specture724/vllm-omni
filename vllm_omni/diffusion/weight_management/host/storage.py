@@ -5,9 +5,7 @@
 from __future__ import annotations
 
 import gc
-import mmap
 import os
-import socket
 import struct
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
@@ -15,6 +13,7 @@ from typing import TYPE_CHECKING, cast
 import torch
 
 from ..errors import AllocationError, FinalizeError, LifecycleError, WriteError
+from . import forksafe
 from .election import ElectionRecord, ElectionResources
 from .layout import HostLayout, LocalFileLayout
 from .local_storage import MemoryRange, mapping_views, merged_ranges, rebind_to_view, validate_final
@@ -28,7 +27,7 @@ from .protocol import (
     send_packet,
 )
 from .share import SharePlan, resolve_roles
-from .sysapi import REQUIRED_SEALS, SysApi
+from .sysapi import REQUIRED_SEALS, HostMapping, SysApi
 
 if TYPE_CHECKING:
     from ..interfaces import StartupContext, Topology
@@ -45,8 +44,8 @@ class _SharedFile:
     layout: LocalFileLayout
     writable_fd: int = -1
     readonly_fd: int = -1
-    writable: mmap.mmap | None = None
-    readonly: mmap.mmap | None = None
+    writable: HostMapping | None = None
+    readonly: HostMapping | None = None
 
 
 class CompositeHostStorage:
@@ -133,7 +132,7 @@ class CompositeHostStorage:
         assert self._set is not None and self._writer is not None and self._resources is not None
         if self._writer.writer_pid is None or self._writer.writer_stage_id is None:
             raise LifecycleError("fixed shared writer identity is missing")
-        connection = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET | socket.SOCK_CLOEXEC)
+        connection = forksafe.create_socket()
         self._resources.connection = connection
         connection.settimeout(COMPLETION_TIMEOUT_SECONDS)
         connection.connect(self._set.socket_name)
@@ -214,7 +213,7 @@ class CompositeHostStorage:
             raise ProtocolError("memory file UID/access/seals/size/CLOEXEC mismatch")
 
     @staticmethod
-    def _verify_header(file: LocalFileLayout, mapping: mmap.mmap) -> None:
+    def _verify_header(file: LocalFileLayout, mapping: HostMapping) -> None:
         """Require the exact fixed header length and canonical planned bytes."""
         if mapping[:8] != struct.pack("<Q", len(file.header)) or mapping[8 : 8 + len(file.header)] != file.header:
             del mapping
@@ -319,6 +318,8 @@ class CompositeHostStorage:
         if receiver.final_digest != digest:
             raise ProtocolError("shared final manifest digest mismatch")
         if self._role == "waiter":
+            if self._ctx.faults is not None:
+                self._ctx.faults.hit("hwm_waiter_bind", self._ctx.rank)
             received, receiver.files = receiver.files, []
             self._adopt_files(received, read_only=True)
         else:
@@ -353,6 +354,8 @@ class CompositeHostStorage:
                     for file in self._files.values():
                         assert file.readonly is not None
                         self._verify_header(file.layout, file.readonly)
+                        if self._ctx.faults is not None:
+                            self._ctx.faults.hit("hwm_seal_add_seals", self._ctx.rank)
                         self._sysapi.seal_file(file.writable_fd)
                 if self._role == "coordinator":
                     assert self._resources.listener is not None
@@ -360,7 +363,7 @@ class CompositeHostStorage:
                         digest, [(key, file.readonly_fd, file.layout.size) for key, file in self._files.items()]
                     )
                 for file in self._files.values():
-                    os.close(file.writable_fd)
+                    forksafe.close_fd(file.writable_fd)
                     file.writable_fd = -1
                 if self._role == "producer":
                     assert self._resources.connection is not None
@@ -388,6 +391,9 @@ class CompositeHostStorage:
 
     def close(self) -> None:
         """Stop protocol ownership and drop mappings locally, preserving live RO tensors."""
+        if self._pid != os.getpid():
+            self._closed = True
+            return
         if self._closed:
             return
         self._closed = True

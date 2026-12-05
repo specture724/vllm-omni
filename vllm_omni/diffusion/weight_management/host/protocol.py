@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import array
 import json
 import os
 import socket
@@ -12,6 +11,8 @@ import struct
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import cast
+
+from . import forksafe
 
 HWM_PROTOCOL_VERSION = 1
 MAX_PACKET_BYTES = 64 * 1024
@@ -58,7 +59,7 @@ def close_fds(fds: Sequence[int]) -> None:
     """Close owned descriptors, tolerating an already closed descriptor."""
     for fd in fds:
         try:
-            os.close(fd)
+            forksafe.close_fd(fd)
         except OSError:
             pass
 
@@ -145,18 +146,7 @@ def _validate_fd_count(message: Mapping[str, object], fds: Sequence[int]) -> Non
 
 def receive_packet(connection: socket.socket) -> Packet:
     """Receive CLOEXEC descriptors and close all of them on any invalid packet."""
-    received = array.array("i")
-    raw, ancillary, flags, _ = connection.recvmsg(
-        MAX_PACKET_BYTES, socket.CMSG_SPACE(MAX_PACKET_FDS * received.itemsize), socket.MSG_CMSG_CLOEXEC
-    )
-    unexpected = False
-    for level, kind, data in ancillary:
-        if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
-            received.frombytes(data[: len(data) - len(data) % received.itemsize])
-            unexpected |= len(data) % received.itemsize != 0
-        else:
-            unexpected = True
-    fds = tuple(received)
+    raw, fds, flags, unexpected = forksafe.receive_message(connection, MAX_PACKET_BYTES, MAX_PACKET_FDS)
     try:
         if not raw:
             raise ProtocolError("peer disconnected before handoff")

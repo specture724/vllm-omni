@@ -16,6 +16,7 @@ import torch
 
 from ..errors import AllocationError, FinalizeError, LifecycleError, WriteError
 from .layout import HostLayout, LocalFileLayout
+from .sysapi import HostMapping
 
 if TYPE_CHECKING:
     from ..loader import FinalManifest
@@ -54,7 +55,7 @@ class PrivateHostStorage:
         self._closed = False
         self._connected = False
         self._sealed = False
-        self._maps: list[mmap.mmap] = []
+        self._maps: list[HostMapping] = []
         self._views: dict[str, torch.Tensor] = {}
         self._ranges: dict[str, MemoryRange] = {}
         self._written: set[str] = set()
@@ -63,9 +64,8 @@ class PrivateHostStorage:
         try:
             for file in layout.local_files:
                 length = (file.size + mmap.PAGESIZE - 1) // mmap.PAGESIZE * mmap.PAGESIZE
-                base = mmap.mmap(-1, length, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+                base = HostMapping(-1, length)
                 self._maps.append(base)
-                base.madvise(mmap.MADV_DONTFORK)
                 base[:8] = struct.pack("<Q", len(file.header))
                 base[8 : 8 + len(file.header)] = file.header
                 views, ranges = mapping_views(file, base, "private")
@@ -141,7 +141,7 @@ class PrivateHostStorage:
 
 def mapping_views(
     file: LocalFileLayout,
-    mapping: mmap.mmap,
+    mapping: HostMapping,
     kind: Literal["private", "shared"],
     *,
     read_only: bool = False,
@@ -153,7 +153,7 @@ def mapping_views(
     try:
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", message="The given buffer is not writable")
-            base = torch.frombuffer(memoryview(mapping), dtype=torch.uint8)
+            base = torch.frombuffer(mapping.buffer, dtype=torch.uint8)
         address = base.data_ptr()
         length = (len(mapping) + mmap.PAGESIZE - 1) // mmap.PAGESIZE * mmap.PAGESIZE
         identity = Mapping(f"{kind}:{file.key}", address, length, kind)

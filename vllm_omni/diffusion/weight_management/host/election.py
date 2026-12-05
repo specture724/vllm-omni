@@ -15,9 +15,10 @@ import time
 from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Literal, cast
+from typing import TYPE_CHECKING, Literal, cast
 
 from ..errors import FinalizeError, LifecycleError
+from . import forksafe
 from .layout import HostDemand
 from .protocol import (
     HandoffReceiver,
@@ -34,6 +35,9 @@ from .protocol import (
 from .share import SharePlan as SharePlan
 from .share import ShareSet
 from .sysapi import F_GET_SEALS, REQUIRED_SEALS
+
+if TYPE_CHECKING:
+    from ..startup import FaultPlan
 
 logger = logging.getLogger(__name__)
 
@@ -68,7 +72,7 @@ class ElectionResources:
             self.listener.close()
             self.listener = None
         if self.connection is not None:
-            self.connection.close()
+            forksafe.close_resource(self.connection)
             self.connection = None
         if self.handoff is not None:
             self.handoff.close()
@@ -82,6 +86,7 @@ class Election:
         self, record: ElectionRecord, share_set: ShareSet | None = None, resources: ElectionResources | None = None
     ) -> None:
         """Retain the immutable admission record and optional resource owner."""
+        self._pid = os.getpid()
         self._record = record
         self.outcome = record.outcome
         self.share_set = share_set
@@ -103,7 +108,7 @@ class Election:
 
     def take_resources(self) -> ElectionResources:
         """Move resource ownership after successful allocation, exactly once."""
-        if self._closed or self._resources is None:
+        if self._pid != os.getpid() or self._closed or self._resources is None:
             raise LifecycleError("election resources already closed or transferred")
         resources = self._resources
         self._resources = None
@@ -148,8 +153,10 @@ class WriterListener:
         total_bytes: int,
         file_count: int,
         member_pids: Mapping[int, int],
+        faults: FaultPlan | None = None,
     ) -> None:
         """Take the bound socket and start the daemon that owns its socket I/O."""
+        self._faults = faults
         self._socket = bound_socket
         self._set = share_set
         self._deployment_id = deployment_id
@@ -171,12 +178,12 @@ class WriterListener:
         self._producer_files: tuple[tuple[str, int, int], ...] | None = None
         self._closed = False
         self._failure: BaseException | None = None
-        self._selector = selectors.DefaultSelector()
+        self._selector = forksafe.create_selector()
         self._clients: dict[int, _Client] = {}
-        self._wake_read, self._wake_write = socket.socketpair(
-            socket.AF_UNIX, socket.SOCK_SEQPACKET | socket.SOCK_CLOEXEC
-        )
+        wakeup = None
         try:
+            wakeup = forksafe.socket_pair()
+            self._wake_read, self._wake_write = wakeup
             for connection in (self._socket, self._wake_read, self._wake_write):
                 connection.setblocking(False)
             self._selector.register(self._socket, selectors.EVENT_READ, "listen")
@@ -184,11 +191,17 @@ class WriterListener:
             self._thread = threading.Thread(target=self._run, name="vllm-omni-hwm-listener", daemon=True)
             self._thread.start()
         except BaseException:
-            self._selector.close()
-            self._socket.close()
-            self._wake_read.close()
-            self._wake_write.close()
+            forksafe.close_resource(self._selector)
+            forksafe.close_resource(self._socket)
+            if wakeup is not None:
+                for connection in wakeup:
+                    forksafe.close_resource(connection)
             raise
+
+    def _require_live(self) -> None:
+        """Fail before acquiring any lock inherited from a vanished thread."""
+        if self._pid != os.getpid():
+            raise LifecycleError("writer listener belongs to another process")
 
     def _notify(self, command: str, value: object) -> None:
         """Enqueue a notification; a full wake socket already guarantees a wakeup."""
@@ -200,6 +213,7 @@ class WriterListener:
 
     def publish_handoff(self, final_digest: str, files: Sequence[tuple[str, int, int]]) -> None:
         """Retain sealed read-only descriptors and queue handoff without socket waits."""
+        self._require_live()
         import fcntl
 
         held: list[tuple[str, int, int]] = []
@@ -221,7 +235,7 @@ class WriterListener:
                         or fcntl.fcntl(fd, F_GET_SEALS) & seals != seals
                     ):
                         raise ProtocolError("handoff requires exact sealed read-only files")
-                    held.append((key, os.dup(fd), size))
+                    held.append((key, forksafe.duplicate_fd(fd), size))
                 packets = handoff_packets(final_digest, held)
                 self._held_fds = tuple(fd for _, fd, _ in held)
                 self._producer_files = tuple(held)
@@ -233,6 +247,7 @@ class WriterListener:
 
     def configure_producers(self, group_digest: str, files: Sequence[tuple[str, int, int]]) -> None:
         """Queue real file grants after allocation; borrowed FDs stay storage-owned."""
+        self._require_live()
         grants = {rank: grant_packets(rank, group_digest, files) for rank in self._set.members if rank != self._rank}
         with self._lock:
             if self._closed or self._failure is not None:
@@ -241,6 +256,7 @@ class WriterListener:
 
     def wait_for_quiescence(self, final_digest: str, timeout: float) -> None:
         """Bound the completion phase until every producer dropped its RW mappings."""
+        self._require_live()
         deadline = time.monotonic() + timeout
         expected = set(self._set.members) - {self._rank}
         with self._completion:
@@ -258,6 +274,7 @@ class WriterListener:
 
     def update_remaining(self, remaining_bytes: int) -> None:
         """Publish an immutable allocation-progress sample for future STATUS replies."""
+        self._require_live()
         if not 0 <= remaining_bytes <= self._total_bytes:
             raise ValueError("remaining bytes exceed storage size")
         with self._lock:
@@ -273,7 +290,7 @@ class WriterListener:
                 self._failure = ProtocolError("producer disconnected before shared seal")
                 self._completion.notify_all()
         self._selector.unregister(client.socket)
-        client.socket.close()
+        forksafe.close_resource(client.socket)
 
     def _watch(self, client: _Client) -> None:
         """Watch writability only while a peer has pending packets."""
@@ -282,7 +299,9 @@ class WriterListener:
 
     def _accept(self) -> None:
         """Accept and verify one kernel peer without waiting for HELLO."""
-        connection, _ = self._socket.accept()
+        if self._faults is not None:
+            self._faults.hit("hwm_writer_listen", self._rank)
+        connection = forksafe.accept_socket(self._socket)
         try:
             connection.setblocking(False)
             pid, _, _ = peer_credentials(connection)
@@ -290,7 +309,7 @@ class WriterListener:
             self._selector.register(connection, selectors.EVENT_READ, client)
             self._clients[connection.fileno()] = client
         except (OSError, ProtocolError):
-            connection.close()
+            forksafe.close_resource(connection)
 
     def _hello(self, client: _Client) -> None:
         """Validate identity before registering a waiter or exposing any descriptors."""
@@ -414,6 +433,8 @@ class WriterListener:
                             if events & selectors.EVENT_READ:
                                 self._hello(client)
                             if events & selectors.EVENT_WRITE and client.outgoing:
+                                if self._faults is not None and client.outgoing[0].message["type"] == "HANDOFF":
+                                    self._faults.hit("hwm_handoff_send", self._rank)
                                 send_packet(client.socket, client.outgoing[0])
                                 client.outgoing.popleft()
                                 if client.close_after_send and not client.outgoing:
@@ -452,12 +473,15 @@ class WriterListener:
                     except (OSError, ProtocolError):
                         pass
                 self._drop(client)
-            self._selector.close()
-            self._socket.close()
-            self._wake_read.close()
+            forksafe.close_resource(self._selector)
+            forksafe.close_resource(self._socket)
+            forksafe.close_resource(self._wake_read)
 
     def close(self) -> None:
         """Stop the daemon and close all retained descriptors idempotently."""
+        if self._pid != os.getpid():
+            self._closed = True
+            return
         with self._lock:
             if self._closed:
                 return
@@ -469,7 +493,7 @@ class WriterListener:
                 except OSError:
                     pass
         self._thread.join()
-        self._wake_write.close()
+        forksafe.close_resource(self._wake_write)
         close_fds(self._held_fds)
         self._held_fds = ()
 
@@ -485,7 +509,7 @@ def _connect_remote(
     file_count: int,
 ) -> tuple[ElectionResources, Mapping[str, object]]:
     """Connect to an occupied name and authenticate STATUS before adopting it."""
-    connection = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET | socket.SOCK_CLOEXEC)
+    connection = forksafe.create_socket()
     resources = ElectionResources(connection=connection)
     try:
         connection.settimeout(30)
@@ -538,6 +562,7 @@ def elect_shared(
     available_bytes: int | None,
     file_count: int,
     member_pids: Mapping[int, int],
+    faults: FaultPlan | None = None,
 ) -> Election:
     """Bind atomically as representative or adopt a credential-verified external writer."""
     record = ElectionRecord(
@@ -547,15 +572,20 @@ def elect_shared(
         return Election(record, share_set)
     for attempt in range(20):
         try:
-            bound = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET | socket.SOCK_CLOEXEC)
+            bound = forksafe.create_socket()
         except OSError as error:
             return Election(replace(record, outcome="private", reason=str(error)), share_set)
         try:
+            if faults is not None:
+                faults.hit("hwm_elect_bind", rank)
             bound.bind(share_set.socket_name)
         except OSError as error:
-            bound.close()
+            forksafe.close_resource(bound)
             if error.errno != errno.EADDRINUSE:
                 return Election(replace(record, outcome="private", reason=str(error)), share_set)
+        except BaseException:
+            forksafe.close_resource(bound)
+            raise
         else:
             try:
                 bound.listen(128)
@@ -569,10 +599,14 @@ def elect_shared(
                     total_bytes=demand.local_bytes,
                     file_count=file_count,
                     member_pids=member_pids,
+                    faults=faults,
                 )
             except OSError as error:
-                bound.close()
+                forksafe.close_resource(bound)
                 return Election(replace(record, outcome="private", reason=str(error)), share_set)
+            except BaseException:
+                forksafe.close_resource(bound)
+                raise
             return Election(
                 replace(record, outcome="writer", writer_pid=os.getpid(), writer_stage_id=stage_id),
                 share_set,

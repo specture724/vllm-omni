@@ -257,13 +257,15 @@ def test_memfd_probe_closes_exactly_owned_descriptor(host, monkeypatch, failure)
             raise OSError(errno.EINVAL, "unsupported seal")
 
     monkeypatch.setattr(os, "memfd_create", create)
+    monkeypatch.setattr(os, "set_inheritable", lambda fd, value: events.append(("inherit", fd, value)))
     monkeypatch.setattr(fcntl, "fcntl", seal)
     monkeypatch.setattr(os, "close", lambda fd: events.append(("close", fd)))
     record = manager.local_record()
     assert events[0] == ("create", "vllm-omni-hwm-probe", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
     assert events.count(("close", 123)) == (0 if failure == "create" else 1)
     if failure != "create":
-        assert events[1] == ("seal", 123, fcntl.F_ADD_SEALS, 0x000F)
+        assert events[1] == ("inherit", 123, False)
+        assert events[2] == ("seal", 123, fcntl.F_ADD_SEALS, 0x000F)
     assert (record.local_key is None) == (failure is not None)
     if failure:
         assert any("memfd" in item for item in record.unreadable)
