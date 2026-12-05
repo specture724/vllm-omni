@@ -1,0 +1,370 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from fnmatch import fnmatchcase
+from operator import attrgetter
+from typing import Literal, NoReturn
+
+import torch
+from torch import nn
+
+from vllm_omni.diffusion.models.interface import SupportsComponentDiscovery
+from vllm_omni.diffusion.weight_management.components import (
+    _CATALOGS,
+    _DECLARATIONS,
+    AdapterLocation,
+    CatalogEntry,
+    ComponentCatalog,
+    ComponentDecl,
+    FixedAdapter,
+    OverlaySlotDecl,
+    Role,
+    ShardGroupSpec,
+    TensorDecl,
+)
+from vllm_omni.diffusion.weight_management.errors import ConstructionError
+
+_FALLBACK_DIT_ATTRS = ("transformer", "transformer_2", "dit", "sr_dit", "language_model", "transformer_blocks", "model")
+_FALLBACK_ENCODER_ATTRS = (
+    "text_encoder",
+    "text_encoder_2",
+    "text_encoder_3",
+    "image_encoder",
+    "vision_encoder",
+    "mllm",
+)
+_FALLBACK_VAE_ATTRS = ("vae", "audio_vae", "sound_tokenizer")
+_IMAGE_ENCODERS = frozenset(
+    ("image_encoder", "vision_encoder", "vision_model", "gen_image_condition_refiner", "conditioning")
+)
+
+
+def _resolve(root: nn.Module, path: str) -> object:
+    try:
+        return attrgetter(path)(root) if path else root
+    except AttributeError:
+        return None
+
+
+def _infer(pipeline: nn.Module) -> tuple[ComponentDecl, ...]:
+    groups: tuple[tuple[Sequence[str], Role], ...]
+    if isinstance(pipeline, SupportsComponentDiscovery):
+        groups = (
+            (pipeline._dit_modules, "dit"),
+            (pipeline._encoder_modules, "text_encoder"),
+            (pipeline._vae_modules, "vae"),
+            (pipeline._resident_modules, "other"),
+        )
+    else:
+        groups = ((_FALLBACK_DIT_ATTRS, "dit"), (_FALLBACK_ENCODER_ATTRS, "text_encoder"), (_FALLBACK_VAE_ATTRS, "vae"))
+    declarations = []
+    for paths, default_role in groups:
+        seen: set[int] = set()
+        for path in paths:
+            module = _resolve(pipeline, path)
+            if not isinstance(module, nn.Module) or id(module) in seen:
+                continue
+            seen.add(id(module))
+            role: Role = default_role
+            if role == "text_encoder":
+                last = path.rsplit(".", 1)[-1]
+                if last in _IMAGE_ENCODERS:
+                    role = "image_encoder"
+                elif last == "vae":
+                    role = "vae"
+            declarations.append(ComponentDecl(path, role, path))
+    return tuple(declarations)
+
+
+def build_catalog(
+    pipeline: nn.Module,
+    *,
+    sources: Mapping[str, str] | None = None,
+    overlay_slots: tuple[OverlaySlotDecl, ...] = (),
+    dtype_violations: tuple[str, ...] = (),
+    adapter_formats: Mapping[str, Callable[[nn.Module], bool]] | None = None,
+) -> ComponentCatalog:
+    """Build metadata without allocating, moving, or retaining model tensors."""
+    sources = sources or {}
+    declarations = _DECLARATIONS.get(pipeline)
+    if declarations is None:
+        declarations = _infer(pipeline)
+    names: set[str] = set()
+    present: dict[str, bool] = {}
+    shard_groups: dict[str, ShardGroupSpec] = {}
+    for decl in declarations:
+        if not isinstance(decl, ComponentDecl):
+            raise ConstructionError("declarations must be ComponentDecl values")
+        if not isinstance(decl.name, str) or not decl.name or decl.name in names:
+            raise ConstructionError("component names must be nonempty and unique")
+        names.add(decl.name)
+        present[decl.name] = _validate_fields(pipeline, decl, shard_groups, adapter_formats, sources)
+    modules: dict[str, nn.Module] = {}
+    resolved: dict[str, list[str]] = {}
+    for decl in declarations:
+        paths = (decl.path,) if isinstance(decl.path, str) else decl.path
+        resolved[decl.name] = []
+        if not present[decl.name]:
+            continue
+        for path in paths:
+            root = _resolve(pipeline, path)
+            if isinstance(root, nn.Module):
+                resolved[decl.name].append(path)
+                for module_path, module in root.named_modules(prefix=path, remove_duplicate=False):
+                    modules.setdefault(module_path, module)
+    for module_path, module in pipeline.named_modules(remove_duplicate=False):
+        modules.setdefault(module_path, module)
+
+    canonical: dict[int, str] = {}
+    for path, module in modules.items():
+        canonical.setdefault(id(module), path)
+    roots = {
+        name: tuple(dict.fromkeys(canonical[id(modules[path])] for path in paths)) for name, paths in resolved.items()
+    }
+    descendants = {
+        path: {id(child) for child in modules[path].modules()} for own_roots in roots.values() for path in own_roots
+    }
+    carved = {
+        name: tuple(
+            dict.fromkeys(
+                inner
+                for other, other_roots in roots.items()
+                if other != name
+                for inner in other_roots
+                if any(outer != inner and id(modules[inner]) in descendants[outer] for outer in own_roots)
+            )
+        )
+        for name, own_roots in roots.items()
+    }
+    ownership_violations = []
+    for name, own_roots in roots.items():
+        for inner in own_roots:
+            enclosing = [
+                (other, outer)
+                for other, other_roots in roots.items()
+                if other != name
+                for outer in other_roots
+                if outer != inner and id(modules[inner]) in descendants[outer]
+            ]
+            nearest = {
+                other
+                for other, outer in enclosing
+                if not any(outer != deeper and id(modules[deeper]) in descendants[outer] for _, deeper in enclosing)
+            }
+            if len(nearest) > 1:
+                ownership_violations.append(f"nested root {inner} has multiple enclosing components: {sorted(nearest)}")
+
+    candidates = {
+        path: tuple(
+            name
+            for name, own_roots in roots.items()
+            if any(id(module) in descendants[root] for root in own_roots)
+            and not any(id(module) in descendants[inner] for inner in carved[name])
+        )
+        for path, module in modules.items()
+    }
+    module_owners = {path: owners[0] for path, owners in candidates.items() if len(owners) == 1}
+    observed: dict[int, _Tensor] = {}
+    for module_path, module in modules.items():
+        canonical_module = canonical[id(module)]
+        for name, tensor in module.named_parameters(recurse=False, remove_duplicate=False):
+            path = _join(module_path, name)
+            record = observed.setdefault(id(tensor), _Tensor(tensor, canonical_module, "parameter", [], False))
+            record.paths.append(path)
+            record.persistent = True
+        for name, tensor in module.named_buffers(recurse=False, remove_duplicate=False):
+            path = _join(module_path, name)
+            persistent = name not in module._non_persistent_buffers_set
+            record = observed.setdefault(id(tensor), _Tensor(tensor, canonical_module, "buffer", [], False))
+            record.paths.append(path)
+            record.persistent |= persistent
+
+    component_tensors: dict[str, list[TensorDecl]] = {decl.name: [] for decl in declarations}
+    for record in observed.values():
+        paths = tuple(dict.fromkeys(record.paths))
+        source = next((sources[path] for path in paths if path in sources), None)
+        if not record.persistent and source is None:
+            continue
+        owners = {owner for path in paths for owner in candidates[path.rsplit(".", 1)[0] if "." in path else ""]}
+        if len(owners) != 1:
+            reason = "missing ownership" if not owners else f"multiple ownership {sorted(owners)}"
+            ownership_violations.append(f"{reason}: {', '.join(paths)}")
+            continue
+        owner = next(iter(owners))
+        tensor = record.tensor
+        component_tensors[owner].append(
+            TensorDecl(
+                paths[0],
+                paths[1:],
+                record.module,
+                record.kind if record.persistent else "data",
+                tuple(tensor.shape),
+                tensor.dtype,
+                tuple(tensor.stride()),
+                True,
+                source,
+            )
+        )
+    entries = {
+        decl.name: CatalogEntry(
+            decl, roots[decl.name], carved[decl.name], tuple(component_tensors[decl.name]), (), False, True, (), None
+        )
+        for decl in declarations
+        if component_tensors[decl.name]
+    }
+    result = ComponentCatalog(
+        entries,
+        tuple(decl.name for decl in declarations if decl.name in entries),
+        overlay_slots=overlay_slots,
+        ownership_violations=tuple(ownership_violations),
+        dtype_violations=dtype_violations,
+        module_owners={path: owner for path, owner in module_owners.items() if owner in entries},
+    )
+    _CATALOGS[pipeline] = result
+    return result
+
+
+def _join(parent: str, name: str) -> str:
+    return f"{parent}.{name}" if parent else name
+
+
+def _contains(root: str, path: str) -> bool:
+    return not root or root == path or path.startswith(root + ".")
+
+
+@dataclass
+class _Tensor:
+    tensor: torch.Tensor
+    module: str
+    kind: Literal["parameter", "buffer"]
+    paths: list[str]
+    persistent: bool
+
+
+_ADAPTER_FORMATS = frozenset(("diffusers", "kohya", "fasth3", "vdn", "ltx_phase", "longcat_dmd"))
+_ROLES = frozenset(("dit", "text_encoder", "image_encoder", "audio_encoder", "vae", "other"))
+
+
+def _valid_path(path: object, *, wildcard: bool = False, empty: bool = False) -> bool:
+    return isinstance(path, str) and (
+        (empty and not path)
+        or bool(path)
+        and all(bool(segment) and (not wildcard or "*" not in segment or segment == "*") for segment in path.split("."))
+    )
+
+
+def _validate_fields(
+    pipeline: nn.Module,
+    decl: ComponentDecl,
+    shard_groups: dict[str, ShardGroupSpec],
+    adapter_formats: Mapping[str, Callable[[nn.Module], bool]] | None,
+    sources: Mapping[str, str],
+) -> bool:
+    def fail(what: str) -> NoReturn:
+        raise ConstructionError(what, component=decl.name)
+
+    if not isinstance(decl.role, str) or decl.role not in _ROLES:
+        fail(f"invalid component role: {decl.role!r}")
+    paths = (decl.path,) if isinstance(decl.path, str) else decl.path
+    if not isinstance(paths, tuple) or not paths or not all(_valid_path(path, empty=True) for path in paths):
+        fail("path must be a root path or a nonempty tuple of root paths")
+    roots = [_resolve(pipeline, path) for path in paths]
+    for path, root in zip(paths, roots):
+        if root is not None and not isinstance(root, nn.Module):
+            fail(f"component root {path} must resolve to nn.Module or None")
+    present = any(
+        tensor is not None and (name not in module._non_persistent_buffers_set or _join(module_path, name) in sources)
+        for path, root in zip(paths, roots)
+        if isinstance(root, nn.Module)
+        for module_path, module in root.named_modules(prefix=path, remove_duplicate=False)
+        for name, tensor in module._buffers.items()
+    ) or any(next(root.parameters(), None) is not None for root in roots if isinstance(root, nn.Module))
+    if decl.repeated_blocks is not None:
+        repeated = decl.repeated_blocks
+        if not isinstance(repeated, tuple) or not all(_valid_path(path, empty=True) for path in repeated):
+            fail("repeated_blocks must be a tuple of relative paths")
+        if any(_contains(left, right) for i, left in enumerate(repeated) for j, right in enumerate(repeated) if i != j):
+            fail("repeated_blocks paths must be nonnested and unique")
+        for path in repeated if present else ():
+            containers = [_resolve(root, path) for root in roots if isinstance(root, nn.Module)]
+            containers = [container for container in containers if container is not None]
+            if not containers or any(
+                not isinstance(container, (nn.ModuleList, nn.Sequential)) for container in containers
+            ):
+                fail(f"repeated_blocks {path} must resolve to nn.ModuleList or nn.Sequential")
+            for container in containers:
+                if isinstance(container, (nn.ModuleList, nn.Sequential)):
+                    if len({type(child) for child in container}) > 1:
+                        fail("repeated_blocks containers require equal element classes")
+    if not isinstance(decl.unit_groups, Mapping):
+        fail("unit_groups must be a mapping")
+    for name, patterns in decl.unit_groups.items():
+        if not isinstance(name, str) or not name.isidentifier():
+            fail("unit_groups names must be identifiers")
+        if not isinstance(patterns, tuple) or not all(_valid_path(pattern, wildcard=True) for pattern in patterns):
+            fail("unit_groups pattern must be a relative path with * matching one segment")
+    group = decl.shard_group
+    if group is not None:
+        if (
+            not isinstance(group, ShardGroupSpec)
+            or not isinstance(group.name, str)
+            or not group.name
+            or type(group.size) is not int
+            or type(group.rank) is not int
+            or group.size < 1
+            or not 0 <= group.rank < group.size
+        ):
+            fail("invalid shard_group size/rank")
+        previous = shard_groups.setdefault(group.name, group)
+        if previous != group:
+            fail(f"shard_group {group.name} has inconsistent size/rank")
+    if not isinstance(decl.fixed_adapters, tuple):
+        fail("fixed_adapters must be a tuple")
+    adapter_names: set[str] = set()
+    for adapter in decl.fixed_adapters:
+        if not isinstance(adapter, FixedAdapter):
+            fail("fixed_adapters must contain FixedAdapter values")
+        if not isinstance(adapter.name, str) or not adapter.name or adapter.name in adapter_names:
+            fail("fixed adapter names must be nonempty and unique")
+        adapter_names.add(adapter.name)
+        if adapter.apply not in ("fuse", "overlay"):
+            fail("fixed adapter apply must be fuse or overlay")
+        if not isinstance(adapter.source, AdapterLocation):
+            fail("fixed adapter source must be AdapterLocation")
+        formats = adapter_formats if adapter_formats is not None else _ADAPTER_FORMATS
+        if adapter.source.format not in formats:
+            fail(f"unregistered fixed adapter format {adapter.source.format}")
+        if not isinstance(adapter.targets, tuple) or not adapter.targets:
+            fail("fixed adapter targets must be a nonempty tuple")
+        for pattern in adapter.targets:
+            if not isinstance(pattern, str) or not pattern or any(not part for part in pattern.split(".")):
+                fail("invalid fixed adapter target pattern")
+            if not present:
+                continue
+            matches = [
+                module
+                for root in roots
+                if isinstance(root, nn.Module)
+                for path, module in root.named_modules()
+                if _matches(pattern, path)
+            ]
+            if not matches:
+                fail(f"fixed adapter target {pattern} matches no layer")
+            supported = adapter_formats[adapter.source.format] if adapter_formats is not None else _linear_layer
+            if any(not supported(module) for module in matches):
+                fail(f"fixed adapter target {pattern} must match a supported layer")
+    return present
+
+
+def _matches(pattern: str, path: str) -> bool:
+    parts, segments = pattern.split("."), path.split(".")
+    return len(parts) == len(segments) and all(fnmatchcase(segment, part) for part, segment in zip(parts, segments))
+
+
+def _linear_layer(module: nn.Module) -> bool:
+    from vllm.model_executor.layers.linear import LinearBase
+
+    return isinstance(module, (nn.Linear, LinearBase))
