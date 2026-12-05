@@ -68,6 +68,9 @@ class HostMapping:
                 if api.madvise(address, size, mmap.MADV_DONTFORK):
                     error = ctypes.get_errno()
                     raise OSError(error, os.strerror(error))
+                if noreserve and api.madvise(address, size, mmap.MADV_NOHUGEPAGE):
+                    error = ctypes.get_errno()
+                    raise OSError(error, os.strerror(error))
                 self._buffer = (ctypes.c_ubyte * size).from_address(address)
                 weakref.finalize(self._buffer, _unmap, self._pid, address, size)
             except BaseException:

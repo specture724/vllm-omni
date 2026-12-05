@@ -21,7 +21,7 @@ from tests.diffusion.weight_management.host.test_layout import (
     ShardUnitRequest,
     layout,
 )
-from tests.diffusion.weight_management.host.test_lifecycle_multiproc import fork_check, mapped
+from tests.diffusion.weight_management.host.test_lifecycle_multiproc import fd_links, fork_check, mapped
 from tests.diffusion.weight_management.host.test_local_storage import final_manifest
 from vllm_omni.diffusion.weight_management.errors import AllocationError, FinalizeError, LifecycleError, WriteError
 from vllm_omni.diffusion.weight_management.host import HostWeightManagerImpl
@@ -118,7 +118,7 @@ def test_noreserve_untouched_views_strides_meta_zero_extents_and_lifetime():
         i for i, line in enumerate(lines) if line.split()[0].startswith(f"{storage._identities['a'].address:x}-")
     )
     flags = next(line for line in lines[start:] if line.startswith("VmFlags:"))
-    assert "nr" in flags.split() and "dc" in flags.split()
+    assert {"nr", "dc", "nh"} <= set(flags.split())
     assert plan.sharded[0].size > 0
     tensor.fill_(17)
     storage.close()
@@ -160,6 +160,41 @@ def test_global_threshold_duplicate_notifications_partial_writes_and_seal_bytes(
     with pytest.raises(LifecycleError):
         storage.note_written("a.weight")
     storage.close()
+
+
+def test_large_thin_reservation_stays_within_physical_cold_bound():
+    """Full boundary writes stay bounded before any discarded-page readback."""
+    count = 16 * 1024**2 // (2 * PAGE)
+    entries = tuple(
+        entry(f"a.u{i:04}.{name}", size) for i in range(count) for name, size in (("a", 1), ("b", 2 * PAGE - 1))
+    )
+    units = tuple(
+        ShardUnitRequest(f"a/u{i}", "a", "sharded", (entries[2 * i].name, entries[2 * i + 1].name))
+        for i in range(count)
+    )
+    plan, storage = allocate(entries, count=2, rank=1, units=units)
+    tensors = {}
+    try:
+        demand = plan.demand()
+        bound = demand.shard_bytes + demand.cold_extra_bytes
+        assert plan.sharded[0].size == 16 * 1024**2
+        assert resident_pages(storage) == 0
+        for i in range(count):
+            name = entries[2 * i + 1].name
+            tensor = tensors[name] = storage.view(name)
+            tensor.fill_(91)
+            assert resident_pages(storage) * mmap.PAGESIZE <= bound
+            storage.note_written(name)
+            assert resident_pages(storage) * mmap.PAGESIZE <= bound
+            if i % 128 == 0:
+                assert private_bytes(storage) <= bound
+        storage._flush()
+        assert private_bytes(storage) == demand.shard_bytes
+        assert resident_pages(storage) * mmap.PAGESIZE == demand.shard_bytes
+        for tensor in tensors.values():
+            assert tensor[PAGE - 1 :].eq(91).all()
+    finally:
+        storage.close()
 
 
 @pytest.mark.parametrize("rank", [0, 1])
@@ -518,6 +553,70 @@ def test_mapping_discard_checks_kernel_errno(monkeypatch):
         with pytest.raises(OSError) as failure:
             mapping.discard(0, PAGE)
         assert failure.value.errno == 1
+    mapping.close()
+
+
+def test_nohuge_advice_failure_unmaps_before_export(monkeypatch):
+    """Rejected shard advice propagates errno without a mapping or descriptor leak."""
+    from vllm_omni.diffusion.weight_management.host.sysapi import _mapping_api
+
+    api = _mapping_api()
+    original = api.madvise
+    addresses = []
+
+    def advise(address, size, advice):
+        if advice == mmap.MADV_NOHUGEPAGE:
+            addresses.append(address)
+            ctypes.set_errno(1)
+            return -1
+        return original(address, size, advice)
+
+    before = fd_links()
+    mapping = HostMapping.__new__(HostMapping)
+    monkeypatch.setattr(api, "madvise", advise)
+    with pytest.raises(OSError) as failure:
+        mapping.__init__(-1, PAGE, noreserve=True)
+    assert failure.value.errno == 1
+    assert len(addresses) == 1 and not mapped(addresses[0])
+    assert mapping._buffer is None
+    assert fd_links() == before
+    mapping.close()
+
+
+@pytest.mark.parametrize("kind", ["local", "file", "readonly_file"])
+def test_nonshard_mapping_keeps_existing_advice(monkeypatch, kind):
+    """Ordinary private and shared mappings retain their existing THP policy."""
+    from vllm_omni.diffusion.weight_management.host.protocol import close_fds
+    from vllm_omni.diffusion.weight_management.host.sysapi import _mapping_api
+
+    api = _mapping_api()
+    original = api.madvise
+    advice = []
+
+    def advise(address, size, value):
+        advice.append(value)
+        return original(address, size, value)
+
+    monkeypatch.setattr(api, "madvise", advise)
+    fd = SysApi().create_memfd("nonshard-advice", PAGE) if kind != "local" else -1
+    try:
+        mapping = HostMapping(fd, PAGE, read_only=kind == "readonly_file")
+        mapping.close()
+        assert advice == [mmap.MADV_DONTFORK]
+    finally:
+        if fd >= 0:
+            close_fds((fd,))
+
+
+def test_zero_size_reservation_fails_without_advice_or_export(monkeypatch):
+    """A zero-length mmap still fails before any advice or buffer export."""
+    from vllm_omni.diffusion.weight_management.host.sysapi import _mapping_api
+
+    monkeypatch.setattr(_mapping_api(), "madvise", lambda *args: pytest.fail("zero mapping reached advice"))
+    mapping = HostMapping.__new__(HostMapping)
+    with pytest.raises(OSError):
+        mapping.__init__(-1, 0, noreserve=True)
+    assert mapping._buffer is None
     mapping.close()
 
 

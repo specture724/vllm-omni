@@ -425,9 +425,13 @@ these terms as described below. The thin cold bound also requires Reader orderin
 to limit incomplete boundary extents globally. Layout geometry alone does not
 establish that bound.
 
-`host/shard_storage.py` owns one anonymous `MAP_NORESERVE`, `MADV_DONTFORK`
-reservation per sharded component. Creating strided views does not touch payload
-pages. Thin wholly outside extents are meta. Intersecting extents retain full
+`host/shard_storage.py` owns one anonymous `MAP_NORESERVE`, `MADV_DONTFORK`,
+`MADV_NOHUGEPAGE` reservation per sharded component. Checked advice precedes
+buffer export; failure releases the mapping and aborts allocation. Disabling
+transparent huge pages keeps physical allocation within the base-page capacity
+terms above. Private local and shared file mappings retain their existing THP
+policy. Creating strided views does not touch payload pages. Thin wholly outside
+extents are meta. Intersecting extents retain full
 views. Full-then-trim initially exposes every tensor as a full CPU view.
 `CompositeHostStorage` owns shards alongside shared local files or private local
 fallback. A local waiter and a rank with no local content still allocate their
