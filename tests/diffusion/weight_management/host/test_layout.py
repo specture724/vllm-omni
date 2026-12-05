@@ -216,7 +216,7 @@ def test_shard_layout_page_placement_and_demand():
         ("encoder.z", 4104, ()),
     ]
     demand = result.demand()
-    assert (demand.local_bytes, demand.shard_bytes, demand.cold_extra_bytes) == (0, 8192, 50)
+    assert (demand.local_bytes, demand.shard_bytes, demand.cold_extra_bytes) == (0, 8192, 8222)
     assert demand.transient_bytes == 12
     assert demand.staging_bytes == 512 * 1024**2
     full = layout(entries, sharded_request(*(entry.name for entry in entries), cold_start="full_then_trim"))
@@ -388,7 +388,7 @@ def test_shard_units_preserve_plan_order_without_sharing_pages():
     assert [unit.unit_id for unit in component.units] == ["last-name-first", "first-name-last"]
     assert [unit.groups[0].offset for unit in component.units] == [0, 4096]
     assert component.size == result.demand().shard_bytes == 8192
-    assert result.demand().cold_extra_bytes == 20
+    assert result.demand().cold_extra_bytes == 8204
 
 
 def test_component_may_mix_local_remainder_and_sharded_blocks():

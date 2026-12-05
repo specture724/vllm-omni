@@ -92,10 +92,11 @@ class ShardHostStorage:
                                     - max(tensor.offset, group.owned_offset),
                                 )
                                 if 0 < overlap < tensor.nbytes:
+                                    intervals = _outside_pages(tensor.offset, tensor.offset + tensor.nbytes, group)
                                     self._boundaries[tensor.name] = (
                                         component.component,
-                                        tensor.nbytes - overlap,
-                                        _outside_pages(tensor.offset, tensor.offset + tensor.nbytes, group),
+                                        sum(length for _, length in intervals),
+                                        intervals,
                                     )
         except BaseException as error:
             views.clear()

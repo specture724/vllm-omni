@@ -243,7 +243,12 @@ class HostLayout:
         thin_units = [unit for component in self.sharded if component.cold_start == "thin" for unit in component.units]
         largest_unit = max((unit.layout.nbytes for unit in thin_units), default=0)
         largest_tensors = sorted(
-            (tensor.nbytes for unit in thin_units for group in unit.layout.groups for tensor in group.tensors),
+            (
+                _round_page(tensor.nbytes)
+                for unit in thin_units
+                for group in unit.layout.groups
+                for tensor in group.tensors
+            ),
             reverse=True,
         )[:2]
         cold_extra = (

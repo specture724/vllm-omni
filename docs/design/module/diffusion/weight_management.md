@@ -431,12 +431,14 @@ entries. `bind_groups()` checks actual process-group size and local rank
 against the estimates before marking the layout bound.
 
 Capacity terms include pages covering each rank's shard intervals, the largest
-padded thin Unit plus the two largest tensors across thin Units, and complete
-full-then-trim reservations. Staging reserves two 256 MiB buffers when host Units
-exist. The transient bound includes the largest host tensor. Shard storage uses
-these terms as described below. The thin cold bound also requires Reader ordering
-to limit incomplete boundary extents globally. Layout geometry alone does not
-establish that bound.
+padded thin Unit plus the two largest page-rounded tensor storage extents across
+thin Units, and complete full-then-trim reservations. Logical tensor and Unit byte
+sizes remain unchanged. Physical admission rounds each incomplete tensor's storage
+extent up to a base page. An intersecting tensor covers at least one retained page,
+so its eligible unowned pages occupy no more than that rounded extent. Staging
+reserves two 256 MiB buffers when host Units exist. The transient bound includes
+the largest host tensor. The thin cold bound also requires the two-destination
+writer limit described below. Layout geometry alone does not establish that bound.
 
 `host/shard_storage.py` owns one anonymous `MAP_NORESERVE`, `MADV_DONTFORK`,
 `MADV_NOHUGEPAGE` reservation per sharded component. Checked advice precedes
@@ -451,12 +453,17 @@ fallback. A local waiter and a rank with no local content still allocate their
 own private shards. The outer owner verifies the complete host-name union before
 sealing its shard, private local, and shared local storage in that order.
 
-Thin completion notifications accumulate out-of-owned boundary bytes once per
-canonical name. One pending list spans all thin components. At the largest padded
-thin Unit's byte threshold, the writing thread synchronously discards queued
+Thin completion notifications accumulate eligible unowned base-page bytes once
+per canonical name. Credit is the sum of the queued page interval lengths, which
+can exceed the tensor's logical out-of-owned bytes. One pending list spans all thin
+components. At the largest padded thin Unit's byte threshold, the writing thread
+synchronously discards queued
 pages covering completed extents, excluding every page containing owned bytes.
 Each dtype group occupies separate pages, so outward rounding cannot discard
-owned bytes in a neighboring group. Partial writes receive no credit.
+owned bytes in a neighboring group. Within a group, the two possible boundary
+tensors have eligible pages on opposite sides of the retained owned pages. Their
+intervals are disjoint, so canonical completion tracking prevents double credit
+without a page registry. Partial writes receive no credit.
 The native write tracker admits at most two real sharded host destinations in
 flight globally, including incomplete destinations and the next operation's
 destinations. A third raises a retained `WriteError` before executing the write
@@ -466,8 +473,9 @@ targets, and quantization device preweights do not count. Custom writers must
 finish existing partial destinations before starting a third. Unit ordering
 alone cannot enforce this contract for arbitrary interleaved partial writers.
 Together with synchronous reclamation, this bounds extra retained shard pages
-by the threshold plus two largest tensor extents; source buffers are separate
-transient demand.
+by the threshold plus two largest page-rounded tensor extents. This corrects the
+raw-byte accounting in RFC #9876 sections 4.3, 4.6, and 9.2 to satisfy its physical
+memory bound. Source buffers are separate transient demand.
 Seal flushes all eligible pages, including Loader-approved missing completions.
 The Loader remains responsible for semantic completeness. Discard failures abort
 startup. Retained pages preserve owned bytes and segment padding. Discarded

@@ -163,38 +163,84 @@ def test_global_threshold_duplicate_notifications_partial_writes_and_seal_bytes(
 
 
 def test_large_thin_reservation_stays_within_physical_cold_bound():
-    """Full boundary writes stay bounded before any discarded-page readback."""
+    """Tiny completed boundaries receive credit for every unowned page they touch."""
     count = 16 * 1024**2 // (2 * PAGE)
     entries = tuple(
-        entry(f"a.u{i:04}.{name}", size) for i in range(count) for name, size in (("a", 1), ("b", 2 * PAGE - 1))
+        entry(f"a.u{i:04}.{name}", size)
+        for i in range(count)
+        for name, size in (("a", PAGE - 1), ("b", 2), ("c", PAGE - 1))
     )
     units = tuple(
-        ShardUnitRequest(f"a/u{i}", "a", "sharded", (entries[2 * i].name, entries[2 * i + 1].name))
+        ShardUnitRequest(f"a/u{i}", "a", "sharded", tuple(e.name for e in entries[3 * i : 3 * i + 3]))
         for i in range(count)
     )
     plan, storage = allocate(entries, count=2, rank=1, units=units)
-    tensors = {}
+    tensors = {e.name: storage.view(e.name) for e in entries}
+    address = tensors[entries[1].name].data_ptr()
+    tensor = None
     try:
         demand = plan.demand()
         bound = demand.shard_bytes + demand.cold_extra_bytes
         assert plan.sharded[0].size == 16 * 1024**2
-        assert resident_pages(storage) == 0
+        assert resident_pages(storage) == private_bytes(storage) == 0
         for i in range(count):
-            name = entries[2 * i + 1].name
-            tensor = tensors[name] = storage.view(name)
-            tensor.fill_(91)
-            assert resident_pages(storage) * mmap.PAGESIZE <= bound
-            storage.note_written(name)
-            assert resident_pages(storage) * mmap.PAGESIZE <= bound
+            assert tensors[entries[3 * i].name].is_meta
+            for e in entries[3 * i + 1 : 3 * i + 3]:
+                tensor = tensors[e.name]
+                tensor.fill_(91)
+                assert resident_pages(storage) * mmap.PAGESIZE <= bound
+                storage.note_written(e.name)
+                storage.note_written(e.name)
+                assert resident_pages(storage) * mmap.PAGESIZE <= bound
             if i % 128 == 0:
                 assert private_bytes(storage) <= bound
-        storage._flush()
+        storage.seal(final_manifest(entries, tensors))
         assert private_bytes(storage) == demand.shard_bytes
         assert resident_pages(storage) * mmap.PAGESIZE == demand.shard_bytes
-        for tensor in tensors.values():
-            assert tensor[PAGE - 1 :].eq(91).all()
+        for i in range(count):
+            assert int(tensors[entries[3 * i + 1].name][1]) == 91
+            assert tensors[entries[3 * i + 2].name].eq(91).all()
     finally:
         storage.close()
+        tensors.clear()
+        tensor = None
+    assert not mapped(address)
+
+
+def test_pending_completed_page_and_two_partial_boundaries_fit_physical_admission():
+    """Incomplete boundary storage is charged in base pages rather than raw bytes."""
+    sizes = (PAGE // 2 - 1, PAGE // 2 - 1, 1, 2, PAGE // 2 - 1, PAGE // 2 - 1, 1)
+    entries = tuple(entry(f"a.u{i}.{j}", size) for i in range(3) for j, size in enumerate(sizes))
+    units = tuple(
+        ShardUnitRequest(f"a/u{i}", "a", "sharded", tuple(e.name for e in entries[7 * i : 7 * i + 7])) for i in range(3)
+    )
+    plan, storage = allocate(entries, count=2, rank=1, units=units)
+    tensors = {e.name: storage.view(e.name) for e in entries}
+    try:
+        for i in range(3):
+            for e in entries[7 * i + 4 : 7 * i + 7]:
+                tensors[e.name].fill_(37)
+                storage.note_written(e.name)
+        tensors["a.u0.3"].fill_(37)
+        storage.note_written("a.u0.3")
+        for i in (1, 2):
+            tensors[f"a.u{i}.3"][:1].fill_(37)
+        demand = plan.demand()
+        assert resident_pages(storage) * mmap.PAGESIZE == private_bytes(storage) == 6 * PAGE
+        assert private_bytes(storage) <= demand.shard_bytes + demand.cold_extra_bytes
+        assert demand.cold_extra_bytes == 4 * PAGE
+        for i in (1, 2):
+            tensors[f"a.u{i}.3"][1:].fill_(37)
+            storage.note_written(f"a.u{i}.3")
+        storage.seal(final_manifest(entries, tensors))
+        assert private_bytes(storage) == resident_pages(storage) * mmap.PAGESIZE == 3 * PAGE
+        for i in range(3):
+            assert int(tensors[f"a.u{i}.3"][1]) == 37
+            for e in entries[7 * i + 4 : 7 * i + 7]:
+                assert tensors[e.name].eq(37).all()
+    finally:
+        storage.close()
+        tensors.clear()
 
 
 @pytest.mark.parametrize("rank", [0, 1])
