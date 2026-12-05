@@ -342,6 +342,8 @@ def test_loader_close_releases_quantized_module_references(quant_loader):
 class QuantShardedPlan:
     """Declare selected final outputs through the public host-request seam."""
 
+    units: dict[str, None] = {}
+
     def __init__(self, names):
         """Retain canonical names without altering Loader's immutable preflight."""
         self.names = tuple(names)

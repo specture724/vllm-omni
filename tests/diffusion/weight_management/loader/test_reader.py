@@ -99,6 +99,134 @@ def test_explicit_multiple_files_and_ordered_sources(tmp_path):
         assert [name for name, tensor in reader.iter_tensors("part")] == ["extra", "weight"]
 
 
+@pytest.mark.parametrize("pipeline", [False, True])
+@pytest.mark.parametrize("bounded", [False, True])
+def test_bounded_units_order_all_files_and_sources_with_longest_prefixed_root(tmp_path, pipeline, bounded, monkeypatch):
+    """Ordering uses metadata across sources and preserves module/pipeline naming."""
+    weights = {
+        "raw.1.weight": torch.tensor([1.0]),
+        "raw.10.weight": torch.tensor([10.0]),
+        "raw.100.weight": torch.tensor([100.0]),
+        "raw.2.a10": torch.tensor([210.0]),
+        "raw.2.a2": torch.tensor([22.0]),
+        "unmatched": torch.tensor([-1.0]),
+    }
+    save_file(weights, tmp_path / "a.safetensors")
+    save_file({"raw.1.bias": torch.tensor([11.0])}, tmp_path / "b.safetensors")
+    save_file({"raw.10.bias": torch.tensor([110.0])}, tmp_path / "c.safetensors")
+    sources = tuple(
+        WeightSource(str(tmp_path), files=files, include=("raw.*",), strip_prefix="raw.", add_prefix="blocks.")
+        for files in (("a.safetensors", "c.safetensors"), ("b.safetensors",))
+    ) + (WeightSource(str(tmp_path), files=("a.safetensors",), include=("unmatched",)),)
+    model, catalog, declaration = prepare(tmp_path, sources, custom=True)
+    if pipeline:
+        model.weights_sources = tuple(
+            SimpleNamespace(
+                model_or_path=source.location,
+                allow_patterns_overrides=source.files,
+                subfolder=None,
+                revision=None,
+                prefix="part.",
+                weight_name_patterns=source.include,
+            )
+            for source in sources
+        )
+        roots = (("part.raw",), ("part.raw.10",), ("part.raw.1",))
+    else:
+        roots = (("part.blocks",), ("part.blocks.10",), ("part.blocks.1",))
+
+    def names(name):
+        return "part." + name.replace("blocks.", "raw.") if pipeline else name
+
+    with StructureContext() as context:
+        reader = NativeReader(context_for(tmp_path), context.trap)
+        calls = []
+        read = reader._read
+
+        def record_read(file, header, plan):
+            calls.append(header.name)
+            return read(file, header, plan)
+
+        monkeypatch.setattr(reader, "_read", record_read)
+        reader.prepare(
+            model,
+            catalog,
+            {} if pipeline else {id(model.part): declaration},
+            {"part": model.part},
+            expected_manifest(catalog),
+            unit_roots=roots if bounded else (),
+        )
+        tensors = list(reader.iter_tensors("" if pipeline else "part", pipeline=pipeline))
+        assert not calls
+        expected = (
+            [
+                "blocks.2.a2",
+                "blocks.2.a10",
+                "blocks.100.weight",
+                "blocks.10.bias",
+                "blocks.10.weight",
+                "blocks.1.bias",
+                "blocks.1.weight",
+                "unmatched",
+            ]
+            if bounded
+            else [
+                "blocks.1.weight",
+                "blocks.2.a2",
+                "blocks.2.a10",
+                "blocks.10.weight",
+                "blocks.100.weight",
+                "blocks.10.bias",
+                "blocks.1.bias",
+                "unmatched",
+            ]
+        )
+        assert [name for name, _ in tensors] == list(map(names, expected))
+        for _, tensor in tensors:
+            torch.empty(tensor.shape, device="meta", dtype=tensor.dtype).copy_(tensor)
+        assert not calls
+        for _, tensor in tensors:
+            torch.empty(tensor.shape).copy_(tensor)
+        assert calls == list(map(names, expected))
+        reader.close()
+
+
+def test_bounded_rules_order_renamed_winners_without_payload_reads(tmp_path, monkeypatch):
+    """Later sources win before rule renaming and Unit ordering of lazy values."""
+    from vllm_omni.diffusion.weight_management.loader.rules.types import Conversion, RuleTable
+
+    save_file({"old.1.weight": torch.tensor([1.0]), "old.2.weight": torch.tensor([2.0])}, tmp_path / "a.safetensors")
+    save_file({"old.1.weight": torch.tensor([11.0])}, tmp_path / "b.safetensors")
+    sources = tuple(WeightSource(str(tmp_path), files=(file,)) for file in ("a.safetensors", "b.safetensors"))
+    model, catalog, declaration = prepare(tmp_path, sources, custom=True)
+    table = RuleTable("torch.nn.Linear", 1, {}, conversions=(Conversion("rename", r"blocks.\1", src=r"old\.(.*)"),))
+    declaration = replace(declaration, rules=table)
+    with StructureContext() as context:
+        reader = NativeReader(context_for(tmp_path), context.trap)
+        reader.prepare(
+            model,
+            catalog,
+            {id(model.part): declaration},
+            {"part": model.part},
+            expected_manifest(catalog),
+            unit_roots=(("part.blocks.2",), ("part.blocks.1",)),
+        )
+        reads = []
+        read = reader._read
+
+        def record(file, header, selection):
+            reads.append(file.relative)
+            return read(file, header, selection)
+
+        monkeypatch.setattr(reader, "_read", record)
+        values = list(reader.iter_tensors("part"))
+        assert [name for name, _ in values] == ["blocks.2.weight", "blocks.1.weight"]
+        assert not reads
+        assert [tensor.item() for _, tensor in values] == [2.0, 11.0]
+        assert reads == ["a.safetensors", "b.safetensors"]
+        reader.close()
+
+
 def test_remote_resolution_keeps_pinned_revision_and_excludes_cache_path(tmp_path):
     from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
 

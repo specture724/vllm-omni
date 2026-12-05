@@ -162,7 +162,11 @@ class ShardHostStorage:
             raise WriteError("unknown shard tensor", where=tensor_key) from error
 
     def note_written(self, tensor_key: str) -> None:
-        """Credit completed boundary bytes once and reclaim synchronously at threshold."""
+        """Credit completion once and reclaim synchronously at threshold.
+
+        Native Loader write coverage limits real sharded destinations in flight
+        to two globally; arbitrary callers must enforce that bound themselves.
+        """
         self.view(tensor_key)
         if tensor_key in self._notified:
             return
@@ -171,7 +175,6 @@ class ShardHostStorage:
             component, credit, intervals = self._boundaries[tensor_key]
             self._pending_bytes += credit
             self._pending.extend((component, offset, length) for offset, length in intervals)
-            # shortcut: at most two global incomplete boundaries; enforce this with Reader Unit ordering before rollout.
             if self._pending_bytes >= self._threshold:
                 self._flush()
 

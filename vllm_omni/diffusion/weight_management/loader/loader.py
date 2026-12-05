@@ -330,6 +330,11 @@ class UnifiedLoader:
                 _modules(model),
                 manifest,
                 None if self._quantization is None else self._quantization.content_metadata(catalog),
+                unit_roots=tuple(
+                    unit.roots
+                    for unit in (() if plan is None else plan.units.values())
+                    if unit.transport.value == "allgather"
+                ),
             )
             self.context.check_violations()
             sharded_names = frozenset(

@@ -55,6 +55,8 @@ class ShardedHostRequest:
 
 
 class ShardedPlan:
+    units: dict[str, None] = {}
+
     def host_request(self) -> ShardedHostRequest:
         return ShardedHostRequest(
             units=(ShardedUnitRequest("dit", "dit", "sharded", ("part.weight", "part.qkv")),),

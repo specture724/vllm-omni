@@ -247,8 +247,17 @@ not hashed; local checkpoint immutability remains a startup assumption. The
 reader rejects a changed file stamp before materialization.
 
 `NativeReader.iter_tensors(binding, pipeline=False)` yields module-relative
-names; `pipeline=True` yields the native pipeline's prefixed stream. Lazy tensor
-views and dtype conversions retain metadata only. Meta-target copies read no
+names; `pipeline=True` yields the native pipeline's prefixed stream. For
+AllGather, Loader copies only Unit roots from `PlacementPlan.units` into Reader
+preflight. Across all files and sources of a binding, Reader assigns each
+prefixed name to the longest dot-delimited Unit root, follows planned Unit order,
+then natural key order within each Unit, and places unmatched keys last. Declared
+bindings prepend their module path for matching; pipeline names already include
+that path. Rule conversions select later-source winners before ordering final
+names. This metadata-only schedule retains lazy transforms and uses no payload
+prefetch or loading threads. Other plans preserve source/file iteration order.
+
+Lazy tensor views and dtype conversions retain metadata only. Meta-target copies read no
 payload. Other operations read individual tensors through the existing trusted
 scope, which ends before control returns to model code. Safetensors `get_slice`
 reads only values covered by the composed view, before any dtype conversions.
@@ -444,6 +453,17 @@ thin Unit's byte threshold, the writing thread synchronously discards queued
 pages covering completed extents, excluding every page containing owned bytes.
 Each dtype group occupies separate pages, so outward rounding cannot discard
 owned bytes in a neighboring group. Partial writes receive no credit.
+The native write tracker admits at most two real sharded host destinations in
+flight globally, including incomplete destinations and the next operation's
+destinations. A third raises a retained `WriteError` before executing the write
+or reading its lazy payload, even if that write would complete a whole tensor.
+This conservatively includes fully owned tensors. Meta targets, nonsharded
+targets, and quantization device preweights do not count. Custom writers must
+finish existing partial destinations before starting a third. Unit ordering
+alone cannot enforce this contract for arbitrary interleaved partial writers.
+Together with synchronous reclamation, this bounds extra retained shard pages
+by the threshold plus two largest tensor extents; source buffers are separate
+transient demand.
 Seal flushes all eligible pages, including Loader-approved missing completions.
 The Loader remains responsible for semantic completeness. Discard failures abort
 startup. Retained pages preserve owned bytes and segment padding. Discarded
@@ -465,8 +485,13 @@ readback, partial and duplicate notifications, global threshold reclamation,
 strided and empty targets, alias relayout, growth rejection, fork guards, exporter
 lifetimes, allocation cleanup, and mixed ownership through the real manager and
 election. Synthetic shard coordinates and final manifests establish the host
-backend contract. These checks do not establish bounded Reader ordering, mixed
-quantization output handling, GPU registration, AllGather execution, or H3 parity.
+backend contract. `loader/test_bounded_loading.py` additionally drives public
+Loader preflight/write/finalize with real native H3 packed QKV loaders, adversarial
+file/source and Unit order, multiple components and dtypes, exact owned bytes and
+aliases, payload-read counts, and mincore/smaps sampling before discarded-page
+readback. It also rejects a third partial or whole write before touching its
+destination. These CPU checks do not establish GPU registration, AllGather
+execution, or full H3 inference parity.
 
 The direct-worker ID path validates 32 lowercase hexadecimal characters before
 topology exchange. `StageRuntime` generates one ID per runtime lifetime and

@@ -528,6 +528,7 @@ class NativeReader:
         self._closed = False
         self.rules: dict[str, tuple[RuleTable, torch.dtype]] = {}
         self.rule_metadata: dict[str, dict[str, torch.Tensor]] = {}
+        self._unit_order: dict[str, int] = {}
         self._resolver: Any = None
 
     def _files(self, source: WeightSource | BufferSource) -> tuple[Path, tuple[Path, ...]]:
@@ -629,8 +630,15 @@ class NativeReader:
         modules: Mapping[str, nn.Module],
         manifest: ExpectedManifest,
         quantization: Mapping[str, object] | None = None,
+        *,
+        unit_roots: tuple[tuple[str, ...], ...] = (),
     ) -> Mapping[str, str]:
-        """Resolve declared and native pipeline streams, checking ordinary mappings."""
+        """Resolve headers and identities, raising PreflightError for invalid sources.
+
+        Optional Unit roots order lazy streams after source precedence and rules.
+        Roots use pipeline paths; declared stream names remain module-relative.
+        """
+        self._unit_order = {root: index for index, roots in enumerate(unit_roots) for root in roots}
         canonical: dict[int, str] = {}
         for path, module in modules.items():
             canonical.setdefault(id(module), path)
@@ -785,21 +793,45 @@ class NativeReader:
         return identities
 
     def iter_tensors(self, binding: str = "", *, pipeline: bool = False) -> Iterator[tuple[str, torch.Tensor]]:
-        """Yield lazy tensors without retaining a component's payload or open handles."""
+        """Yield lazy values in source order or bounded Unit/key order.
+
+        Bounded ordering spans files and sources using metadata only. Rules keep
+        their later-source winners before sorting converted names. Closed readers
+        raise LifecycleError.
+        """
         if self._closed:
             raise LifecycleError("native reader is closed")
-        for stream in self.streams:
-            if stream.binding != binding or stream.pipeline != pipeline:
-                continue
-            if binding in self.rules and not pipeline:
-                yield from self._rule_values(binding, self.streams).items()
-                return
-            for file in stream.files:
-                for header in file.tensors:
-                    if self._closed:
-                        raise LifecycleError("native reader is closed")
-                    meta = torch.empty(header.shape, device="meta", dtype=header.dtype)
-                    yield header.name, LazyTensor(_SlicePlan(meta, meta), partial(self._read, file, header))
+        if binding in self.rules and not pipeline:
+            values = self._rule_values(binding, self.streams)
+            names = sorted(values, key=partial(self._order_key, binding)) if self._unit_order else values.keys()
+            for name in names:
+                yield name, values[name]
+            return
+        headers: Iterator[tuple[ResolvedFile, TensorHeader]] = (
+            (file, header)
+            for stream in self.streams
+            if stream.binding == binding and stream.pipeline == pipeline
+            for file in stream.files
+            for header in file.tensors
+        )
+        if self._unit_order:
+            headers = iter(sorted(headers, key=lambda item: self._order_key(binding, item[1].name)))
+        for file, header in headers:
+            if self._closed:
+                raise LifecycleError("native reader is closed")
+            meta = torch.empty(header.shape, device="meta", dtype=header.dtype)
+            yield header.name, LazyTensor(_SlicePlan(meta, meta), partial(self._read, file, header))
+
+    def _order_key(self, binding: str, name: str) -> tuple[int, tuple[tuple[int, str | int], ...]]:
+        """Assign a prefixed name to its longest dot-delimited Unit root.
+
+        Return Unit position then natural checkpoint-name order, with unmatched
+        names after every planned Unit. An empty root matches the whole model.
+        """
+        path = f"{binding}.{name}" if binding else name
+        while path not in self._unit_order and path:
+            path = path.rpartition(".")[0]
+        return self._unit_order.get(path, len(self._unit_order)), _natural_key(name)
 
     def _rule_values(
         self, binding: str, streams: tuple[ResolvedStream, ...] | list[ResolvedStream], *, meta: bool = False
@@ -890,4 +922,5 @@ class NativeReader:
         self.streams = ()
         self.rules.clear()
         self.rule_metadata.clear()
+        self._unit_order.clear()
         self._resolver = None

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import fnmatch
 import math
+import traceback
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -28,6 +29,8 @@ from vllm_omni.diffusion.weight_management.loader.manifest import FinalEntry, Fi
 from vllm_omni.diffusion.weight_management.loader.quant import QuantizationPlan, QuantLayer
 from vllm_omni.diffusion.weight_management.loader.reader import Preflight
 from vllm_omni.diffusion.weight_management.loader.rules.types import Initializer
+
+_MAX_INFLIGHT_SHARDED_TENSORS = 2
 
 
 def _storage(tensor: torch.Tensor) -> tuple[int, int]:
@@ -82,12 +85,27 @@ class _Binding:
 class _WriteCoverage(TorchDispatchMode):
     """Observe supported native writes and reject duplicates or sealed mutations."""
 
-    def __init__(self, bindings: Mapping[str, _Binding], storage: HostStorage, *, sealed: bool = False) -> None:
-        """Index actual destination storages; retain caught violations until verification."""
+    def __init__(
+        self,
+        bindings: Mapping[str, _Binding],
+        storage: HostStorage,
+        *,
+        sealed: bool = False,
+        sharded_names: frozenset[str] = frozenset(),
+    ) -> None:
+        """Index destinations and retain violations until verification.
+
+        Planned real host shards admit at most two incomplete or in-flight
+        destinations, including fully owned tensors. Reject a third before its
+        write executes, even when that write would complete the whole tensor.
+        Meta targets and transient quantization preweights do not count.
+        """
         super().__init__()
         self.bindings = bindings
         self.storage = storage
         self.sealed = sealed
+        self._sharded_names = sharded_names
+        self._incomplete_shards: set[str] = set()
         self.violations: list[WeightStackError] = []
         self.by_storage: dict[int, list[_Binding]] = {}
         self.refresh()
@@ -160,6 +178,16 @@ class _WriteCoverage(TorchDispatchMode):
             if any(begin < old_end and old_begin < end for old_begin, old_end in binding.regions):
                 self._fail("duplicate or overlapping tensor write", binding.entry.name)
             regions.append(region)
+        inflight = self._incomplete_shards | {
+            binding.entry.name
+            for binding, _, _ in regions
+            if binding.entry.name in self._sharded_names and binding.host and not binding.tensor.is_meta
+        }
+        if len(inflight) > _MAX_INFLIGHT_SHARDED_TENSORS:
+            self._fail(
+                f"native writer supports at most {_MAX_INFLIGHT_SHARDED_TENSORS} in-flight sharded tensors",
+                ", ".join(sorted(inflight)),
+            )
         try:
             result = func(*args, **kwargs)
         except BaseException as exc:
@@ -171,6 +199,12 @@ class _WriteCoverage(TorchDispatchMode):
         for binding, begin, end in regions:
             binding.regions.append((begin, end))
             binding.written += end - begin
+            name = binding.entry.name
+            if name in inflight:
+                if binding.written < binding.elements:
+                    self._incomplete_shards.add(name)
+                else:
+                    self._incomplete_shards.discard(name)
             if binding.written == binding.elements and binding.elements and binding.host:
                 self.storage.note_written(binding.entry.name)
         return result
@@ -472,14 +506,18 @@ class NativeWriter:
             self._verify_storage_ranges()
 
     def write(self, storage: HostStorage, transaction: LoadTransaction) -> None:
-        """Stream native declarations and pipeline writers under actual write coverage."""
+        """Stream native declarations and pipeline writers under actual write coverage.
+
+        Clear unwound traceback locals before rollback so retained errors cannot
+        keep destination views alive and prevent restoring parameter bindings.
+        """
         if self._storage is not None or self.model is None:
             raise LifecycleError("native writer can write only once")
         self._storage = storage
         try:
             self._bind(transaction, storage)
             coverage = dict(self.bindings)
-            tracker = self._tracker = _WriteCoverage(coverage, storage)
+            tracker = self._tracker = _WriteCoverage(coverage, storage, sharded_names=self.preflight.sharded_names)
             self._wrap_quant_loaders(tracker, coverage)
             self._validate_quant_producers()
             with torch.no_grad(), tracker:
@@ -551,6 +589,7 @@ class NativeWriter:
             self.preflight.reader_state.trap.check_violations()
             self._written = True
         except BaseException as exc:
+            traceback.clear_frames(exc.__traceback__)
             self.abort()
             if isinstance(exc, Exception) and not isinstance(exc, WeightStackError):
                 raise WriteError(f"native model writer failed: {exc}") from exc
