@@ -10,7 +10,7 @@ outside this module."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Literal
@@ -290,3 +290,29 @@ def pipeline_of(catalog: ComponentCatalog) -> nn.Module:
         if candidate is catalog:
             return pipeline
     raise LifecycleError("catalog has no live pipeline")
+
+
+def is_unified_stack() -> bool:
+    """Read the process selector lazily for the mode-aware catalog queries."""
+    from vllm_omni.diffusion.weight_management.interfaces import WeightStack
+    from vllm_omni.diffusion.weight_management.startup import process_weight_stack
+
+    return process_weight_stack() is WeightStack.UNIFIED
+
+
+def repeated_block_paths(
+    pipeline: nn.Module, component: str, *, legacy: Callable[[], Sequence[str]]
+) -> tuple[str, ...]:
+    """Read explicit or planned paths; call the original expression only in legacy mode."""
+    if not is_unified_stack():
+        return tuple(legacy())
+    registered = catalog(pipeline)
+    entry = registered._entry(component)
+    if entry.decl.repeated_blocks is not None:
+        return entry.decl.repeated_blocks
+    if entry.hsdp_managed:
+        return ()
+    try:
+        return registered.discovered_blocks[component]
+    except KeyError as exc:
+        raise LifecycleError("repeated blocks have not been planned", component=component) from exc

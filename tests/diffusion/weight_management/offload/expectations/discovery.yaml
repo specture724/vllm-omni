@@ -1,0 +1,402 @@
+# Registry construction status from loader/structure_matrix.json.
+# H3 component tests do not claim full native registry pipeline construction.
+ABotWorldCausalPipeline:
+  construction_status: failed
+  construction_failure: construction
+  discovery_status: not_inspected
+Alpamayo2SuperPipeline:
+  construction_status: failed
+  construction_failure: incomplete
+  discovery_status: not_inspected
+AnimaPipeline:
+  construction_status: failed
+  construction_failure: empty_structure
+  discovery_status: not_inspected
+AuKPipeline:
+  construction_status: failed
+  construction_failure: construction
+  discovery_status: not_inspected
+BagelPipeline:
+  construction_status: failed
+  construction_failure: construction
+  discovery_status: not_inspected
+BooguImagePipeline:
+  construction_status: failed
+  construction_failure: missing_rule
+  discovery_status: not_inspected
+BooguImageTurboPipeline:
+  construction_status: failed
+  construction_failure: missing_rule
+  discovery_status: not_inspected
+CausVidWanPipeline:
+  construction_status: failed
+  construction_failure: construction
+  discovery_status: not_inspected
+Cosmos3MultiviewPipeline:
+  construction_status: failed
+  construction_failure: missing_resource
+  discovery_status: not_inspected
+Cosmos3NanoSimBimanualPipeline:
+  construction_status: failed
+  construction_failure: missing_resource
+  discovery_status: not_inspected
+Cosmos3OmniDiffusersPipeline:
+  construction_status: failed
+  construction_failure: read_trap
+  discovery_status: not_inspected
+Cosmos3OmniPipeline:
+  construction_status: failed
+  construction_failure: read_trap
+  discovery_status: not_inspected
+DepthAnything3Pipeline:
+  construction_status: failed
+  construction_failure: construction
+  discovery_status: not_inspected
+DiffusersAdapterPipeline:
+  construction_status: failed
+  construction_failure: unavailable_stage
+  discovery_status: not_inspected
+DreamZeroPipeline:
+  construction_status: failed
+  construction_failure: construction
+  discovery_status: not_inspected
+ErnieImagePipeline:
+  construction_status: failed
+  construction_failure: read_trap
+  discovery_status: not_inspected
+Flux2KleinPipeline:
+  construction_status: failed
+  construction_failure: missing_rule
+  discovery_status: not_inspected
+Flux2Pipeline:
+  construction_status: failed
+  construction_failure: missing_resource
+  discovery_status: not_inspected
+Flux3Pipeline:
+  construction_status: failed
+  construction_failure: missing_resource
+  discovery_status: not_inspected
+FluxDMD2Pipeline:
+  construction_status: failed
+  construction_failure: missing_resource
+  discovery_status: not_inspected
+FluxKontextPipeline:
+  construction_status: failed
+  construction_failure: missing_resource
+  discovery_status: not_inspected
+FluxPipeline:
+  construction_status: failed
+  construction_failure: missing_resource
+  discovery_status: not_inspected
+GlmImagePipeline:
+  construction_status: failed
+  construction_failure: read_trap
+  discovery_status: not_inspected
+Gr00tN1d7Pipeline:
+  construction_status: failed
+  construction_failure: read_trap
+  discovery_status: not_inspected
+HeliosPipeline:
+  construction_status: failed
+  construction_failure: read_trap
+  discovery_status: not_inspected
+HeliosPyramidPipeline:
+  construction_status: failed
+  construction_failure: read_trap
+  discovery_status: not_inspected
+HiDreamO1ImagePipeline:
+  construction_status: failed
+  construction_failure: construction
+  discovery_status: not_inspected
+HunyuanImage3ForCausalMM:
+  construction_status: failed
+  construction_failure: construction
+  discovery_status: not_inspected
+HunyuanVideo15ImageToVideoPipeline:
+  construction_status: failed
+  construction_failure: missing_rule
+  discovery_status: not_inspected
+HunyuanVideo15Pipeline:
+  construction_status: failed
+  construction_failure: missing_rule
+  discovery_status: not_inspected
+HyNomasModularPipeline:
+  construction_status: failed
+  construction_failure: construction
+  discovery_status: not_inspected
+HyNomasPipeline:
+  construction_status: failed
+  construction_failure: construction
+  discovery_status: not_inspected
+InternVLAA1Pipeline:
+  construction_status: failed
+  construction_failure: construction
+  discovery_status: not_inspected
+Kandinsky6TI2VAPipeline:
+  construction_status: failed
+  construction_failure: missing_resource
+  discovery_status: not_inspected
+Krea2Pipeline:
+  construction_status: failed
+  construction_failure: missing_resource
+  discovery_status: not_inspected
+LTX2DistilledOneStagePipeline:
+  construction_status: failed
+  construction_failure: missing_rule
+  discovery_status: not_inspected
+LTX2DistilledPipeline:
+  construction_status: failed
+  construction_failure: missing_rule
+  discovery_status: not_inspected
+LTX2DistilledTwoStagePipeline:
+  construction_status: failed
+  construction_failure: missing_rule
+  discovery_status: not_inspected
+LTX2I2VDMD2Pipeline:
+  construction_status: failed
+  construction_failure: missing_rule
+  discovery_status: not_inspected
+LTX2Pipeline:
+  construction_status: failed
+  construction_failure: missing_rule
+  discovery_status: not_inspected
+LTX2T2VDMD2Pipeline:
+  construction_status: failed
+  construction_failure: missing_rule
+  discovery_status: not_inspected
+LTX2TextToAudioPipeline:
+  construction_status: failed
+  construction_failure: missing_rule
+  discovery_status: not_inspected
+LTX2TwoStagePipeline:
+  construction_status: failed
+  construction_failure: missing_rule
+  discovery_status: not_inspected
+LancePipeline:
+  construction_status: failed
+  construction_failure: construction
+  discovery_status: not_inspected
+LingBotVideoPipeline:
+  construction_status: failed
+  construction_failure: read_trap
+  discovery_status: not_inspected
+LingBotWorldCausalDMDPipeline:
+  construction_status: failed
+  construction_failure: missing_rule
+  discovery_status: not_inspected
+LongCatImageEditPipeline:
+  construction_status: failed
+  construction_failure: missing_rule
+  discovery_status: not_inspected
+LongCatImagePipeline:
+  construction_status: failed
+  construction_failure: missing_rule
+  discovery_status: not_inspected
+LongCatVideoAvatarPipeline:
+  construction_status: failed
+  construction_failure: construction
+  discovery_status: not_inspected
+MOSSImagePipeline:
+  construction_status: failed
+  construction_failure: missing_rule
+  discovery_status: not_inspected
+Magi2Pipeline:
+  construction_status: failed
+  construction_failure: construction
+  discovery_status: not_inspected
+MammothModa2DiTPipeline:
+  construction_status: failed
+  construction_failure: construction
+  discovery_status: not_inspected
+MingImageDiffusionPipeline:
+  construction_status: failed
+  construction_failure: construction
+  discovery_status: not_inspected
+MingImageLayeredDiffusionPipeline:
+  construction_status: failed
+  construction_failure: construction
+  discovery_status: not_inspected
+MingImagePipeline:
+  construction_status: failed
+  construction_failure: construction
+  discovery_status: not_inspected
+MiniMaxH3DecoderPipeline:
+  construction_status: failed
+  construction_failure: construction
+  discovery_status: h3_components_tested
+MiniMaxH3ImagePipeline:
+  construction_status: failed
+  construction_failure: construction
+  discovery_status: native_model_unsupported
+MiniMaxH3ModularPipeline:
+  construction_status: failed
+  construction_failure: construction
+  discovery_status: not_inspected
+MiniMaxH3Pipeline:
+  construction_status: failed
+  construction_failure: construction
+  discovery_status: h3_components_tested
+Motubrain2Pipeline:
+  construction_status: failed
+  construction_failure: construction
+  discovery_status: not_inspected
+NextStep11Pipeline:
+  construction_status: failed
+  construction_failure: construction
+  discovery_status: not_inspected
+OmniGen2Pipeline:
+  construction_status: failed
+  construction_failure: missing_rule
+  discovery_status: not_inspected
+OmniVoice:
+  construction_status: failed
+  construction_failure: construction
+  discovery_status: not_inspected
+OmniVoicePipeline:
+  construction_status: failed
+  construction_failure: construction
+  discovery_status: not_inspected
+OvisImagePipeline:
+  construction_status: failed
+  construction_failure: missing_resource
+  discovery_status: not_inspected
+PAN2ModularPipeline:
+  construction_status: failed
+  construction_failure: missing_rule
+  discovery_status: not_inspected
+PhysisH3Pipeline:
+  construction_status: failed
+  construction_failure: construction
+  discovery_status: not_inspected
+PhysisLTXPipeline:
+  construction_status: failed
+  construction_failure: construction
+  discovery_status: not_inspected
+PhysisWanPipeline:
+  construction_status: failed
+  construction_failure: construction
+  discovery_status: not_inspected
+Pi05Pipeline:
+  construction_status: failed
+  construction_failure: construction
+  discovery_status: not_inspected
+Pi0Pipeline:
+  construction_status: failed
+  construction_failure: construction
+  discovery_status: not_inspected
+Praxis1Pipeline:
+  construction_status: failed
+  construction_failure: missing_resource
+  discovery_status: not_inspected
+QwenImage21Pipeline:
+  construction_status: failed
+  construction_failure: missing_rule
+  discovery_status: not_inspected
+QwenImageDMD2Pipeline:
+  construction_status: failed
+  construction_failure: missing_rule
+  discovery_status: not_inspected
+QwenImageEditPipeline:
+  construction_status: failed
+  construction_failure: missing_rule
+  discovery_status: not_inspected
+QwenImageEditPlusPipeline:
+  construction_status: failed
+  construction_failure: missing_rule
+  discovery_status: not_inspected
+QwenImageLayeredPipeline:
+  construction_status: failed
+  construction_failure: missing_rule
+  discovery_status: not_inspected
+QwenImagePipeline:
+  construction_status: failed
+  construction_failure: missing_rule
+  discovery_status: not_inspected
+Sam3DBodyPipeline:
+  construction_status: failed
+  construction_failure: missing_resource
+  discovery_status: not_inspected
+Sam3Model:
+  construction_status: failed
+  construction_failure: missing_resource
+  discovery_status: not_inspected
+Sam3VideoModel:
+  construction_status: failed
+  construction_failure: missing_resource
+  discovery_status: not_inspected
+SanaImageToVideoPipeline:
+  construction_status: failed
+  construction_failure: missing_rule
+  discovery_status: not_inspected
+SanaVideoPipeline:
+  construction_status: failed
+  construction_failure: missing_rule
+  discovery_status: not_inspected
+SanaWmPipeline:
+  construction_status: failed
+  construction_failure: construction
+  discovery_status: not_inspected
+SeedVR2Pipeline:
+  construction_status: failed
+  construction_failure: construction
+  discovery_status: not_inspected
+SenseNovaU1Pipeline:
+  construction_status: failed
+  construction_failure: construction
+  discovery_status: not_inspected
+StableAudio3Pipeline:
+  construction_status: failed
+  construction_failure: missing_resource
+  discovery_status: not_inspected
+StableAudioPipeline:
+  construction_status: failed
+  construction_failure: missing_resource
+  discovery_status: not_inspected
+StableDiffusion3Pipeline:
+  construction_status: failed
+  construction_failure: missing_resource
+  discovery_status: not_inspected
+StableDiffusionXLPipeline:
+  construction_status: failed
+  construction_failure: missing_rule
+  discovery_status: not_inspected
+TaoMateH3Pipeline:
+  construction_status: failed
+  construction_failure: construction
+  discovery_status: not_inspected
+VideoDepthAnythingPipeline:
+  construction_status: success
+  construction_failure: null
+  discovery_status: not_inspected
+WanDMDPipeline:
+  construction_status: failed
+  construction_failure: missing_rule
+  discovery_status: not_inspected
+WanI2VDMD2Pipeline:
+  construction_status: failed
+  construction_failure: missing_rule
+  discovery_status: not_inspected
+WanImageToVideoPipeline:
+  construction_status: failed
+  construction_failure: missing_rule
+  discovery_status: not_inspected
+WanPipeline:
+  construction_status: failed
+  construction_failure: missing_rule
+  discovery_status: not_inspected
+WanS2VPipeline:
+  construction_status: failed
+  construction_failure: read_trap
+  discovery_status: not_inspected
+WanT2VDMD2Pipeline:
+  construction_status: failed
+  construction_failure: missing_rule
+  discovery_status: not_inspected
+WanVACEPipeline:
+  construction_status: failed
+  construction_failure: missing_rule
+  discovery_status: not_inspected
+ZImagePipeline:
+  construction_status: failed
+  construction_failure: construction
+  discovery_status: not_inspected

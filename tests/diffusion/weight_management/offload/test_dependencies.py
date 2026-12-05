@@ -49,7 +49,7 @@ from pathlib import Path
 from types import SimpleNamespace
 import torch
 from torch import nn
-from vllm_omni.diffusion.weight_management.components import ComponentCatalog, CatalogEntry, ComponentDecl, TensorDecl
+from vllm_omni.diffusion.weight_management.components import ComponentCatalog, CatalogEntry, ComponentDecl, TensorDecl, _CATALOGS
 from vllm_omni.diffusion.weight_management.interfaces import ParallelCoordinate, RankCoordinates, Topology
 from tests.diffusion.weight_management.fakes import make_startup_context
 baseline = set(sys.modules)
@@ -64,7 +64,8 @@ runtime.current_omni_platform = platform
 model = nn.Linear(2, 2, bias=False)
 decl = TensorDecl("weight", (), "", "parameter", (2, 2), torch.float32, (2, 1), True, None)
 entry = CatalogEntry(ComponentDecl("dit", "dit", ""), ("",), (), (decl,), (), False, True, (), None)
-catalog = ComponentCatalog({"dit": entry}, ("dit",))
+catalog = ComponentCatalog({"dit": entry}, ("dit",), module_owners={"": "dit"})
+_CATALOGS[model] = catalog
 one = ParallelCoordinate(1, 0)
 coordinate = RankCoordinates(one, one, one, one, one, one, one, None, None)
 topology = Topology("0"*32, False, 0, 1, (), (coordinate,))

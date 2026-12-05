@@ -6,15 +6,16 @@ from dataclasses import FrozenInstanceError, replace
 
 import pytest
 import torch
+from torch import nn
 
 from tests.diffusion.weight_management.fakes import make_startup_context
-from tests.diffusion.weight_management.offload.conftest import topology
+from tests.diffusion.weight_management.offload.conftest import registered_catalog, topology
 from vllm_omni.diffusion.weight_management.components import (
     CatalogEntry,
-    ComponentCatalog,
     ComponentDecl,
     TensorDecl,
     TransientNeed,
+    declare_components,
 )
 from vllm_omni.diffusion.weight_management.errors import LifecycleError, PlanningError
 from vllm_omni.diffusion.weight_management.offload.plan import Transport, Trigger, UnitKind
@@ -38,9 +39,26 @@ def component(name, role, *, count=3, aliases=(), kind="parameter", dtype=torch.
     return CatalogEntry(ComponentDecl(name, role, name), (name,), (), (tensor,), (), False, True, (), None)
 
 
-def catalog(*entries):
-    """Preserve caller declaration order independently of name-sorted lookup."""
-    return ComponentCatalog({entry.decl.name: entry for entry in entries}, tuple(entry.decl.name for entry in entries))
+_PIPELINES: list[nn.Module] = []
+
+
+@pytest.fixture(autouse=True)
+def retain_registered_pipelines():
+    """Keep each startup pipeline live through its test without changing weak lookup."""
+    yield
+    _PIPELINES.clear()
+
+
+def catalog(*entries, **facts):
+    """Pair final metadata with fresh registered tensor-bearing component roots."""
+    model = nn.Module()
+    for entry in entries:
+        child = nn.Module()
+        child.weight = nn.Parameter(torch.empty(1, device="meta"))
+        setattr(model, entry.decl.name, child)
+    declare_components(model, tuple(entry.decl for entry in entries))
+    _PIPELINES.append(model)
+    return registered_catalog(model, {entry.decl.name: entry for entry in entries}, **facts)
 
 
 @pytest.fixture
@@ -155,12 +173,9 @@ def test_dtype_layout_data_residency_and_transients(offloader, module_policy):
     buffer = replace(weight, name="dit.buffer", kind="buffer", shape=(), stride=(), dtype=torch.float32)
     overlay = replace(weight, name="dit.overlay", kind="fixed_overlay", shape=(2,), stride=(1,))
     data = replace(weight, name="dit.data", kind="data", shape=(7,), stride=(1,), source="sidecar")
-    entries = ComponentCatalog(
-        {
-            "dit": replace(base, tensors=(data, weight, buffer, overlay), shapes_final=False),
-            "text": component("text", "text_encoder"),
-        },
-        ("dit", "text"),
+    entries = catalog(
+        replace(base, tensors=(data, weight, buffer, overlay), shapes_final=False),
+        component("text", "text_encoder"),
         write_transient=TransientNeed(11, 17),
     )
     plan = offloader.plan(entries, topology(), module_policy)
@@ -174,7 +189,7 @@ def test_dtype_layout_data_residency_and_transients(offloader, module_policy):
 
 
 def test_planning_is_pure_and_selection_receives_declaration_order(offloader, module_policy, monkeypatch):
-    """Planning uses catalog metadata, with no telemetry, tensor allocation or discovery."""
+    """Planning uses catalog metadata, with no telemetry, tensor allocation or payload reads."""
     entries = catalog(component("z_text", "text_encoder"), component("a_dit", "dit"))
     calls = []
 
@@ -190,12 +205,12 @@ def test_planning_is_pure_and_selection_receives_declaration_order(offloader, mo
     monkeypatch.setattr(torch, "empty", forbidden)
     monkeypatch.setattr(torch, "zeros", forbidden)
     monkeypatch.setattr(transaction.current_omni_platform, "get_free_memory", forbidden)
-    monkeypatch.setattr(entries, "set_discovered_blocks", forbidden)
     planner = UnifiedOffloader(offloader.ctx, select=select)
     plan = planner.plan(entries, topology(), module_policy)
     assert calls == [(["z_text", "a_dit"], "MiniMaxH3Pipeline")]
     assert tuple(plan.units) == ("z_text/module", "a_dit/module")
-    assert not entries.discovered_blocks and not offloader.ctx.memory_pools.events
+    assert dict(entries.discovered_blocks) == {"z_text": (), "a_dit": ()}
+    assert not offloader.ctx.memory_pools.events
 
 
 def test_unmatched_keys_are_deferred_and_invalid_settings_fail(offloader, module_policy):
@@ -220,7 +235,7 @@ def test_cross_component_aliases_rejected_when_offloaded(offloader, module_polic
     entries = catalog(component("dit", "dit", aliases=("text.weight",)), component("text", "text_encoder"))
     with pytest.raises(PlanningError, match="dit.*text|text.*dit"):
         offloader.plan(entries, topology(), module_policy)
-    resident = offloader.plan(entries, topology(), None)
+    resident = offloader.plan(catalog(*entries.entries.values()), topology(), None)
     assert not resident.units
 
 

@@ -15,6 +15,7 @@ from torch import nn
 from vllm_omni.diffusion.weight_management.components import ComponentCatalog, TensorDecl
 from vllm_omni.diffusion.weight_management.errors import PlanningError, StackUnavailableError
 from vllm_omni.diffusion.weight_management.interfaces import HostStorage, OffloadRuntime, StartupContext, Topology
+from vllm_omni.diffusion.weight_management.offload.discovery import discover_blocks
 from vllm_omni.diffusion.weight_management.offload.plan import (
     ComponentPlacement,
     DeviceDemand,
@@ -84,7 +85,7 @@ class UnifiedOffloader:
         self._select = select
 
     def plan(self, catalog: ComponentCatalog, topology: Topology, policy: OffloadPolicy | None) -> PlacementPlan:
-        """Partition module Units without discovery, telemetry or tensor allocation."""
+        """Discover topology and partition module Units without telemetry or tensor allocation."""
         catalog.require_complete()
         refs = [
             ComponentRef(name, catalog.entries[name].decl.role, catalog.entries[name].hsdp_managed)
@@ -98,6 +99,7 @@ class UnifiedOffloader:
             )
             selected = {item.name: item for item in selection.selected}
             unmatched = frozenset(selection.unmatched)
+        discovered = discover_blocks(catalog)
         units = {}
         yielders = {}
         for name in selected:
@@ -152,7 +154,7 @@ class UnifiedOffloader:
                 None,
                 None,
                 not entry.hsdp_managed and unit is None,
-                (),
+                discovered[name],
             )
             for tensor in entry.tensors:
                 tensors[tensor.name] = tensor

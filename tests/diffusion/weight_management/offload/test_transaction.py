@@ -9,8 +9,15 @@ from dataclasses import replace
 import pytest
 import torch
 
-from tests.diffusion.weight_management.offload.conftest import StackFactory, commit, manifest_for, prepare, topology
-from vllm_omni.diffusion.weight_management.components import ComponentCatalog, OverlaySlotDecl
+from tests.diffusion.weight_management.offload.conftest import (
+    StackFactory,
+    commit,
+    manifest_for,
+    prepare,
+    registered_catalog,
+    topology,
+)
+from vllm_omni.diffusion.weight_management.components import OverlaySlotDecl
 from vllm_omni.diffusion.weight_management.errors import (
     CommitError,
     DeviceCapacityError,
@@ -83,8 +90,8 @@ def test_telemetry_failure_preserves_caller_storage(resident):
 
 def test_zeroed_overlay_slots_bind_once_and_survive_runtime_close(resident):
     r = resident
-    r.catalog = ComponentCatalog(
-        r.catalog.entries, ("body",), overlay_slots=(OverlaySlotDecl("slot", "body.0", (2, 3), torch.float32),)
+    r.catalog = registered_catalog(
+        r.model, r.catalog.entries, ("body",), overlay_slots=(OverlaySlotDecl("slot", "body.0", (2, 3), torch.float32),)
     )
     r.plan = r.offloader.plan(r.catalog, topology(), None)
     runtime = commit(r)
@@ -99,7 +106,7 @@ def test_zeroed_overlay_slots_bind_once_and_survive_runtime_close(resident):
 def test_slot_allocation_failure_drops_partial_allocations(resident, monkeypatch):
     r = resident
     slots = tuple(OverlaySlotDecl(f"slot{i}", "body.0", (2, 3), torch.float32) for i in range(2))
-    r.catalog = ComponentCatalog(r.catalog.entries, ("body",), overlay_slots=slots)
+    r.catalog = registered_catalog(r.model, r.catalog.entries, ("body",), overlay_slots=slots)
     r.plan = r.offloader.plan(r.catalog, topology(), None)
     original = torch.zeros
     refs: list[weakref.ReferenceType[torch.Tensor]] = []
@@ -181,8 +188,8 @@ def test_slot_fault_runs_before_allocation_and_leaves_storage_with_caller(reside
     r = resident
     r.ctx = replace(r.ctx, faults=FaultPlan.parse("offload_prepare_slots"))
     r.offloader.ctx = r.ctx
-    r.catalog = ComponentCatalog(
-        r.catalog.entries, ("body",), overlay_slots=(OverlaySlotDecl("slot", "body.0", (1,), torch.float32),)
+    r.catalog = registered_catalog(
+        r.model, r.catalog.entries, ("body",), overlay_slots=(OverlaySlotDecl("slot", "body.0", (1,), torch.float32),)
     )
     r.plan = r.offloader.plan(r.catalog, topology(), None)
 
@@ -261,7 +268,7 @@ def test_declared_replacement_validates_live_final_layout(resident):
     r = resident
     entry = r.catalog.entries["body"]
     name = entry.tensors[0].name
-    r.catalog = ComponentCatalog({"body": replace(entry, finalize_replaced=(name,))}, ("body",))
+    r.catalog = registered_catalog(r.model, {"body": replace(entry, finalize_replaced=(name,))}, ("body",))
     r.plan = r.offloader.plan(r.catalog, topology(), None)
     tx = prepare(r)
     r.model.body[0].weight = torch.nn.Parameter(torch.ones(4, 3))
@@ -379,8 +386,8 @@ def test_all_admission_terms_are_counted_before_allocating(resident):
 
 def test_last_invalid_manifest_entry_prevents_slot_publication(resident):
     r = resident
-    r.catalog = ComponentCatalog(
-        r.catalog.entries, ("body",), overlay_slots=(OverlaySlotDecl("slot", "body.0", (1,), torch.float32),)
+    r.catalog = registered_catalog(
+        r.model, r.catalog.entries, ("body",), overlay_slots=(OverlaySlotDecl("slot", "body.0", (1,), torch.float32),)
     )
     r.plan = r.offloader.plan(r.catalog, topology(), None)
     tx = prepare(r)
@@ -442,8 +449,8 @@ def test_sleep_cache_failure_keeps_runtime_awake_and_close_aggregates(resident, 
 @pytest.mark.parametrize(
     "fault", [None, "prepare", "point2_ready", "write", "commit", "offload_commit_hooks", "point3_commit"]
 )
-def test_real_offloader_startup_handoff_and_fault_cleanup(resident, fault):
-    r = resident
+def test_real_offloader_startup_handoff_and_fault_cleanup(resident_inputs, fault):
+    r = resident_inputs
     if fault is not None:
         r.ctx = replace(r.ctx, faults=FaultPlan.parse(fault))
         r.offloader.ctx = r.ctx

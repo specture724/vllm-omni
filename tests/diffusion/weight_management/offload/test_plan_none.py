@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Resident plans preserve catalog ownership without discovery or allocation."""
+"""Resident plans preserve ownership and record topology without allocation."""
 
 from dataclasses import FrozenInstanceError, replace
 from multiprocessing.reduction import ForkingPickler
@@ -8,7 +8,7 @@ from multiprocessing.reduction import ForkingPickler
 import pytest
 import torch
 
-from tests.diffusion.weight_management.offload.conftest import topology
+from tests.diffusion.weight_management.offload.conftest import registered_catalog, topology
 from vllm_omni.diffusion.weight_management.components import ComponentCatalog, OverlaySlotDecl, TransientNeed
 from vllm_omni.diffusion.weight_management.errors import LifecycleError, PlanningError, StackUnavailableError
 from vllm_omni.diffusion.weight_management.group import Point1Payload
@@ -23,14 +23,13 @@ def test_none_is_pure_empty_plan_with_immutable_alias_placements(resident, monke
     r = resident
     entry = r.catalog.entries["body"]
     tensor = replace(entry.tensors[0], aliases=("another.weight",))
-    catalog = ComponentCatalog({"body": replace(entry, tensors=(tensor,))}, ("body",))
+    catalog = registered_catalog(r.model, {"body": replace(entry, tensors=(tensor,))})
 
     def forbidden(*args, **kwargs):
-        pytest.fail("planning allocated, queried telemetry, or discovered blocks")
+        pytest.fail("planning allocated, queried telemetry, or read tensor payloads")
 
     monkeypatch.setattr(r.platform, "empty_cache", forbidden)
     monkeypatch.setattr(r.platform, "get_free_memory", forbidden)
-    monkeypatch.setattr(catalog, "set_discovered_blocks", forbidden)
     monkeypatch.setattr(torch, "empty", forbidden)
     plan = r.offloader.plan(catalog, topology(), None)
     assert plan.placement(tensor.name) is plan.placement("another.weight")
@@ -71,7 +70,8 @@ def test_spans_aliases_hsdp_overlays_and_transients(resident):
         hsdp_managed=True,
         tensors=(replace(tensor, name="sharded", shape=(8,), stride=(1,), aliases=()),),
     )
-    catalog = ComponentCatalog(
+    catalog = registered_catalog(
+        r.model,
         {"body": replace(entry, tensors=tensors, shapes_final=False), "shard": hsdp},
         ("body", "shard"),
         overlay_slots=(OverlaySlotDecl("slot", "body.0", (2, 3), torch.float32),),

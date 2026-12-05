@@ -583,6 +583,38 @@ below. Loader and private HWM supply final host storage and overlay attachment.
 Compilation remains deferred. Legacy defaults are unchanged; CPU telemetry
 substitutes do not establish native memory-pool behavior.
 
+## Repeated-block discovery
+
+Planning validates explicit repeated containers and discovers automatic containers
+for every present non-HSDP component, including unselected and no-policy entries.
+Discovery uses the live pipeline's registered module graph and catalog ownership.
+It excludes carved subtrees and uses final strided tensor extents, including quant
+outputs and fixed overlays. Canonical tensor membership counts aliases once even
+when a binding outside a candidate is tied to a binding inside it.
+
+Automatic candidates are ModuleLists, including subclasses, with at least two
+positive-sized registered elements of one Python class with an executable forward.
+The component-wide largest candidate element defines the inclusive quarter-size
+threshold. Output follows root and child registration order. Qualified containers
+suppress nested output; other registered containers remain traversable.
+
+Explicit `repeated_blocks` replaces discovery, including an empty tuple. Planning
+revalidates ModuleList/Sequential paths and ownership after construction. Public
+paths retain declaration notation; private expansion retains canonical root paths.
+Containers do not become Units in this step.
+
+Automatic results are recorded exactly once, including empty results. A second
+plan against that catalog raises `LifecycleError`. `repeated_block_paths()` reads
+the explicit tuple or recorded result without walking modules or writing state.
+An automatic query before planning fails; HSDP automatic entries return an empty
+tuple without a write. Legacy queries call their original closure once.
+The D08 coexistence site owns the shared process selector.
+
+`offload/test_discovery.py` covers ownership, aliases, storage extents, candidate
+eligibility, overrides and lifecycle on CPU/meta. `test_discovery_expectations.py`
+checks small actual H3 native structures. Registry rows preserve existing
+construction failures; they do not imply all-pipeline inference support.
+
 ## Basic module offload policy
 
 `policy.py` defines frozen, picklable policy and selection values without
@@ -625,8 +657,8 @@ Offloader-owned frozen host-request records describe canonical local Units,
 two 256 MiB staging buffers when Units exist, and quantization transient demand.
 Planning reads no free-memory telemetry, allocates no tensors, mutates no model
 and installs no hooks. `offload/test_planner_module.py` covers these contracts.
-Preparation materializes nonempty Units through the transaction below. Discovery,
-layer/group partitioning, rings, AllGather, structured events and compilation
+Preparation materializes nonempty Units through the transaction below.
+Layer/group partitioning, rings, AllGather, structured events and compilation
 remain outside this slice.
 
 `offload/transfer.py` supplies the private staged-transfer primitive for 04-5.

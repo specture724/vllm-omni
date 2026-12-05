@@ -13,7 +13,13 @@ import torch
 from torch import nn
 
 from tests.diffusion.weight_management.fakes import FakeHostStorage, FakeHostWeightManager, make_startup_context
-from vllm_omni.diffusion.weight_management.components import ComponentDecl, declare_components
+from vllm_omni.diffusion.weight_management.components import (
+    _CATALOGS,
+    ComponentCatalog,
+    ComponentDecl,
+    declare_components,
+)
+from vllm_omni.diffusion.weight_management.errors import PlanningError
 from vllm_omni.diffusion.weight_management.interfaces import ParallelCoordinate, RankCoordinates, Topology
 from vllm_omni.diffusion.weight_management.loader.catalog import build_catalog
 from vllm_omni.diffusion.weight_management.loader.manifest import expected_manifest
@@ -81,7 +87,7 @@ def topology(fs=1):
 
 
 @pytest.fixture
-def resident(monkeypatch):
+def resident_inputs(monkeypatch):
     from vllm_omni.diffusion.weight_management.offload import create_offloader, transaction
 
     events: list[str] = []
@@ -99,18 +105,41 @@ def resident(monkeypatch):
     catalog = build_catalog(model)
     ctx = make_startup_context()
     offloader = create_offloader(ctx)
-    plan = offloader.plan(catalog, topology(), None)
     storage = Storage()
     return SimpleNamespace(
         model=model,
         catalog=catalog,
         ctx=ctx,
         offloader=offloader,
-        plan=plan,
         storage=storage,
         platform=platform,
         events=events,
     )
+
+
+@pytest.fixture
+def resident(resident_inputs):
+    """Plan once after constructing a live model and registered catalog."""
+    resident_inputs.plan = resident_inputs.offloader.plan(resident_inputs.catalog, topology(), None)
+    return resident_inputs
+
+
+def registered_catalog(model, entries, declaration_order=None, **facts):
+    """Register final test metadata against a fresh catalog's real module ownership."""
+    source = build_catalog(model)
+    owners = {}
+    for entry in source.entries.values():
+        for root in entry.roots:
+            module = attrgetter(root)(model) if root else model
+            for path, _module in module.named_modules(prefix=root, remove_duplicate=False):
+                try:
+                    owners[path] = source.module_owner(path)
+                except PlanningError:
+                    # Invalid ownership fixtures retain their own deferred diagnostics.
+                    pass
+    catalog = ComponentCatalog(entries, declaration_order or tuple(entries), module_owners=owners, **facts)
+    _CATALOGS[model] = catalog
+    return catalog
 
 
 def prepare(resident):

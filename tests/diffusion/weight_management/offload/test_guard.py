@@ -6,7 +6,7 @@ import pytest
 import torch
 from torch import nn
 
-from tests.diffusion.weight_management.offload.conftest import commit
+from tests.diffusion.weight_management.offload.conftest import commit, registered_catalog
 from vllm_omni.diffusion.weight_management.errors import RuntimeFault
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
@@ -102,7 +102,7 @@ def test_owned_object_roots_carving_hsdp_aliases_and_buffer_only_leaves(resident
     from types import SimpleNamespace
 
     from tests.diffusion.weight_management.offload.conftest import Storage, topology
-    from vllm_omni.diffusion.weight_management.components import ComponentCatalog, ComponentDecl, declare_components
+    from vllm_omni.diffusion.weight_management.components import ComponentDecl, declare_components
     from vllm_omni.diffusion.weight_management.loader.catalog import build_catalog
 
     r = resident
@@ -125,7 +125,7 @@ def test_owned_object_roots_carving_hsdp_aliases_and_buffer_only_leaves(resident
     catalog = build_catalog(model)
     entries = dict(catalog.entries)
     entries["shard"] = replace(entries["shard"], hsdp_managed=True)
-    r.catalog = ComponentCatalog(entries, catalog.declaration_order)
+    r.catalog = registered_catalog(model, entries, catalog.declaration_order)
     r.model, r.storage = model, Storage()
     r.plan = r.offloader.plan(r.catalog, topology(fs=2), None)
     runtime = commit(r)
