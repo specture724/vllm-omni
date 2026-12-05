@@ -129,14 +129,34 @@ def _as_bool(value: object) -> bool:
 
 
 def validate_weight_backend(config: object) -> str:
-    """Validate the selector and temporary unified admission limits (RFC 01-2)."""
+    """Validate the stack, basic module preset and unsupported legacy options."""
     from vllm_omni.diffusion.weight_management.errors import ConfigError
     from vllm_omni.diffusion.weight_management.startup import WeightStack, parse_weight_stack
 
     values = config if isinstance(config, Mapping) else vars(config)
     stack = parse_weight_stack(values.get("weight_backend"))
+    preset = values.get("diffusion_offload")
+    if preset is not None:
+        from vllm_omni.diffusion.weight_management.policy import HostPolicy, parse_policy_choice
+
+        if stack is WeightStack.LEGACY and preset != "none":
+            raise ConfigError(
+                "diffusion_offload requires --weight-backend unified",
+                fix="select unified, or use the existing legacy offload options",
+            )
+        parse_policy_choice(preset, None, host=HostPolicy(_as_bool(values.get("pin_cpu_memory", True)), 0))
     if stack is WeightStack.UNIFIED:
-        unsupported = [name for name in _UNIFIED_UNSUPPORTED_FLAGS if _as_bool(values.get(name, False))]
+        unsupported = [
+            name
+            for name in (
+                "enable_cpu_offload",
+                "enable_prompt_embed_cache",
+                "enable_layerwise_offload",
+                "enable_distributed_layerwise_offload",
+                "enable_submodule_offload",
+            )
+            if _as_bool(values.get(name, False))
+        ]
         additional = values.get("additional_config")
         if isinstance(additional, Mapping) and additional.get("minimax_h3_file_backed_offload"):
             unsupported.append("minimax_h3_file_backed_offload")
@@ -1278,6 +1298,7 @@ class OmniDiffusionConfig:
     num_weight_load_threads: int = 4
 
     weight_backend: str = "legacy"
+    diffusion_offload: str | None = None
     # Shard meta parameters before reading rank-local HF safetensors slices.
     hsdp_weight_load_strategy: str = "full"
 

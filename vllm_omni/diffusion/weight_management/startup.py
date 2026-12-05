@@ -76,7 +76,7 @@ def execution_offload_facts(config: object) -> ExecutionOffloadFacts:
         return ExecutionOffloadFacts(
             weight_collectives=False,
             text_encoder_allgather=False,
-            whole_component_offload=False,
+            whole_component_offload=getattr(config, "diffusion_offload", None) == "module",
         )
     from vllm_omni.diffusion.offloader.config import (
         TEXT_ENCODER_COMPONENT,
@@ -238,7 +238,7 @@ class ResourceLedger:
         for _, entry in ordered:
             try:
                 entry.close()
-            except BaseException as close_error:
+            except BaseException as close_error:  # noqa: BLE001 - every callback must run
                 failures.append((entry, close_error))
 
         if not failures:

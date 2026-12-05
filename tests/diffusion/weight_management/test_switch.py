@@ -141,10 +141,6 @@ def test_cli_propagation(value):
     argv = ["serve", "test-model", "--omni"]
     if value is not None:
         argv += ["--weight-backend", value]
-    if value == "unified":
-        with pytest.raises(SystemExit):
-            parser.parse_args(argv)
-        return
     args = parser.parse_args(argv)
     assert args.weight_backend == value
     stage = StageConfigFactory.create_default_diffusion(args.get_explicit_kwargs_dict())[0]

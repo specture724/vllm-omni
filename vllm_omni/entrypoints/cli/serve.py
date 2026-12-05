@@ -1182,9 +1182,15 @@ class OmniServeCommand(CLISubcommand):
         omni_config_group.add_argument(
             "--weight-backend",
             "--weight_backend",
-            choices=["legacy"],
+            choices=["legacy", "unified"],
             default=None,
             help="Diffusion weight implementation (default: legacy).",
+        )
+        omni_config_group.add_argument(
+            "--diffusion-offload",
+            choices=["none", "module"],
+            default=None,
+            help="Unified CPU offload preset. Module stages DiT and encoders from private CPU storage.",
         )
 
         # diffusion model offload parameters

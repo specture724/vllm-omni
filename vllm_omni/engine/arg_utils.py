@@ -431,6 +431,7 @@ class OmniEngineArgs(EngineArgs):
     num_gpus: int | None = None
     model_class_name: str | None = None
     weight_backend: str | None = None
+    diffusion_offload: str | None = None
     hsdp_weight_load_strategy: str | None = None
     diffusion_load_format: str | None = None
     lora_path: list[str] | None = None
@@ -861,6 +862,7 @@ class OrchestratorArgs:
     num_gpus: int | None = None
     model_class_name: str | None = None
     weight_backend: str | None = None
+    diffusion_offload: str | None = None
     hsdp_weight_load_strategy: str | None = None
     diffusion_load_format: str | None = None
     controlnet_model_path: str | None = None
@@ -973,6 +975,7 @@ SHARED_FIELDS: frozenset[str] = frozenset(
         "num_gpus",
         "model_class_name",
         "weight_backend",
+        "diffusion_offload",
         "hsdp_weight_load_strategy",
         "diffusion_load_format",
         "lora_path",

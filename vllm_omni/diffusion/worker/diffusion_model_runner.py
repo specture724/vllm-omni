@@ -466,8 +466,8 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             )
 
         self._interaction_coordinator = InteractionCoordinator.build(self.pipeline, self.od_config)
-        if self.pipeline is not None and hasattr(self.pipeline, "_interaction_coordinator"):
-            self.pipeline._interaction_coordinator = self._interaction_coordinator
+        if hasattr(self.pipeline, "_interaction_coordinator"):
+            setattr(self.pipeline, "_interaction_coordinator", self._interaction_coordinator)
 
         self._validate_service_attention_schedule()
 
@@ -507,6 +507,13 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         if memory_pools is None:
             memory_pools = WorkerMemoryPools()
 
+        policy = None
+        preset = getattr(self.od_config, "diffusion_offload", None)
+        if preset is not None:
+            from vllm_omni.diffusion.weight_management.policy import HostPolicy, parse_policy_choice
+
+            policy = parse_policy_choice(preset, None, host=HostPolicy(self.od_config.pin_cpu_memory, 0))
+
         ctx = StartupContext(
             od_config=self.od_config,
             vllm_config=self.vllm_config,
@@ -517,7 +524,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             load_format=load_format,
             custom_pipeline_name=custom_pipeline_name,
             memory_pools=memory_pools,
-            policy=None,
+            policy=policy,
             compile_enabled=not self.od_config.enforce_eager and current_omni_platform.supports_torch_inductor(),
         )
 
@@ -601,8 +608,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             max_size=self.od_config.prompt_embed_cache_size,
         )
         resolved_offload = resolve_offload(self.od_config)
-        assert self.od_config.parallel_config.data_parallel_size is not None
-        dp_size = int(self.od_config.parallel_config.data_parallel_size)
+        dp_size = int(cast(int, self.od_config.parallel_config.data_parallel_size))
         if (
             enable_pec
             and dp_size > 1

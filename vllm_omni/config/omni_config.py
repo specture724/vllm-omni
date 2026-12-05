@@ -1097,6 +1097,7 @@ class _DiffusionConfigProjection(_TrackExplicitConfigFields):
     enable_session_state_manager: bool = False
     diffusion_load_format: str = "default"
     weight_backend: Literal["legacy", "unified"] = "legacy"
+    diffusion_offload: Literal["none", "module"] | None = None
     hsdp_weight_load_strategy: str = "full"
     diffusers_load_kwargs: dict[str, Any] = field(default_factory=dict)
     diffusers_call_kwargs: dict[str, Any] = field(default_factory=dict)

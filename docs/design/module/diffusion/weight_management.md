@@ -356,3 +356,13 @@ Nonempty Units still fail explicitly at preparation until module transfers and
 runtime hooks land. Discovery, layer/group partitioning, rings, AllGather,
 structured events and compilation remain outside this slice.
 
+## Basic unified activation
+
+`--weight-backend unified --diffusion-offload module` selects module
+offload of DiT and text/image encoders with private CPU storage and rank-local
+staged copies. VAEs stay resident. `none` or an omitted preset keeps weights
+resident. Python, CLI and stage configuration preserve the preset through the
+same engine projection as the stack selector. Legacy remains the default and
+keeps its existing offload options. New module presets require unified; legacy
+offload flags remain rejected in unified. Advanced presets, custom policies,
+shared host memory and registration fast paths remain outside this profile.
