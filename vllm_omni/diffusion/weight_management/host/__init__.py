@@ -2,11 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Linux host weight manager and serializable local observations."""
 
+from .election import Election, ElectionRecord, SharePlan
 from .layout import HostDemand, HostLayout, HostRequest, HostUnitRequest, LocalFileLayout, TensorLayout
 from .manager import HostWeightManagerImpl, create_host_weight_manager
 from .record import LocalKey, LocalRecord
 
 __all__ = [
+    "Election",
+    "ElectionRecord",
     "HostDemand",
     "HostLayout",
     "HostRequest",
@@ -15,6 +18,7 @@ __all__ = [
     "LocalFileLayout",
     "LocalKey",
     "LocalRecord",
+    "SharePlan",
     "TensorLayout",
     "create_host_weight_manager",
 ]

@@ -265,6 +265,10 @@ deferred; this profile keeps all host allocations process-private.
 The direct-worker ID path validates 32 lowercase hexadecimal characters before
 topology exchange; StageRuntime ID propagation remains deferred.
 
+The private sharing plan contains no shared sets. Election records carry each
+rank's exact layout demand and a fresh capacity observation for replica-wide
+admission. No socket, listener, descriptor or external writer is created.
+
 ## Unified resident Offloader
 
 `offload/` implements no-policy planning and the resident transaction (RFC #9877,

@@ -9,12 +9,13 @@ import sys
 from typing import TYPE_CHECKING
 
 from ..errors import ConfigError, LifecycleError, StackUnavailableError
+from .election import Election, ElectionRecord, SharePlan
 from .layout import HostLayout, build_layout
 from .record import LocalRecord, read_local_record
 from .sysapi import SysApi
 
 if TYPE_CHECKING:
-    from ..interfaces import StartupContext
+    from ..interfaces import Fingerprints, StartupContext, Topology
     from ..loader import ExpectedManifest
     from ..offload import PlacementPlan
 
@@ -27,6 +28,7 @@ class HostWeightManagerImpl:
         self._ctx = ctx
         self._sysapi = sysapi if sysapi is not None else SysApi()
         self._layout: HostLayout | None = None
+        self._election: Election | None = None
 
     def local_record(self) -> LocalRecord:
         """Sample fresh values on every call, including the memfd capability probe."""
@@ -47,6 +49,44 @@ class HostWeightManagerImpl:
             raise LifecycleError("host layout already computed")
         self._layout = build_layout(plan.host_request(), expected_manifest)
         return self._layout
+
+    def _require_layout(self) -> HostLayout:
+        """Return the confirmed layout or reject an out-of-order lifecycle call."""
+        if self._layout is None or not self._layout._bound:
+            raise LifecycleError("host operation requires a confirmed layout")
+        return self._layout
+
+    def share_plan(self, topology: Topology, fingerprints: Fingerprints) -> SharePlan:
+        """Choose private storage for each nonempty rank, without shared elections."""
+        self._require_layout()
+        if tuple(fp.rank for fp in fingerprints) != tuple(range(topology.world_size)):
+            raise LifecycleError("host fingerprints must cover replica ranks in order")
+        reasons = tuple(
+            "basic profile uses private host storage" if fp.plan_fingerprint else None for fp in fingerprints
+        )
+        return SharePlan(topology.deployment_id, topology.deployment_scoped, (), (None,) * topology.world_size, reasons)
+
+    def elect(self, share_plan: SharePlan) -> Election:
+        """Sample fresh availability and cache a resource-free private decision."""
+        layout = self._require_layout()
+        if self._election is not None:
+            raise LifecycleError("host election already created")
+        local = self.local_record()
+        has_local = bool(layout.local_files)
+        record = ElectionRecord(
+            self._ctx.rank,
+            "private" if has_local else "none",
+            None,
+            None,
+            None,
+            None,
+            None,
+            local.available_bytes,
+            layout.demand(),
+            share_plan.private_reasons[self._ctx.rank],
+        )
+        self._election = Election(record)
+        return self._election
 
 
 def create_host_weight_manager(ctx: StartupContext) -> HostWeightManagerImpl:
