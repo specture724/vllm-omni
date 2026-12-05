@@ -334,7 +334,12 @@ def make_startup_context(
     pools: FakeMemoryPools | None = None,
 ) -> StartupContext:
     return StartupContext(
-        od_config=SimpleNamespace(stage_id=stage_id, dist_timeout=5),  # type: ignore[arg-type]
+        od_config=SimpleNamespace(
+            stage_id=stage_id,
+            dist_timeout=5,
+            parallel_config=SimpleNamespace(data_parallel_size=1),
+            enable_prompt_embed_cache=False,
+        ),  # type: ignore[arg-type]
         vllm_config=object(),  # type: ignore[arg-type]
         device=torch.device("cpu"),
         rank=rank,

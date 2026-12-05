@@ -12,7 +12,9 @@ from transformers import Qwen3VLConfig, Qwen3VLTextConfig, Qwen3VLVisionConfig
 from vllm.config import VllmConfig, set_current_vllm_config
 
 from tests.diffusion.models.minimax_h3 import test_minimax_h3_unified as native
+from tests.diffusion.weight_management.fakes import make_startup_context
 from tests.diffusion.weight_management.offload import test_discovery as discovery_fixtures
+from tests.diffusion.weight_management.offload.conftest import topology
 from vllm_omni.diffusion.models.minimax_h3.encoder import MiniMaxH3Qwen3VLEncoder
 from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import MiniMaxH3DiTModel
 from vllm_omni.diffusion.models.minimax_h3.unified_build import declare_native_components
@@ -21,6 +23,8 @@ from vllm_omni.diffusion.registry import DiffusionModelRegistry
 from vllm_omni.diffusion.weight_management.loader.catalog import build_catalog
 from vllm_omni.diffusion.weight_management.loader.context import StructureContext
 from vllm_omni.diffusion.weight_management.offload.discovery import _expand_containers, discover_blocks
+from vllm_omni.diffusion.weight_management.offload.planner import UnifiedOffloader
+from vllm_omni.diffusion.weight_management.policy import HostPolicy, parse_policy_choice
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 unified = discovery_fixtures.unified
@@ -119,6 +123,26 @@ def test_native_h3_dit_and_qwen_declarations(unified, single_rank_tp, tmp_path, 
         else:
             assert "text_encoder" not in actual
         assert not catalog.discovered_blocks
+        ctx = make_startup_context()
+        ctx.od_config.model_class_name = "MiniMaxH3Pipeline"
+        policy = parse_policy_choice(
+            None,
+            {
+                "components": {
+                    "dit": {"mode": "layer"},
+                    "text_encoder": {"mode": "module"},
+                }
+            },
+            host=HostPolicy(True, 0),
+        )
+        planned = UnifiedOffloader(ctx).plan(catalog, topology(), policy)
+        assert planned.components["transformer"].units == (
+            "transformer/block/transformer.blocks.0",
+            "transformer/block/transformer.blocks.1",
+        )
+        if loaded:
+            assert planned.components["text_encoder"].units == ("text_encoder/module",)
+        assert not any(path.endswith("token_refiner") for unit in planned.units.values() for path in unit.roots)
         context.check_violations()
 
 

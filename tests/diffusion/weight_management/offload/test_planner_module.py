@@ -183,16 +183,22 @@ def test_dtype_layout_data_residency_and_transients(offloader, module_policy):
     assert plan.components["dit"].resident_tensors == ("dit.data",)
     assert plan.placement("dit.data").residency == "device" and plan.device_demand.resident_bytes == 14
     assert plan.device_demand.write_transient_bytes == 28
-    assert plan.host_request().transient_bytes == 17 and not plan.host_request().shapes_final
+    assert plan.host_request().transient_bytes == 26 and not plan.host_request().shapes_final
 
 
 def test_planning_is_pure_and_selection_receives_declaration_order(offloader, module_policy, monkeypatch):
     entries = catalog(component("z_text", "text_encoder"), component("a_dit", "dit"))
     calls = []
 
-    def select(policy, refs, *, pipeline):
+    def select(policy, refs, *, pipeline, data_parallel_size, enable_prompt_embed_cache):
         calls.append(([ref.name for ref in refs], pipeline))
-        return resolve_selection(policy, refs, pipeline=pipeline)
+        return resolve_selection(
+            policy,
+            refs,
+            pipeline=pipeline,
+            data_parallel_size=data_parallel_size,
+            enable_prompt_embed_cache=enable_prompt_embed_cache,
+        )
 
     def forbidden(*args, **kwargs):
         pytest.fail("planning acquired runtime resources")
@@ -223,7 +229,7 @@ def test_unmatched_keys_are_deferred_and_invalid_settings_fail(offloader, module
             Selector("dit", "role", ComponentSetting(Mode.MODULE, WeightTransfer.ALLGATHER), "ignore", "error"),
         ),
     )
-    with pytest.raises(PlanningError, match="only module mode with rank-local"):
+    with pytest.raises(PlanningError, match="module settings require rank-local"):
         offloader.plan(catalog(component("dit", "dit")), topology(), invalid)
 
 
@@ -258,8 +264,8 @@ def test_module_preparation_requires_confirmed_plan(offloader, module_policy):
 
 
 @pytest.mark.parametrize("preset", ["layerwise", "distributed-layerwise"])
-def test_advanced_pure_policy_cannot_silently_execute_as_module(offloader, preset):
+def test_layer_policy_without_blocks_never_becomes_module(offloader, preset):
     entries = catalog(component("dit", "dit"), component("encoder", "text_encoder"))
     policy = parse_policy_choice(preset, None, host=HostPolicy(True, 0))
-    with pytest.raises(PlanningError, match="only module mode with rank-local transfer"):
+    with pytest.raises(PlanningError, match="no repeated blocks"):
         offloader.plan(entries, topology(), policy)

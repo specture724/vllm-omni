@@ -1,20 +1,25 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Immutable resident/module placement metadata and lifecycle checks."""
+"""Immutable placement records, deterministic signatures and atomic group binding."""
 
 from __future__ import annotations
 
 import enum
+import hashlib
+import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Literal, NoReturn
+from typing import TYPE_CHECKING, Literal
 
 import torch
 
 from vllm_omni.diffusion.weight_management.components import ComponentCatalog, TensorDecl
-from vllm_omni.diffusion.weight_management.errors import LifecycleError
+from vllm_omni.diffusion.weight_management.errors import GroupConfirmationError, LifecycleError
 from vllm_omni.diffusion.weight_management.interfaces import AllGatherGroups
+
+if TYPE_CHECKING:
+    from torch.distributed import ProcessGroup
 
 
 class UnitKind(enum.Enum):
@@ -131,8 +136,30 @@ class _HostUnitRequest:
 
     unit_id: str
     component: str
-    backend: Literal["local"]
+    backend: Literal["local", "sharded"]
     tensors: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class _HostShardRequest:
+    """Estimated component coordinates and cold path for host preflight."""
+
+    component: str
+    group_size: int
+    group_index: int
+    cold_start: Literal["thin", "full_then_trim"]
+
+
+@dataclass(frozen=True)
+class PlanEvent:
+    """Immutable structured planning message for description and logging."""
+
+    event: str
+    fields: Mapping[str, object]
+
+    def __post_init__(self) -> None:
+        """Snapshot event fields independently of the planner's dictionaries."""
+        object.__setattr__(self, "fields", MappingProxyType(dict(self.fields)))
 
 
 @dataclass(frozen=True)
@@ -140,7 +167,7 @@ class _HostRequest:
     """Offloader-owned values satisfying the structural host request contract."""
 
     units: tuple[_HostUnitRequest, ...]
-    sharded: Mapping[str, NoReturn]
+    sharded: Mapping[str, _HostShardRequest]
     staging_bytes: int
     transient_bytes: int
     shapes_final: bool
@@ -148,7 +175,10 @@ class _HostRequest:
 
 @dataclass(frozen=True)
 class PlacementPlan:
-    """Placement snapshot, mutable only for one-time group confirmation."""
+    """Placement snapshot with an explicit replica rank and one-time group binding.
+
+    The rank uses the same replica coordinates as Topology and AllGatherGroup.
+    """
 
     components: Mapping[str, ComponentPlacement]
     units: Mapping[str, Unit]
@@ -164,7 +194,10 @@ class PlacementPlan:
     _placements: Mapping[str, TensorPlacement] = field(repr=False)
     _request: _HostRequest = field(repr=False)
     _unmatched: frozenset[str] = field(default=frozenset(), repr=False)
+    rank: int = field(kw_only=True)
+    _events: tuple[PlanEvent, ...] = field(default=(), repr=False)
     _bound: bool = field(default=False, init=False, repr=False)
+    _groups: Mapping[str, ProcessGroup] = field(default_factory=lambda: MappingProxyType({}), init=False, repr=False)
 
     def __post_init__(self) -> None:
         """Freeze all mapping snapshots independently of their input dictionaries."""
@@ -184,17 +217,81 @@ class PlacementPlan:
 
     def collective_signature(self) -> dict[str, str]:
         """Return a detached transport-picklable signature snapshot."""
-        return {}
+        signatures = {}
+        for name, component in self.components.items():
+            if component.group_size is None:
+                continue
+            from vllm_omni.diffusion.weight_management.host.layout import flatten_shard_unit
+
+            metadata = []
+            for unit_id in component.units:
+                unit = self.units[unit_id]
+                if unit.transport is not Transport.ALLGATHER:
+                    continue
+                extents, _ = unit_layout([self._tensors[tensor] for tensor in unit.tensors])
+                flat = flatten_shard_unit([extent for extent, _ in extents], component.group_size)
+                metadata.append(
+                    (
+                        unit.unit_id,
+                        unit.transport.value,
+                        [(e.name, e.shape, str(e.dtype), e.stride, e.nbytes) for e, _ in extents],
+                        [
+                            (str(g.dtype), g.elements, g.segment_elements, g.segment_bytes, g.padded_bytes)
+                            for g in flat.groups
+                        ],
+                    )
+                )
+            raw = json.dumps((component.group_size, metadata), sort_keys=True, separators=(",", ":")).encode()
+            signatures[name] = hashlib.blake2b(raw, digest_size=16).hexdigest()
+        return signatures
 
     def unmatched_policy_keys(self) -> frozenset[str]:
         """Return local strict misses for replica-wide point-1 confirmation."""
         return self._unmatched
 
     def bind_groups(self, groups: AllGatherGroups) -> None:
-        """Confirm the plan once, without groups for rank-local placement."""
+        """Validate local membership and coordinates, then publish all groups atomically.
+
+        Raise GroupConfirmationError on any mismatch; failure leaves the plan unbound.
+        A successful second call raises LifecycleError.
+        """
         if self._bound:
             raise LifecycleError("placement groups already bound")
+        bindings = {}
+        for name, component in self.components.items():
+            if component.group_size is None:
+                continue
+            candidates = groups.get(name, ())
+            local = [group for group in candidates if self.rank in group.ranks]
+            if (
+                len(local) != 1
+                or any((group.group is not None) != (self.rank in group.ranks) for group in candidates)
+                or local[0].component != name
+                or local[0].group is None
+            ):
+                raise GroupConfirmationError(f"{name}: expected one actual local group", component=name)
+            actual = local[0]
+            size = torch.distributed.get_world_size(actual.group)
+            index = torch.distributed.get_rank(actual.group)
+            if (
+                tuple(sorted(set(actual.ranks))) != actual.ranks
+                or (len(actual.ranks), actual.ranks.index(self.rank)) != (size, index)
+                or (size, index) != (component.group_size, component.group_index)
+            ):
+                raise GroupConfirmationError(
+                    f"{name}: estimated N={component.group_size}, r={component.group_index}; "
+                    f"actual N={size}, r={index}, ranks={actual.ranks}",
+                    component=name,
+                )
+            bindings[name] = actual.group
+        object.__setattr__(self, "_groups", MappingProxyType(bindings))
         object.__setattr__(self, "_bound", True)
+
+    def group(self, component: str) -> ProcessGroup:
+        """Return a confirmed AllGather group; raise LifecycleError if unavailable."""
+        if not self._bound or component not in self._groups:
+            raise LifecycleError("component has no bound AllGather group", component=component)
+        return self._groups[component]
 
     def cold_start(self, component: str) -> Literal["thin", "full_then_trim"] | None:
         """Return a known component's cold path, or fail for unknown components."""
@@ -204,12 +301,16 @@ class PlacementPlan:
             raise LifecycleError("unknown placement component", component=component) from exc
 
     def sharded_tensor_names(self) -> frozenset[str]:
-        """Return no host-sharded tensors for a resident plan."""
-        return frozenset()
+        """Return canonical tensors assigned to the sharded host backend."""
+        return frozenset(
+            name
+            for name, placement in self._placements.items()
+            if name in self._tensors and placement.backend == "sharded"
+        )
 
-    def describe(self) -> tuple[()]:
-        """Return no structured events before the policy event schema is supplied."""
-        return ()
+    def describe(self) -> tuple[PlanEvent, ...]:
+        """Return immutable planning events in emission order."""
+        return self._events
 
 
 def storage_span(shape: tuple[int, ...], dtype: torch.dtype, stride: tuple[int, ...]) -> int:

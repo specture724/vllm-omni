@@ -709,9 +709,8 @@ Old invalid AllGather/count combinations retain the existing validation even
 without active DLO. Ignoring counts without DLO applies after that validation.
 
 The current configuration boundary still permits only `none` and `module`.
-The current module planner rejects advanced selected settings before discovery
-or placement, so wider pure parsing cannot execute layer policies as module
-policies. Full activation, source propagation, environment checks and execution
+The pure planner supports layer partitioning and AllGather descriptions.
+The none/module configuration gate remains in place until runtime activation. Full activation, source propagation, environment checks and execution
 facts remain RFC #9878 units 05-2/05-3. Legacy remains the default.
 
 `policy/test_policy_parse.py`, `test_schema.py`, `test_legacy_translation.py`, and
@@ -719,29 +718,52 @@ facts remain RFC #9878 units 05-2/05-3. Legacy remains the default.
 selection, diagnostics and serialization on CPU. `offload/test_planner_module.py`
 covers the temporary execution capability boundary.
 
-## Module placement planning
+## Pure placement planning
 
-`offload/planner.py` implements the module/rank-local subset of RFC #9877 unit
-04-3 through the existing placement plan. Selection uses the pure policy helper
-in declaration order. Each selected component has one canonical MODULE/USE Unit,
-with dtype-grouped, 256-byte-aligned device demand. Persistent buffers, fixed
-overlays and quantized outputs follow their owner; source-backed data tensors
-remain resident. Alias names resolve to their canonical placement. Cross-component
-aliases fail when either component can be offloaded.
+`offload/planner.py` implements RFC #9877 unit 04-3. It calls the policy selector
+with declaration-ordered references and actual DP/prompt-cache configuration.
+Unresolved legacy resident counts fail explicitly; strict unmatched keys remain
+for point 1. Discovery runs for all non-HSDP components even without policy.
+No policy creates no Units, rings or registration limit.
 
-The local role table controls yielding. Encoders can coexist; DiT use yields
-encoders, and encoder use yields DiT. Unselected VAE components remain resident
-and never evict other components. A Unit with no local evictor becomes permanent
-device placement and logs `no_yielding_component`. Evictors without movable Units
-become hook-only triggers. Strict unmatched selectors remain deferred to point 1.
+Module selection creates one use Unit. Layer selection partitions positive
+repeated blocks, initial per-role resident groups, or declaration-named groups
+in registration order. Blocks containing only resident data follow the policy's
+missing-block error or skip behavior. Non-DiT child remainders use local transfers. DiT
+remainders, root-direct tensors and data stay permanent. Canonical ties merge
+Units; block/outside ties and movable cross-component aliases fail. Container
+modules never become Units, and wrapper subtrees remain atomic.
 
-Offloader-owned frozen host-request records describe canonical local Units,
-two 256 MiB staging buffers when Units exist, and quantization transient demand.
-Planning reads no free-memory telemetry, allocates no tensors, mutates no model
-and installs no hooks. `offload/test_planner_module.py` covers these contracts.
-Preparation materializes nonempty Units through the transaction below.
-Layer/group partitioning, rings, AllGather, structured events and compilation
-remain outside this slice.
+The local role table supplies yielders and hook-only triggers. Only use Units
+without an evictor become permanent; streaming blocks keep their ring placement.
+Use demand is the largest single-DiT sum versus all encoder sums plus the largest
+selected VAE sum. Each Transport ring holds its largest two streaming Units.
+AllGather layouts reuse host flattening, with two aligned shard slots and
+component order buffers. Candidate groups share TP/EP coordinates and declared
+shard modulo coordinates. Final shapes without replacements select thin loading;
+other components select full-then-trim.
+
+Plans contain paths and immutable records rather than live modules. Host requests
+use typed local/sharded Units and bounded staging/transient demand. Deterministic
+collective signatures exclude capacity, addresses and group index. Group binding
+validates every local membership, actual size and index before publishing any
+process-group references; HostLayout validates its own contract independently.
+Host capacity observations only enforce the single-component fit guard.
+
+The published quant-layer transient remains a preweights-only bound. Device
+admission additionally reserves twice the largest module's final quant-output
+storage spans plus eight float64 scalar slots. This conservatively covers the
+currently registered native per-tensor FP8/Cutlass producer's simultaneous
+unpadded and padded outputs and scalar amax/scale intermediates. Future quant
+producers need their own scratch proof. Host transient demand is the larger of
+preweight bytes and the largest requested tensor.
+
+`offload/test_planner.py`, `test_planner_module.py`, `test_plan_none.py` and native
+H3 metadata cases in `test_discovery_expectations.py` exercise pure planning.
+Planning allocates no payloads, installs no hooks and reads no free device memory.
+The public none/module activation gate and legacy default remain unchanged.
+Ring execution, AllGather execution, and ordered encoder participation belong to
+later runtime units; these CPU tests make no service or performance claim.
 
 `offload/transfer.py` supplies the private staged-transfer primitive for 04-5.
 It captures detached final host views before rebinding live tensors to empty
