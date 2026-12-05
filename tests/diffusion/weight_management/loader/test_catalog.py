@@ -599,3 +599,35 @@ def test_absent_shared_inner_root_does_not_create_ownership_violations():
     assert not result.entries["left"].carved
     assert not result.entries["right"].carved
     result.require_complete()
+
+
+@pytest.mark.parametrize("ordinary_root", [False, True])
+def test_source_backed_data_presence_uses_tensor_identity_across_module_aliases(ordinary_root):
+    root = nn.Module()
+    root.register_buffer("data", torch.empty(2, device="meta"), persistent=False)
+    model = pipeline(original=root, alias=root)
+    declared_path = "alias"
+    if ordinary_root:
+        model.policy = SimpleNamespace(model=root)
+        declared_path = "policy.model"
+    declare_components(model, [ComponentDecl("data", "other", declared_path)])
+    result = build_catalog(model, sources={"original.data": "weights_sources:data"})
+    assert result.declaration_order == ("data",)
+    result.require_complete()
+    assert result.entries["data"].roots == (declared_path,)
+    (tensor,) = result.entries["data"].tensors
+    assert tensor.name == f"{declared_path}.data"
+    assert "original.data" in tensor.aliases
+    assert (tensor.kind, tensor.source) == ("data", "weights_sources:data")
+    assert result.owner("original.data") == "data"
+
+
+def test_fixed_adapter_target_accepts_module_alias_without_duplicating_content():
+    layer = linear()
+    model = pipeline(transformer=pipeline(first=layer, alias=layer))
+    declare_components(model, [ComponentDecl("dit", "dit", "transformer", fixed_adapters=(adapter(target="alias"),))])
+    result = build_catalog(model)
+    result.require_complete()
+    tensors = result.entries["dit"].tensors
+    assert len(tensors) == 2
+    assert (tensors[0].name, tensors[0].aliases) == ("transformer.first.weight", ("transformer.alias.weight",))

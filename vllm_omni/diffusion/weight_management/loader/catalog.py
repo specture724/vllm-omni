@@ -112,6 +112,7 @@ def build_catalog(
     declarations = _DECLARATIONS.get(pipeline)
     if declarations is None:
         declarations = _infer(pipeline)
+    source_tensor_ids = {id(tensor) for path in sources if isinstance(tensor := _resolve(pipeline, path), torch.Tensor)}
     names: set[str] = set()
     present: dict[str, bool] = {}
     shard_groups: dict[str, ShardGroupSpec] = {}
@@ -121,7 +122,7 @@ def build_catalog(
         if not isinstance(decl.name, str) or not decl.name or decl.name in names:
             raise ConstructionError("component names must be nonempty and unique")
         names.add(decl.name)
-        present[decl.name] = _validate_fields(pipeline, decl, shard_groups, adapter_formats, sources)
+        present[decl.name] = _validate_fields(pipeline, decl, shard_groups, adapter_formats, source_tensor_ids)
     modules: dict[str, nn.Module] = {}
     resolved: dict[str, list[str]] = {}
     for decl in declarations:
@@ -292,11 +293,12 @@ def _validate_fields(
     decl: ComponentDecl,
     shard_groups: dict[str, ShardGroupSpec],
     adapter_formats: Mapping[str, Callable[[nn.Module], bool]] | None,
-    sources: Mapping[str, str],
+    source_tensor_ids: set[int],
 ) -> bool:
     """Validate a declaration and return whether its roots contain catalog tensors.
 
-    sources identifies nonpersistent data; adapter_formats selects target checks.
+    source_tensor_ids identifies nonpersistent data across aliases; adapter_formats
+    selects target checks.
     shard_groups records/checks same-name coordinates across declarations.
     Raise ConstructionError for invalid fields. Tensorless declarations still get
     syntax checks but skip checks requiring block or adapter-target subtrees."""
@@ -315,10 +317,10 @@ def _validate_fields(
         if root is not None and not isinstance(root, nn.Module):
             fail(f"component root {path} must resolve to nn.Module or None")
     present = any(
-        tensor is not None and (name not in module._non_persistent_buffers_set or _join(module_path, name) in sources)
-        for path, root in zip(paths, roots)
+        tensor is not None and (name not in module._non_persistent_buffers_set or id(tensor) in source_tensor_ids)
+        for root in roots
         if isinstance(root, nn.Module)
-        for module_path, module in root.named_modules(prefix=path, remove_duplicate=False)
+        for module in root.modules()
         for name, tensor in module._buffers.items()
     ) or any(next(root.parameters(), None) is not None for root in roots if isinstance(root, nn.Module))
     if decl.repeated_blocks is not None:
@@ -387,7 +389,7 @@ def _validate_fields(
                 module
                 for root in roots
                 if isinstance(root, nn.Module)
-                for path, module in root.named_modules()
+                for path, module in root.named_modules(remove_duplicate=False)
                 if _matches(pattern, path)
             ]
             if not matches:
