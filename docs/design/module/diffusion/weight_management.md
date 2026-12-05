@@ -191,7 +191,9 @@ checkpoint fp32 and stage-rounded fp32 retain different conversion sequences.
 
 The writer applies transpose, reshape, weight-normalization folding, and qualified
 custom transforms before the single tracked final-storage copy. Device transforms
-run on the execution device; meta destinations use validated metadata. Indivisible
+run on the execution device; meta destinations use validated metadata.
+`BufferSource` dtype validation uses planned rule metadata. Sources without a
+rule table require the exact file header dtype. Indivisible
 custom and weight-normalization transforms defer payload work until one target
 is copied, so their outputs cannot accumulate across the component. Custom
 transforms must support meta tensors for header-only preflight. Finalization

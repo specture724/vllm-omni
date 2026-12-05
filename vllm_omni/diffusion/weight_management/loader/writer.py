@@ -492,10 +492,14 @@ class NativeWriter:
                             target = declaration.module.get_buffer(stream.source.buffer)
                             for file in stream.files:
                                 for header in file.tensors:
-                                    if header.dtype != target.dtype:
+                                    planned = self.preflight.reader_state.rule_metadata.get(binding, {}).get(
+                                        header.name
+                                    )
+                                    dtype = planned.dtype if planned is not None else header.dtype
+                                    if dtype != target.dtype:
                                         path = f"{binding}.{header.name}" if binding else header.name
                                         raise WriteError(
-                                            f"buffer source dtype mismatch: {header.dtype} != {target.dtype}",
+                                            f"buffer source dtype mismatch: {dtype} != {target.dtype}",
                                             where=path,
                                         )
                     tensors = self._rule_stream(binding, declaration)

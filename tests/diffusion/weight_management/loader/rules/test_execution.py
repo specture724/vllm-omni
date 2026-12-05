@@ -13,7 +13,7 @@ from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 
 from tests.diffusion.weight_management.loader.test_reader import context_for
 from tests.diffusion.weight_management.loader.test_writer import Storage, Transaction
-from vllm_omni.diffusion.model_loader.construct import WeightSource, declare_weights
+from vllm_omni.diffusion.model_loader.construct import BufferSource, WeightSource, declare_weights
 from vllm_omni.diffusion.weight_management.components import ComponentDecl, declare_components
 from vllm_omni.diffusion.weight_management.errors import ConstructionError, PreflightError
 from vllm_omni.diffusion.weight_management.interfaces import WeightStack
@@ -46,7 +46,7 @@ def load(tmp_path, monkeypatch):
     set_process_weight_stack(WeightStack.UNIFIED, owner=owner)
     loaders = []
 
-    def build(table, state, factory, *, dtype=torch.bfloat16, writer=None, later=None):
+    def build(table, state, factory, *, dtype=torch.bfloat16, writer=None, later=None, source=None):
         save_file(state, tmp_path / "model.safetensors")
         if later is not None:
             save_file(later, tmp_path / "later.safetensors")
@@ -59,7 +59,7 @@ def load(tmp_path, monkeypatch):
             model = nn.Module()
             model.part = factory()
             declare_components(model, (ComponentDecl("part", "dit", "part"),))
-            sources = [WeightSource(str(tmp_path), files=("model.safetensors",))]
+            sources = [source or WeightSource(str(tmp_path), files=("model.safetensors",))]
             if later is not None:
                 sources.append(WeightSource(str(tmp_path), files=("later.safetensors",)))
             declare_weights(model.part, sources=sources, rules=table, writer=writer)
@@ -433,6 +433,25 @@ def test_runtime_dtype_includes_persistent_and_nonpersistent_buffers(load):
     loader.finalize(model, storage)
     assert model.part.cache.dtype == model.part.scale.dtype == torch.float32
     assert torch.equal(model.part.scale, torch.full((2,), 2.125))
+
+
+def test_buffer_source_dtype_rule_uses_planned_values(load, tmp_path):
+    def factory():
+        module = nn.Module()
+        module.register_buffer("scale", torch.empty_strided((2, 3), (1, 2), device="meta"), persistent=False)
+        return module
+
+    values = torch.arange(6, dtype=torch.float32).reshape(2, 3) + 0.125
+    table = replace(TABLE, runtime_dtype=(RuntimeDtype("", torch.float64),))
+    source = BufferSource("scale", str(tmp_path), "model.safetensors", key="scale")
+    loader, model, storage, preflight = load(table, {"scale": values}, factory, dtype=torch.float32, source=source)
+    entry = preflight.expected_manifest.entries[0]
+    assert entry.dtype == torch.float64 and entry.stride == (1, 2)
+    loader.write(model, storage, Transaction(storage))
+    loader.finalize(model, storage)
+    assert storage.notes == ["part.scale"]
+    assert model.part.scale.dtype == torch.float64 and model.part.scale.stride() == (1, 2)
+    torch.testing.assert_close(model.part.scale, values.double(), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("kind", ["runtime", "fp32", "layout"])
