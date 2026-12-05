@@ -58,6 +58,24 @@ Diffusion attention implementations dispatch external platforms to
 `forward_oot` the same way. Only `SDPAImpl` provides it so far; resolution
 rejects an explicitly selected backend whose implementation does not.
 
+## Host registration
+
+`OmniPlatform` exposes writable/read-only capability queries, registration,
+unregistration, and pinned-address checks. Defaults report no support and no
+pinned addresses; registration and unregistration raise `NotImplementedError`.
+CUDA binds the runtime already loaded by vLLM on first use. Capabilities are
+cached by process and current device. Writable registration uses CUDA flag 0;
+read-only registration uses flag 8. Only CUDA Host memory counts as pinned.
+CUDA errors become `HostRegistrationFailure` after consuming the pending error.
+The caller owns successful registrations and their mapping lifetimes.
+
+The pointer-attributes buffer uses the common CUDA 12.8/13.0 prefix and zeroed
+CUDA 13.0 reserved space, verified against installed x86_64 headers.
+`tests/diffusion/weight_management/offload/test_registration.py` checks the
+platform contract with a fake runtime on CPU. Real-device verification remains
+pending. Offloader range selection, registration ownership, and staging
+integration remain pending; this API does not enable a registration fast path.
+
 ## Candidate invariants
 
 ### PLATFORM-INV-001: Capabilities are explicit
