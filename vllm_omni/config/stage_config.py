@@ -318,6 +318,18 @@ def reconcile_diffusion_offload_overrides(
             engine_args[key] = merged[key]
 
 
+def _promote_diffusion_offload_extras(engine_args: dict[str, Any], engine_extras: dict[str, Any]) -> None:
+    """Move the resolved policy pair from legacy extras into engine_args.
+
+    Explicit engine_args take precedence. Both mappings are mutated only for
+    the pair; same-source conflicts raise ConfigError through the shared merger.
+    """
+    reconcile_diffusion_offload_overrides(engine_extras, engine_args)
+    for key in ("diffusion_offload", "diffusion_offload_policy"):
+        if key in engine_extras:
+            engine_args[key] = engine_extras.pop(key)
+
+
 class StageType(str, Enum):
     """Type of processing stage in the Omni pipeline."""
 
@@ -833,6 +845,14 @@ class StageDeployConfig:
     def __post_init__(self) -> None:
         _validate_gpu_memory_utilization_mapping(self.gpu_memory_utilization, stage_id=self.stage_id)
         _normalize_stage_engine_fields(self)
+        policy_values = {
+            key: getattr(self, key)
+            for key in ("diffusion_offload", "diffusion_offload_policy")
+            if getattr(self, key) is not None
+        }
+        _promote_diffusion_offload_extras(policy_values, self.engine_extras)
+        for key, value in policy_values.items():
+            setattr(self, key, value)
 
 
 def _validate_gpu_memory_utilization_mapping(utilization: Any, *, stage_id: int) -> None:
@@ -1146,6 +1166,7 @@ def _parse_stage_deploy(stage_data: dict[str, Any]) -> StageDeployConfig:
     num_replicas = runtime_cfg.get("num_replicas", stage_data.get("num_replicas", 1))
     env = runtime_cfg.get("env", stage_data.get("env"))
 
+    _promote_diffusion_offload_extras(flat_args, explicit_engine_extras)
     if "engine_args" in stage_data:
         reconcile_diffusion_offload_overrides(flat_args, stage_data["engine_args"])
         for k, v in stage_data["engine_args"].items():
@@ -1458,9 +1479,15 @@ def _extract_platform_overrides(ps: dict[str, Any]) -> PlatformOverrides:
         runtime_cfg = ps.get("runtime", {})
         if "num_replicas" in runtime_cfg:
             overrides["num_replicas"] = runtime_cfg["num_replicas"]
-        return PlatformOverrides(overrides, runtime_cfg.get("devices"), runtime_cfg.get("env"))
-    overrides = {k: v for k, v in ps.items() if k not in ("stage_id", "devices", "env")}
-    return PlatformOverrides(overrides, ps.get("devices"), ps.get("env"))
+        result = PlatformOverrides(overrides, runtime_cfg.get("devices"), runtime_cfg.get("env"))
+    else:
+        overrides = {k: v for k, v in ps.items() if k not in ("stage_id", "devices", "env")}
+        result = PlatformOverrides(overrides, ps.get("devices"), ps.get("env"))
+    if "engine_extras" in overrides:
+        extras = dict(overrides["engine_extras"])
+        _promote_diffusion_offload_extras(overrides, extras)
+        overrides["engine_extras"] = extras
+    return result
 
 
 # Engine-default (neutral) values for sampling params a v2 stage may list as

@@ -105,6 +105,71 @@ def test_higher_policy_replaces_legacy_extras_in_both_projections(via_platform, 
     assert legacy.get("diffusion_offload_policy") is None
 
 
+@pytest.mark.parametrize("route", ["typed", "flat", "platform_extras"])
+@pytest.mark.parametrize("lower", [{"diffusion_offload": "module"}, {"diffusion_offload_policy": POLICY}])
+def test_promoted_extras_preserve_whole_raw_policy_documents(route, lower):
+    from copy import deepcopy
+
+    from vllm_omni.config.pipeline_registry import resolve_pipeline_config
+    from vllm_omni.config.stage_config import (
+        DeployConfig,
+        StageDeployConfig,
+        _apply_platform_overrides,
+        merge_pipeline_deploy,
+    )
+
+    higher = {"diffusion_offload_policy": OTHER}
+    before = deepcopy((lower, higher))
+    if route == "typed":
+        stage = StageDeployConfig(stage_id=0, engine_extras=lower, **higher)
+    elif route == "flat":
+        stage = _parse_stage_deploy({"stage_id": 0, "engine_extras": lower, **higher})
+    else:
+        stage = StageDeployConfig(stage_id=0, **lower)
+    deploy = DeployConfig(stages=[stage])
+    if route == "platform_extras":
+        deploy.platforms = {"cuda": {"stages": [{"stage_id": 0, "engine_extras": higher}]}}
+        _apply_platform_overrides(deploy, "cuda")
+    engine = merge_pipeline_deploy(resolve_pipeline_config("dreamzero"), deploy)[0].to_omegaconf().engine_args
+    assert engine.get("diffusion_offload") is None
+    assert engine.diffusion_offload_policy == OTHER
+    assert (lower, higher) == before
+
+
+@pytest.mark.parametrize(
+    "flat,nested,expected",
+    [
+        ({"diffusion_offload": "module"}, {"diffusion_offload": None}, {}),
+        ({}, {"diffusion_offload_policy": None}, {}),
+        ({}, {"diffusion_offload": None}, {"diffusion_offload_policy": POLICY}),
+    ],
+)
+def test_policy_extras_keep_null_source_semantics(flat, nested, expected):
+    stage = _parse_stage_deploy(
+        {"stage_id": 0, "engine_extras": {"diffusion_offload_policy": POLICY}, **flat, "engine_args": nested}
+    )
+    assert stage.diffusion_offload == expected.get("diffusion_offload")
+    assert stage.diffusion_offload_policy == expected.get("diffusion_offload_policy")
+
+
+@pytest.mark.parametrize("route", ["typed", "nested", "platform_extras"])
+def test_same_source_extras_pair_stays_invalid(route):
+    from vllm_omni.config.stage_config import DeployConfig, StageDeployConfig, _apply_platform_overrides
+
+    pair = {"diffusion_offload": "module", "diffusion_offload_policy": POLICY}
+    with pytest.raises(ConfigError, match="mutually exclusive within one config source"):
+        if route == "typed":
+            StageDeployConfig(stage_id=0, engine_extras=pair)
+        elif route == "nested":
+            _parse_stage_deploy({"stage_id": 0, "engine_extras": pair, "engine_args": {"diffusion_offload": "none"}})
+        else:
+            deploy = DeployConfig(
+                stages=[StageDeployConfig(stage_id=0)],
+                platforms={"cuda": {"stages": [{"stage_id": 0, "engine_extras": pair}]}},
+            )
+            _apply_platform_overrides(deploy, "cuda")
+
+
 @pytest.fixture(scope="module")
 def serve_parser():
     from vllm_omni.entrypoints.cli.serve import OmniServeCommand
