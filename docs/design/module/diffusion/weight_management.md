@@ -845,8 +845,9 @@ preweight bytes and the largest requested tensor.
 H3 metadata cases in `test_discovery_expectations.py` exercise pure planning.
 Planning allocates no payloads, installs no hooks and reads no free device memory.
 The public none/module activation gate and legacy default remain unchanged.
-Ring execution, AllGather execution, and ordered encoder participation belong to
-later runtime units; these CPU tests make no service or performance claim.
+Rank-local ring execution is implemented by RFC #9877 unit 04-6 below.
+AllGather execution and ordered encoder participation remain later runtime work;
+these planning tests make no service or performance claim.
 
 `offload/transfer.py` supplies `UnitTransfer`, fixed Unit records, and rank-local
 registered and staged transfers for 04-5.
@@ -979,3 +980,61 @@ keeps its existing offload options. New module presets require unified; legacy
 offload flags remain rejected in unified. Advanced presets, custom policies,
 shard execution and quantization gates remain outside this profile. Native-extension forks that bypass Python's hooks remain
 unsupported.
+
+## Rank-local Unit runtime
+
+`offload/runtime.py` owns the single nonblocking execution/lifecycle lock,
+thread authorization, component yielding, Unit depths, and global streaming
+exclusion. `ring.py` owns one independent two-position table per Transport.
+`transfer.py` continues to own physical buffers, final host sources, prepared
+views, and bounded copies. Runtime binding uses `activate()` and `detach()`;
+startup retains its one-time `bind()` operation.
+
+Each rank-local ring uses the admitted top-two allocation. HEAD begins at zero;
+TAIL ends at the buffer boundary. Entry waits for readiness and binds prepared
+views. A miss replaces the side opposite the preceding Unit and updates its
+successor prediction. Prefetch runs on the copy stream and waits for the
+displaced position's compute-done event before writing. The compute stream waits
+for readiness before any model or cache hook reads weights. Normal execution
+retains the local ring; sleep and exceptional recovery drain and clear it.
+No ring Unit allocates another device backing during execution.
+
+HookRegistry ring/use hooks retain existing cache `new_forward` overrides.
+Both roots and direct tensor owners balance depth. Different streaming Units
+cannot nest, including across Transports. Current HookRegistry invokes
+`on_forward_error` for hooks whose entry completed. Runtime scope recovery
+handles propagated errors; a prefetch failure recovers immediately because its
+pre hook did not complete. Entry recovery preserves any enclosing use Unit's
+weights and depth. Neither recovery starts a collective.
+
+Managed hooks reject execution on another thread or outside `execution()`.
+Ring/use hooks reject capture; trigger hooks reject capture when yielding is
+required. Ring execution uses `no_grad`; resident/module execution uses
+`inference_mode`, with HSDP retaining `no_grad`. C17 scopes include request
+preparation, cache refresh, forward, and stepwise work. Unified dummy loads keep
+their existing gradient behavior without querying the legacy offload resolver.
+C19 dispatch scopes extension methods, including unchanged DreamZero decode
+methods, and excludes custom pipeline reinitialization so it can close runtime.
+
+Sleep yields use allocations, empties both ring tables and live bindings, and
+preserves host storage plus permanent/fixed addresses. Wake retains empty rings
+for reload. Terminal close drains through the resource ledger, removes owned
+hooks/guards, and releases local resources without CPU restoration or a new
+collective.
+
+`test_ring_rank_local.py` checks actual CPU bytes, padded fixed-buffer bounds,
+misses, interleaved DiTs, cache hooks, nesting, failure recovery, event submission
+order, and sleep/wake addresses. `test_worker_extension_scope.py` checks actual
+DreamZero dispatch and selected VAE reload. `test_runtime_runner_grad.py` checks
+the HSDP context in both runner paths. CPU stream doubles do not establish
+asynchronous CUDA safety, physical device peaks, H3 output parity, or performance.
+`test_ring_rank_local_gpu.py` exercises actual queued forwards with pinned
+asynchronous staging and synchronous pageable fallback. It checks fixed backing,
+steady live allocation, error recovery, and runtime sleep/reset. It does not
+measure allocator-reserved cache or end-to-end H3 performance.
+
+AllGather transfer still fails explicitly until RFC 04-7 supplies ordered shard
+assembly. That implementation must quarantine buffers/events/streams accessible
+to failed assembly until process exit and avoid waiting on stuck assembly during
+close. The existing ledger cleanup is not that quarantine mechanism. The public
+none/module activation boundary and legacy default remain unchanged.

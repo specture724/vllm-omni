@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Serialized resident/module execution, role-driven yielding and local cleanup."""
+"""Serialized Unit execution, ring scheduling, role-driven yielding and local cleanup."""
 
 from __future__ import annotations
 
@@ -13,6 +13,8 @@ from typing import TYPE_CHECKING
 import torch
 
 from vllm_omni.diffusion.weight_management.errors import RuntimeFault
+from vllm_omni.diffusion.weight_management.offload.plan import Transport, Trigger
+from vllm_omni.diffusion.weight_management.offload.ring import BlockRing
 from vllm_omni.diffusion.weight_management.startup import ResourceLedger
 from vllm_omni.platforms import current_omni_platform
 
@@ -37,6 +39,13 @@ class UnifiedOffloadRuntime:
         self._execution_thread: int | None = None
         self._last_component: str | None = None
         self._depths = {unit_id: 0 for unit_id in plan.units}
+        self._active_streaming: str | None = None
+        self._unavailable: str | None = None
+        self._rings = (
+            {transport: BlockRing(plan, transport, transfer) for transport in plan.rings}
+            if transfer is not None
+            else {}
+        )
 
     def grad_mode(self) -> AbstractContextManager[None]:
         """Preserve ring/HSDP version counters; use inference mode for module paths."""
@@ -90,14 +99,37 @@ class UnifiedOffloadRuntime:
         self._last_component = component
 
     def enter_unit(self, unit_id: str, path: str) -> None:
-        """Load an idle use Unit before entering its nested forward depth."""
+        """Authorize a managed owner, load ready bytes and balance nested Unit depth.
+
+        Ring Units are globally exclusive across Transports. A failed prefetch
+        recovers immediately because HookRegistry has not yet entered this hook.
+        """
         unit = self._plan.units[unit_id]
         self._require_execution(unit.component, path)
         if current_omni_platform.is_graph_capturing():
-            raise RuntimeFault("module use is unavailable during capture", component=unit.component, where=path)
+            raise RuntimeFault("managed Unit use is unavailable during capture", component=unit.component, where=path)
+        if unit.trigger is Trigger.RING and self._active_streaming not in (None, unit_id):
+            raise RuntimeFault(
+                f"streaming Unit {unit_id!r} cannot enter while {self._active_streaming!r} is active",
+                component=unit.component,
+                where=path,
+            )
         self.use_component(unit.component, path)
         assert self._transfer is not None
-        self._transfer.load(unit_id)
+        if unit.trigger is Trigger.RING:
+            ring = self._rings[unit.transport]
+            if self._active_streaming == unit_id:
+                if ring.position(unit_id) is None:
+                    raise RuntimeFault("nested streaming Unit is not resident", component=unit.component, where=path)
+            else:
+                try:
+                    ring.enter(unit_id)
+                except BaseException:
+                    self._recover_rings()
+                    raise
+                self._active_streaming = unit_id
+        else:
+            self._transfer.load(unit_id)
         self._depths[unit_id] += 1
 
     def exit_unit(self, unit_id: str) -> None:
@@ -105,12 +137,52 @@ class UnifiedOffloadRuntime:
         if self._depths[unit_id] <= 0:
             raise RuntimeFault("module Unit depth underflow", where=unit_id)
         self._depths[unit_id] -= 1
+        unit = self._plan.units[unit_id]
+        if unit.trigger is Trigger.RING and self._depths[unit_id] == 0:
+            try:
+                self._rings[unit.transport].exit(unit_id)
+            finally:
+                self._active_streaming = None
 
-    def _yield_all(self, *, reset_depths: bool = False) -> None:
+    def _clear_rings(self, transport: Transport | None = None) -> None:
+        """Reset selected drained rings and continue cleanup after a detachment failure."""
+        failures: list[BaseException] = []
+        for kind, ring in self._rings.items():
+            if transport is None or kind is transport:
+                try:
+                    ring.clear()
+                except BaseException as exc:
+                    failures.append(exc)
+        if failures:
+            raise next((exc for exc in failures if not isinstance(exc, Exception)), failures[0])
+
+    def _recover_rings(self) -> None:
+        """Drain and clear failed ring entry without yielding an enclosing use Unit."""
+        if self._transfer is not None:
+            try:
+                self._transfer.drain()
+            except BaseException as exc:
+                self._unavailable = str(exc)
+                logger.exception("runtime transfer recovery failed")
+        try:
+            self._clear_rings()
+        except BaseException as exc:
+            self._unavailable = str(exc)
+            logger.exception("runtime ring recovery failed")
+
+    def _recover(self) -> None:
+        """Reset an escaping execution without replacing its original forward error."""
+        self._recover_rings()
+        self._active_streaming = None
+        for unit_id in self._depths:
+            self._depths[unit_id] = 0
+        try:
+            self._yield_all()
+        except BaseException:
+            logger.exception("runtime forward recovery failed")
+
+    def _yield_all(self) -> None:
         """Attempt all local releases and preserve cleanup cancellation precedence."""
-        if reset_depths:
-            for unit_id in self._depths:
-                self._depths[unit_id] = 0
         failures: list[BaseException] = []
         for component in self._plan.components:
             try:
@@ -142,6 +214,8 @@ class UnifiedOffloadRuntime:
         """Reject operations before ledger transfer or after terminal close."""
         if self._closed or self._ledger is None:
             raise RuntimeFault("resident runtime is closed or uncommitted")
+        if self._unavailable is not None:
+            raise RuntimeFault(f"runtime is unavailable after: {self._unavailable}")
 
     @contextmanager
     def execution(self) -> Iterator[None]:
@@ -153,21 +227,24 @@ class UnifiedOffloadRuntime:
             self._execution_thread = get_ident()
             try:
                 yield
+                if self._active_streaming is not None or any(self._depths.values()):
+                    raise RuntimeFault("execution ended with an active Unit or nonzero depth")
+                self._clear_rings(Transport.ALLGATHER)
             except BaseException:
-                try:
-                    self._yield_all(reset_depths=True)
-                except Exception:
-                    logger.exception("runtime forward recovery failed")
+                self._recover()
                 raise
             finally:
                 self._execution_thread = None
 
     def before_sleep(self) -> None:
-        """Empty allocator cache before marking idle resident allocations asleep."""
+        """Drain and clear transient bindings while retaining host and fixed allocations."""
         with self._operation():
             self._require_live()
             if self._asleep:
                 raise RuntimeFault("resident runtime is already asleep")
+            if self._transfer is not None:
+                self._transfer.drain()
+            self._clear_rings()
             self._yield_all()
             current_omni_platform.empty_cache()
             self._asleep = True
@@ -187,6 +264,7 @@ class UnifiedOffloadRuntime:
                 return
             self._closed = True
             self._execution_thread = None
+            self._active_streaming = None
             self._last_component = None
             ledger, self._ledger = self._ledger, None
             try:
@@ -194,4 +272,5 @@ class UnifiedOffloadRuntime:
                     ledger.close()
             finally:
                 self._transfer = None
+                self._rings.clear()
                 self._depths.clear()

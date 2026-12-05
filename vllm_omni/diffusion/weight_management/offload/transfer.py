@@ -529,6 +529,21 @@ class UnitTransfer:
         """Report whether a committed Unit currently owns a device allocation."""
         return self._unit(unit_id).buffer is not None
 
+    def activate(self, unit_id: str, views: Mapping[str, torch.Tensor]) -> None:
+        """Bind canonical prepared views to every committed alias without allocating.
+
+        The scheduler supplies the Unit's normal typed views after readiness.
+        Unknown/uncommitted Units raise LifecycleError; absent views raise KeyError.
+        """
+        for name in self._unit(unit_id).unit.tensors:
+            for tensor in self._bindings[name].targets:
+                tensor.data = views[name]
+
+    def detach(self, unit_id: str) -> None:
+        """Reset committed aliases to placeholders without releasing fixed backing."""
+        for name in self._unit(unit_id).unit.tensors:
+            self._bindings[name].empty()
+
     def _wait(self) -> None:
         """Attempt every staging completion before propagating the first failure."""
         failures = []
@@ -564,8 +579,7 @@ class UnitTransfer:
     def _release(self, state: UnitRecord) -> None:
         """Restore every alias to placeholders before releasing a Unit allocation."""
         try:
-            for name in state.unit.tensors:
-                self._bindings[name].empty()
+            self.detach(state.unit.unit_id)
         finally:
             state.close()
 
@@ -612,6 +626,8 @@ class UnitTransfer:
                         spans[-1] = (previous.as_strided((previous.numel() + raw.numel(),), (1,)), start)
                         continue
                 spans.append((raw, offset))
+            if self._ctx.faults is not None:
+                self._ctx.faults.hit("offload_runtime_load", self._ctx.rank)
             with current_omni_platform.stream(stream) if stream is not None else nullcontext():
                 for raw, offset in spans:
                     if unit_id in self._registered_units:
@@ -643,7 +659,9 @@ class UnitTransfer:
         """Copy retained host spans directly or through bounded chunks on the compute stream."""
         state = self._unit(unit_id)
         if state.unit.trigger is Trigger.RING or state.unit.transport is Transport.ALLGATHER:
-            raise RuntimeFault("streaming/AllGather execution requires RFC 04-6/04-7", where=unit_id)
+            raise RuntimeFault(
+                "use loading requires a rank-local use Unit", component=state.unit.component, where=unit_id
+            )
         if state.buffer is not None:
             return
         try:
@@ -656,9 +674,7 @@ class UnitTransfer:
                 )
             self.copy_into(unit_id, state.buffer)
             self._wait()
-            for name in state.unit.tensors:
-                for tensor in self._bindings[name].targets:
-                    tensor.data = state.views[name]
+            self.activate(unit_id, state.views)
         except BaseException as exc:
             try:
                 if self._ctx.device.type != "cpu":

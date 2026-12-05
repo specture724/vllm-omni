@@ -275,15 +275,15 @@ def test_replacement_rebuilds_final_ring_views_or_rejects_growth(fixed_case, gro
         runtime.close()
 
 
-def test_old_runtime_rejects_streaming_instead_of_module_copy(fixed_case):
+def test_use_loader_rejects_streaming_without_scheduling(fixed_case):
+    """The use loader cannot bypass ring readiness and compute-completion scheduling."""
     from vllm_omni.diffusion.weight_management.errors import RuntimeFault
 
     case = fixed_case
     tx = case.planner.prepare_materialization(case.model, case.plan, case.storage)
     runtime = tx.commit(seal(case, tx))
-    with pytest.raises(RuntimeFault, match="04-6/04-7"):
-        with runtime.execution():
-            case.model.dit.blocks[0](torch.ones(1, 3))
+    with pytest.raises(RuntimeFault, match="rank-local use Unit"):
+        runtime._transfer.load(next(iter(case.plan.units)))
     with runtime.grad_mode():
         assert not torch.is_inference_mode_enabled()
     runtime.close()

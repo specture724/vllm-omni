@@ -2688,6 +2688,7 @@ class WorkerWrapperBase:
             The worker class (potentially extended)
         """
         worker_class = self.base_worker_class
+        self._extension_methods: frozenset[str] = frozenset()
 
         # If custom pipeline initialization is requested, use CustomPipelineWorkerExtension.
         if self.uses_custom_pipeline:
@@ -2700,7 +2701,12 @@ class WorkerWrapperBase:
                 worker_extension_cls = resolve_obj_by_qualname(self.worker_extension_cls)
             else:
                 worker_extension_cls = self.worker_extension_cls
-            extended_calls = []
+            extended_calls = [
+                attr
+                for attr in dir(worker_extension_cls)
+                if not attr.startswith("__") and callable(getattr(worker_extension_cls, attr))
+            ]
+            self._extension_methods = frozenset(extended_calls)
 
             if worker_extension_cls not in worker_class.__bases__:
                 # Check for conflicts between worker and extension
@@ -2713,9 +2719,6 @@ class WorkerWrapperBase:
                             f"{attr}, which may conflict with worker extension "
                             f"class {worker_extension_cls}."
                         )
-                    if callable(getattr(worker_extension_cls, attr)):
-                        extended_calls.append(attr)
-
                 # Dynamically inherit the worker extension class
                 class_name = f"{worker_class.__name__}With{worker_extension_cls.__name__}"
                 worker_class = type(class_name, (worker_extension_cls, worker_class), {})
@@ -2800,7 +2803,11 @@ class WorkerWrapperBase:
 
     def execute_method(self, method: str | bytes, *args, **kwargs) -> Any:
         """
-        Execute a method on the worker.
+        Execute a worker method, authorizing extension calls in the weight runtime.
+
+        Extension arguments and results retain their upstream arbitrary types.
+        Custom pipeline reinitialization closes/rebuilds runtime and runs outside
+        the execution scope. Legacy and dummy loads retain direct invocation.
 
         Args:
             method: Method name (str) or serialized callable (bytes)
@@ -2818,6 +2825,14 @@ class WorkerWrapperBase:
             #    query to `self.worker`, the method will be called on the worker
             assert isinstance(method, str), "Method must be str"
             func = getattr(self.worker, method)
+            if method in self._extension_methods and (
+                getattr(func, "__func__", func) is not CustomPipelineWorkerExtension.re_init_pipeline
+            ):
+                handle = getattr(getattr(self.worker, "model_runner", None), "weight_stack", None)
+                runtime = getattr(handle, "runtime", None)
+                if runtime is not None:
+                    with runtime.execution():
+                        return func(*args, **kwargs)
             return func(*args, **kwargs)
 
         except Exception as e:

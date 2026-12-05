@@ -1,6 +1,8 @@
 # adapted from sglang and fastvideo
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""OmniDiffusionConfig and request/output records shared across diffusion boundaries."""
+
 import copy
 import json
 import math
@@ -1065,6 +1067,12 @@ class VideoOutputTransportConfig:
 
 @dataclass
 class OmniDiffusionConfig:
+    """Own resolved diffusion settings and worker-populated runtime state.
+
+    Sharing and deployment state are excluded from construction, representation
+    and equality; public inputs pass through ``from_kwargs`` normalization.
+    """
+
     # Model and path configuration (for convenience)
     stage_id: int = 0
 
@@ -1468,8 +1476,8 @@ class OmniDiffusionConfig:
 
     # Supplementary model specific parameters
     extras: dict[str, Any] = field(default_factory=dict)
-    weight_sharing: "SharedWeightGroupConfig | None" = field(default=None, init=False, repr=False, compare=False)
 
+    weight_sharing: "SharedWeightGroupConfig | None" = field(default=None, init=False, repr=False, compare=False)
     deployment_id: str | None = field(default=None, init=False, repr=False, compare=False)
 
     @property

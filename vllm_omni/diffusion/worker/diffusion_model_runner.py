@@ -1124,6 +1124,12 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         in_diffusion_kv_memory_profile: bool = False,
         diffusion_kv_metadata: list[DiffusionKVMetadata] | None = None,
     ) -> BatchRunnerOutput:
+        """Run ``reqs`` with ``od_config`` inside one weight execution scope.
+
+        Preparation, cache refresh and pipeline forward share the selected
+        gradient context. Return per-request outputs; raise ValueError for
+        missing prompts and RuntimeError for unsupported request batching.
+        """
         assert self.pipeline is not None, "Model not loaded. Call load_model() first."
         if not reqs:
             return BatchRunnerOutput.from_list([])
@@ -1150,13 +1156,13 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         runtime = handle.runtime if handle is not None else None
         if runtime is not None:
             execution_context = runtime.execution()
-            grad_context = runtime.grad_mode()
+            grad_context = torch.no_grad() if od_config.parallel_config.use_hsdp else runtime.grad_mode()
         else:
             # Use no_grad() for HSDP compatibility, inference_mode() otherwise for
             # better perf. HSDP2's fully_shard pre-forward hooks need tensor version
             # counters, which inference tensors do not track.
             use_hsdp = od_config.parallel_config.use_hsdp
-            use_distributed_offload = resolve_offload_strategy(self.od_config) in (
+            use_distributed_offload = not is_unified(self.od_config) and resolve_offload_strategy(self.od_config) in (
                 OffloadStrategy.DISTRIBUTED_LAYER_WISE,
                 OffloadStrategy.SUBMODULE,
             )
@@ -1970,7 +1976,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         runtime = handle.runtime if handle is not None else None
         if runtime is not None:
             execution_context = runtime.execution()
-            grad_context = runtime.grad_mode()
+            grad_context = torch.no_grad() if self.od_config.parallel_config.use_hsdp else runtime.grad_mode()
         else:
             use_hsdp = self.od_config.parallel_config.use_hsdp
             grad_context = torch.no_grad() if use_hsdp else torch.inference_mode()

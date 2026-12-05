@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""HookRegistry component/use hooks with reversible per-module ownership."""
+"""HookRegistry ring/use/trigger hooks with reversible per-module ownership."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from torch import nn
 from vllm_omni.diffusion.hooks.base import HookRegistry, ModelHook
 from vllm_omni.diffusion.weight_management.errors import CommitError, RuntimeFault
 from vllm_omni.diffusion.weight_management.interfaces import StartupContext
-from vllm_omni.diffusion.weight_management.offload.plan import PlacementPlan
+from vllm_omni.diffusion.weight_management.offload.plan import PlacementPlan, Trigger
 from vllm_omni.diffusion.weight_management.startup import ResourceKind, ResourceLedger
 
 if TYPE_CHECKING:
@@ -46,7 +46,7 @@ class _ComponentHook(ModelHook):
 
 
 class _UseHook(_ComponentHook):
-    """Balance use-Unit entry on normal returns and registry exceptional exits."""
+    """Balance managed Unit entry on normal returns and registry exceptional exits."""
 
     def __init__(self, runtime: UnifiedOffloadRuntime, unit_id: str, component: str, path: str) -> None:
         """Bind one canonical Unit without replacing any existing cache forward."""
@@ -86,7 +86,12 @@ def install_hooks(
                 raise CommitError("module belongs to multiple transfer Units", component=unit.component, where=path)
             targets.setdefault(
                 id(module),
-                (module, "_weight_stack_use", _UseHook(runtime, unit.unit_id, unit.component, path), unit.unit_id),
+                (
+                    module,
+                    "_weight_stack_ring" if unit.trigger is Trigger.RING else "_weight_stack_use",
+                    _UseHook(runtime, unit.unit_id, unit.component, path),
+                    unit.unit_id,
+                ),
             )
     for component in sorted(plan.triggers):
         for path in plan._catalog.entries[component].roots:
