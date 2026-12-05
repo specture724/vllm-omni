@@ -943,8 +943,8 @@ registered or bounded staged bytes into a ring-position Unit byte slice or a
 shard-slot buffer. It uses final record offsets, preserves live placeholders,
 and leaves readiness and scheduling to its caller. Use-triggered loading reuses
 this primitive before waiting and rebinding its live tensors.
-Ring scheduling and AllGather execution remain RFC 04-6 and 04-7. The current
-runtime rejects their execution explicitly; advanced configuration remains gated.
+Rank-local ring scheduling is implemented. AllGather execution remains RFC 04-7
+and fails explicitly; public advanced configuration remains gated.
 
 `offload/hooks.py` uses the existing HookRegistry without replacing cache
 `new_forward` implementations. Unit roots and direct tensor owners enter a
@@ -959,7 +959,8 @@ yields local Units and retains sealed host bytes for a later request. Sleep
 yields Units before allocator sleep; wake permits fresh copies. Close drains
 copies and compute before dropping device storage, removes owned hooks/guards
 and closes host storage locally. Capture cannot load or yield managed Units.
-Ring scheduling, AllGather execution and compilation are not supplied.
+Rank-local rings use the fixed resources described below. AllGather execution
+and compilation remain unavailable.
 `offload/test_module_runtime.py` exercises real CPU forwards, nested failures,
 cache-hook composition, role transitions, thread ownership and sleep/wake.
 
