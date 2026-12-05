@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Inspect real small H3 native structures and preserve registry coverage limits."""
 
 import json
 from pathlib import Path
@@ -31,7 +30,6 @@ HERE = Path(__file__).parent
 
 
 def test_registry_expectations_preserve_actual_construction_status():
-    """A failed constructor remains unsupported rather than an empty discovery success."""
     import yaml
 
     expected = yaml.safe_load((HERE / "expectations/discovery.yaml").read_text())
@@ -46,7 +44,6 @@ def test_registry_expectations_preserve_actual_construction_status():
 
 @pytest.mark.parametrize("loaded", [True, False])
 def test_native_h3_dit_and_qwen_declarations(unified, single_rank_tp, tmp_path, loaded, monkeypatch):
-    """Use actual native classes, including the rank without encoder tensors."""
     from vllm_omni.platforms import current_omni_platform
 
     monkeypatch.setattr(
@@ -127,7 +124,6 @@ def test_native_h3_dit_and_qwen_declarations(unified, single_rank_tp, tmp_path, 
 
 @pytest.mark.parametrize("mode", ["full", "encode", "decode"])
 def test_native_h3_vae_wrapper_roots(unified, native_checkpoint, mode):
-    """Walk actual native VAE halves through the canonical remote.model wrappers."""
     with StructureContext() as context:
         pipeline = nn.Module()
         options = dict(

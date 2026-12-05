@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Resident plans preserve ownership and record topology without allocation."""
 
 from dataclasses import FrozenInstanceError, replace
 from multiprocessing.reduction import ForkingPickler

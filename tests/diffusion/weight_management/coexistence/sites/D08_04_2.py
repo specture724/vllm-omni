@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Register the shared catalog query mode selector."""
 
 from tests.diffusion.weight_management.coexistence.registry import CoexistenceRow
 

@@ -44,13 +44,11 @@ _PIPELINES: list[nn.Module] = []
 
 @pytest.fixture(autouse=True)
 def retain_registered_pipelines():
-    """Keep each startup pipeline live through its test without changing weak lookup."""
     yield
     _PIPELINES.clear()
 
 
 def catalog(*entries, **facts):
-    """Pair final metadata with fresh registered tensor-bearing component roots."""
     model = nn.Module()
     for entry in entries:
         child = nn.Module()
@@ -189,7 +187,6 @@ def test_dtype_layout_data_residency_and_transients(offloader, module_policy):
 
 
 def test_planning_is_pure_and_selection_receives_declaration_order(offloader, module_policy, monkeypatch):
-    """Planning uses catalog metadata, with no telemetry, tensor allocation or payload reads."""
     entries = catalog(component("z_text", "text_encoder"), component("a_dit", "dit"))
     calls = []
 

@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Real Linux shard reservations retain owned bytes and reclaim completed pages."""
 
 import ctypes
 import gc
@@ -54,7 +53,6 @@ def shard_layout(entries, *, cold="thin", count=4, rank=1, units=None):
         staging_bytes=0,
     )
     result = layout(entries, request)
-    # These host-only tests exercise the storage after group confirmation, without a process group.
     object.__setattr__(result, "_bound", True)
     return result
 
@@ -170,7 +168,6 @@ def test_seal_flushes_allowed_missing_completion_and_preserves_padding(cold):
     plan, storage = allocate(entries, cold=cold, count=3, rank=2)
     tensor = storage.view("a.weight")
     tensor.fill_(29)
-    # FinalManifest is Loader's semantic completeness authority, including allowed missing outputs.
     storage.seal(final_manifest(entries, {entries[0].name: tensor}))
     group = plan.sharded[0].units[0].groups[0]
     identity = storage.ranges(unit("a", "a.weight"))[0]
@@ -444,7 +441,6 @@ def test_mapping_discard_checks_kernel_errno(monkeypatch):
 
 
 def mixed_storage(deployment, *, scoped=True, local=True, sysapi=None):
-    """Allocate through the production manager and real election, with synthetic shard coordinates."""
     entries: tuple[Entry, ...] = (entry("a.shard", PAGE * 4),)
     units = [ShardUnitRequest("a.shard", "a", "sharded", ("a.shard",))]
     if local:

@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Repeated topology follows final metadata, owned registrations and explicit paths."""
 
 from dataclasses import replace
 from types import SimpleNamespace
@@ -28,8 +27,6 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
 
 class Block(nn.Module):
-    """Give each executable element a controllable metadata extent."""
-
     def __init__(self, size=4):
         super().__init__()
         self.weight = nn.Parameter(torch.empty(size, device="meta"))
@@ -39,24 +36,20 @@ class Block(nn.Module):
 
 
 class InheritedBlock(Block):
-    """Exercise inherited executable forwards."""
+    pass
 
 
 class NoForward(nn.Module):
-    """Carry weights without defining an executable forward."""
-
     def __init__(self, size=4):
         super().__init__()
         self.weight = nn.Parameter(torch.empty(size, device="meta"))
 
 
 class ListSubclass(nn.ModuleList):
-    """Retain ModuleList semantics through a subclass."""
+    pass
 
 
 class CustomContainer(nn.Module):
-    """Traversal must use registrations even when custom iteration is unavailable."""
-
     def __iter__(self):
         raise AssertionError("do not iterate custom containers")
 
@@ -131,7 +124,6 @@ def test_qualified_outer_lists_suppress_nested_lists_only_after_global_threshold
     body.later = pair(80)
     model, catalog = assemble(body)
     assert discover_blocks(catalog)["body"] == ("later",)
-    # At a lower B both outer elements qualify; their nested lists are pruned.
     body.later = pair(16)
     catalog = build_catalog(model)
     assert discover_blocks(catalog)["body"] == ("outer", "later")
@@ -200,7 +192,6 @@ def test_final_quant_overlay_data_and_strided_extents_count_once(monkeypatch):
     monkeypatch.setattr(torch.Tensor, "numel", no_payload)
     monkeypatch.setattr(torch.Tensor, "untyped_storage", no_payload)
     monkeypatch.setattr(torch, "empty", no_payload)
-    # 13 + 4 + 3 elements reach the exact size of the other candidate.
     assert discover_blocks(catalog)["body"] == ("final", "other")
     assert all(tensor.device.type == "meta" for tensor in model.parameters())
 
@@ -350,7 +341,6 @@ def test_each_final_tensor_kind_uses_final_dtype_not_live_preweights(kind):
         for tensor in entry.tensors
     )
     catalog = registered_catalog(model, {"body": replace(entry, tensors=tensors)})
-    # Final extents are 16 and 64 bytes, exactly the inclusive quarter boundary.
     assert discover_blocks(catalog)["body"] == ("final", "large")
 
 
@@ -368,7 +358,7 @@ def test_aliases_inside_one_element_do_not_inflate_global_threshold():
 
 
 class SequentialSubclass(nn.Sequential):
-    """Explicit declarations accept Sequential subclasses."""
+    pass
 
 
 @pytest.mark.parametrize("container", [ListSubclass, SequentialSubclass])

@@ -119,13 +119,11 @@ def resident_inputs(monkeypatch):
 
 @pytest.fixture
 def resident(resident_inputs):
-    """Plan once after constructing a live model and registered catalog."""
     resident_inputs.plan = resident_inputs.offloader.plan(resident_inputs.catalog, topology(), None)
     return resident_inputs
 
 
 def registered_catalog(model, entries, declaration_order=None, **facts):
-    """Register final test metadata against a fresh catalog's real module ownership."""
     source = build_catalog(model)
     owners = {}
     for entry in source.entries.values():
@@ -135,7 +133,6 @@ def registered_catalog(model, entries, declaration_order=None, **facts):
                 try:
                     owners[path] = source.module_owner(path)
                 except PlanningError:
-                    # Invalid ownership fixtures retain their own deferred diagnostics.
                     pass
     catalog = ComponentCatalog(entries, declaration_order or tuple(entries), module_owners=owners, **facts)
     _CATALOGS[model] = catalog

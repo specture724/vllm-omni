@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Private shard reservations and synchronous completed-boundary reclamation."""
 
 from __future__ import annotations
 
@@ -306,7 +305,6 @@ class ShardHostStorage:
                     final_tensors.append(tensor)
                 if changed:
                     final = self._relayout(component, tuple(final_tensors))
-                    # Validate replacement metadata and live layouts before copying any payload.
                     live = {t.name: final_manifest.live(t.name)[0] for t in final.tensors}
                     validate_bindings({t.name: t for t in final.tensors}, final_manifest, live)
                     self._replace_component(component, final, final_manifest)
