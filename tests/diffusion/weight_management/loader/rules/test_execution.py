@@ -435,6 +435,100 @@ def test_runtime_dtype_includes_persistent_and_nonpersistent_buffers(load):
     assert torch.equal(model.part.scale, torch.full((2,), 2.125))
 
 
+@pytest.mark.parametrize("kind", ["runtime", "fp32", "layout"])
+@pytest.mark.parametrize("boundary", ["same", "nested", "sibling", "outside"])
+@pytest.mark.parametrize("persistent", [True, False])
+def test_conflicting_shared_buffer_rules_fail_before_rebinding(tmp_path, monkeypatch, kind, boundary, persistent):
+    owner = object()
+    set_process_weight_stack(WeightStack.UNIFIED, owner=owner)
+    loader = UnifiedLoader(context_for(tmp_path))
+    original = torch.arange(16, dtype=torch.float16).reshape(2, 2, 2, 2)
+    model = None
+
+    def table(path):
+        if kind == "runtime":
+            return replace(TABLE, runtime_dtype=(RuntimeDtype(path, torch.float64),))
+        if kind == "fp32":
+            return replace(TABLE, keep_fp32=(KeepFp32(f"{path}.scale" if path else "scale", "checkpoint"),))
+        return replace(TABLE, memory_format=(MemoryFormatRule(path, "channels_last"),))
+
+    def construct():
+        nonlocal model
+        model = nn.Module()
+        model.part = part(weight=(2,))
+        model.part.a = nn.Module()
+        model.part.b = nn.Module()
+        for module in (model.part.a, model.part.b):
+            module.register_buffer("scale", original, persistent=persistent)
+        declare_components(model, (ComponentDecl("part", "dit", "part"),))
+        source = WeightSource(str(tmp_path))
+        if boundary == "outside":
+            model.other = model.part.b
+            del model.part.b
+        if boundary in ("same", "nested"):
+            declare_weights(model.part, sources=source, rules=table("a"))
+            if boundary == "nested":
+                declare_weights(model.part.b, sources=source, rules=TABLE)
+        else:
+            declare_weights(model.part.a, sources=source, rules=table(""))
+            if boundary == "sibling":
+                declare_weights(model.part.b, sources=source, rules=None)
+        return model
+
+    monkeypatch.setattr(loader, "_construct", construct)
+    try:
+        with pytest.raises(ConstructionError, match="aliased buffer.*conflicting"):
+            loader.build_structure()
+        assert model is not None
+        other = model.other if boundary == "outside" else model.part.b
+        assert model.part.a.scale is other.scale is original
+        assert original.dtype == torch.float16
+        assert original.stride() == (8, 4, 2, 1)
+        assert torch.equal(original.flatten(), torch.arange(16, dtype=torch.float16))
+    finally:
+        loader.close()
+        clear_process_weight_stack(owner=owner)
+
+
+@pytest.mark.parametrize("kind", ["runtime", "fp32", "inactive_fp32", "layout"])
+@pytest.mark.parametrize("persistent", [True, False])
+def test_compatible_shared_buffer_rules_preserve_identity_and_values(load, kind, persistent):
+    original = torch.arange(16, dtype=torch.float16).reshape(2, 2, 2, 2)
+
+    def factory():
+        module = part(weight=(2,))
+        for name in ("a", "b"):
+            child = nn.Module()
+            child.register_buffer("scale", original, persistent=persistent)
+            module.add_module(name, child)
+        return module
+
+    if kind == "runtime":
+        table = replace(TABLE, runtime_dtype=(RuntimeDtype("*", torch.float64),))
+        expected = original.double()
+    elif kind == "fp32":
+        table = replace(TABLE, keep_fp32=(KeepFp32("*.scale", "checkpoint"),))
+        expected = original.float()
+    elif kind == "inactive_fp32":
+        table = replace(TABLE, keep_fp32=(KeepFp32("a.scale", "checkpoint", stage_dtypes=(torch.float64,)),))
+        expected = original
+    else:
+        table = replace(TABLE, memory_format=(MemoryFormatRule("*", "channels_last"),))
+        expected = original.to(memory_format=torch.channels_last)
+    state = {"weight": torch.ones(2)}
+    if persistent:
+        state["a.scale"] = original.clone()
+    loader, model, storage, _ = load(table, state, factory)
+    assert model.part.a.scale is model.part.b.scale
+    assert model.part.a.scale.stride() == expected.stride()
+    torch.testing.assert_close(model.part.a.scale, expected, rtol=0, atol=0)
+    loader.write(model, storage, Transaction(storage))
+    loader.finalize(model, storage)
+    assert model.part.a.scale is model.part.b.scale
+    assert model.part.a.scale.stride() == expected.stride()
+    torch.testing.assert_close(model.part.a.scale, expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("kind", ["merge", "stack"])
 def test_conversion_capture_groups_partition_layers_and_sort_experts(load, kind):
     state = {

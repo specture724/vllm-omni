@@ -177,6 +177,11 @@ parameters reject quantization methods through deferred catalog diagnostics;
 planning reports the affected module and method. Qualified post-construction
 callbacks run during HF dispatch before source declaration.
 
+Buffer dtype and memory-format rules retain object aliases across declaration
+boundaries. Construction compares each alias's final dtype and stride, including
+unselected aliases and native declarations. Conflicting requirements fail before
+buffer rebinding. Compatible aliases share one converted tensor.
+
 The reader applies regex ignore patterns and ordered regex renames, ordered source-pattern merges,
 and naturally ordered stacks to metadata/lazy tensors. Later declared sources
 win duplicate keys before conversion. Merges and stacks retain bounded lazy view

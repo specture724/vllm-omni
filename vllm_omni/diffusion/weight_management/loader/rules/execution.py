@@ -83,6 +83,13 @@ def construction_facts(
     modules = _modules(model)
     source_owners, _ = _sources(modules, {id(item.module): item for item in declarations})
     paths = {id(module): path for path, module in reversed(tuple(modules.items()))}
+    buffers: dict[int, list[tuple[str, nn.Module, str, torch.Tensor]]] = {}
+    buffer_specs: dict[tuple[int, str], tuple[torch.dtype, torch.memory_format]] = {}
+    for path, module in modules.items():
+        for name, tensor in module._buffers.items():
+            if tensor is not None:
+                full_name = f"{path}.{name}" if path else name
+                buffers.setdefault(id(tensor), []).append((full_name, module, name, tensor))
     dtypes: dict[str, torch.dtype] = {}
     identities: dict[str, list[str]] = {}
     violations: list[str] = []
@@ -145,7 +152,6 @@ def construction_facts(
                         path = f"{prefix}{parent_path}".rstrip(".")
                         no_quantization.append(path)
                         violations.append(f"{path}: fp32 rule conflicts with {type(method).__qualname__}")
-        buffers: dict[int, torch.Tensor] = {}
         for path, module in declaration.module.named_modules():
             if id(module) in carved:
                 continue
@@ -154,15 +160,14 @@ def construction_facts(
                 if tensor is None or not tensor.is_floating_point():
                     continue
                 selected = any(_runtime_matches(rule, relative, ctx.device.type) for rule in table.runtime_dtype)
-                selected |= any(fnmatch.fnmatchcase(relative, rule.pattern) for rule in table.keep_fp32)
+                selected |= any(
+                    fnmatch.fnmatchcase(relative, rule.pattern)
+                    and (not rule.stage_dtypes or stage in rule.stage_dtypes)
+                    for rule in table.keep_fp32
+                )
                 if selected:
                     dtype, _ = value_dtype(table, relative, stage, ctx.device.type)
-                    if id(tensor) not in buffers:
-                        buffers[id(tensor)] = tensor.to(dtype=dtype)
-                    replacement = buffers[id(tensor)]
-                    if replacement.dtype != dtype:
-                        raise ConstructionError("aliased buffer has conflicting final dtypes", where=prefix + relative)
-                    module._buffers[name] = replacement
+                    buffer_specs[id(module), name] = (dtype, torch.preserve_format)
         for rule in table.memory_format:
             if rule.platforms and ctx.device.type not in rule.platforms:
                 continue
@@ -178,11 +183,19 @@ def construction_facts(
             memory_format = getattr(torch, rule.format)
 
             def convert(tensor: torch.Tensor) -> torch.Tensor:
-                """Apply layout only to rank-four/five tensors, as Module.to does."""
-                return tensor.to(memory_format=memory_format) if tensor.ndim in (4, 5) else tensor
+                """Convert parameters here; buffers are validated and converted by alias group."""
+                return (
+                    tensor.to(memory_format=memory_format)
+                    if tensor.ndim in (4, 5) and id(tensor) not in buffers
+                    else tensor
+                )
 
             for path, module in declaration.module.named_modules():
                 if id(module) not in carved and id(module) in selected_modules:
+                    for name, tensor in module._buffers.items():
+                        if tensor is not None and tensor.ndim in (4, 5):
+                            dtype, _ = buffer_specs.get((id(module), name), (tensor.dtype, torch.preserve_format))
+                            buffer_specs[id(module), name] = (dtype, memory_format)
                     module._apply(convert, recurse=False)
         for component in components:
             roots = (component.path,) if isinstance(component.path, str) else component.path
@@ -191,6 +204,28 @@ def construction_facts(
                 for path in roots
             ):
                 identities.setdefault(component.name, []).append(table.identity)
+    conversions: dict[int, tuple[torch.dtype, torch.memory_format]] = {}
+    for identity, entries in buffers.items():
+        selected_specs = [
+            buffer_specs[id(module), name] for _, module, name, _ in entries if (id(module), name) in buffer_specs
+        ]
+        if not selected_specs:
+            continue
+        expected = None
+        for path, module, name, tensor in entries:
+            dtype, memory_format = buffer_specs.get((id(module), name), (tensor.dtype, torch.preserve_format))
+            layout_target = torch.empty_strided(tensor.shape, tensor.stride(), dtype=tensor.dtype, device="meta").to(
+                dtype=dtype, memory_format=memory_format
+            )
+            layout = (layout_target.dtype, layout_target.stride())
+            if expected is not None and layout != expected:
+                raise ConstructionError("aliased buffer has conflicting final dtype or layout", where=path)
+            expected = layout
+        conversions[identity] = selected_specs[0]
+    for identity, (dtype, memory_format) in conversions.items():
+        replacement = buffers[identity][0][3].to(dtype=dtype, memory_format=memory_format)
+        for _, module, name, _ in buffers[identity]:
+            module._buffers[name] = replacement
     return StructureFacts(
         final_dtypes=dtypes,
         components={name: ComponentFacts(tuple(dict.fromkeys(values))) for name, values in identities.items()},
