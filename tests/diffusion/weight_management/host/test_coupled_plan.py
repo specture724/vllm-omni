@@ -124,7 +124,6 @@ def test_private_closure_preserves_unconnected_sets_and_charges_full_rank_demand
         )
         for rank in range(6)
     )
-    # 4 private W + 1 shared W + 6 producer transients = 560.
     records = tuple(replace(record, available_bytes=559) for record in records)
     with pytest.raises(HostCapacityError, match="private_local=400.*transient=60"):
         admit(topo, plan, records)

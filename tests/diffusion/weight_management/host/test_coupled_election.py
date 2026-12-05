@@ -155,7 +155,6 @@ def worker(global_rank, replicas, port, deployment, scenario, early, late, finis
         )
         fingerprints = exchange(channel, "point1_fingerprints", fingerprint)
         sharing = manager.share_plan(topology, fingerprints)
-        # Independent elections would deterministically let A win TP0 and B win TP1.
         if not delayed and replicas == 2 and scenario == "success":
             first = (replica, rank) in ((0, 0), (1, 1))
             if not first:
@@ -232,7 +231,6 @@ def worker(global_rank, replicas, port, deployment, scenario, early, late, finis
         phase = "seal"
         storage.seal(final)
         values = {name: tensor.item() for name, tensor in tensors.items()}
-        # Observe a real shared mapping identity, not the manager's reported role alone.
         pointer = tensors[NAMES[0]].data_ptr()
         inode = next(
             int(fields[4])

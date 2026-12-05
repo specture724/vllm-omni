@@ -114,7 +114,6 @@ def test_old_epoch_orphan_does_not_block_reconstruction_or_capture_late_consumer
         )
         assert old_records[0].owner_startup_id != new_records[0].owner_startup_id
         assert set(old_names).isdisjoint(new_names)
-        # An already sealed new owner wins late attachment despite the old surviving listener.
         _, late_records, late_storage, late_names = generation(deployment, secrets.token_hex(16))
         assert all(record.outcome == "remote" for record in late_records)
         assert tuple(late_names) == new_names
