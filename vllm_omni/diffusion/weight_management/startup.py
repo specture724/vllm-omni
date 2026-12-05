@@ -542,6 +542,11 @@ class _Startup:
         self.enter(LoadState.PLANNED)
 
     def preflight(self) -> None:
+        """Prepare source metadata and enter SOURCES_PREPARED without payload reads.
+
+        Publish declared write groups and exact local-host tensor membership for
+        replica confirmation and producer assignment.
+        """
         assert self.loader is not None and self.hwm is not None
         self.preflight_ = self.loader.preflight(self.catalog, self.plan_)
         self.layout = self.hwm.layout(self.plan_, self.preflight_.expected_manifest)

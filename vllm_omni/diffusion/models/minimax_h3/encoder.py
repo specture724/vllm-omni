@@ -1253,6 +1253,11 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         return None
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        """Consume source weights and return the fully loaded parameter names.
+
+        Unified quantization sorts lazy descriptors by destination layer before
+        reading payloads so each layer's preweights can be released together.
+        """
         from .checkpoint_quantization import FastH3NVFP4Config
 
         serialized_map = self.quant_config.weight_map if isinstance(self.quant_config, FastH3NVFP4Config) else {}

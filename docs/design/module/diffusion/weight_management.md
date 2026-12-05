@@ -418,7 +418,6 @@ injectable SysApi boundary; allocation and reopen fault points are wired.
 producers and an external consumer, disjoint direct writes, one backing inode,
 RO/seal checks, late handoff, producer death, owner-exit survival and cleanup.
 These CPU proofs do not establish H3 output parity or sharing performance.
-The full fork descriptor registry remains the separate 03-8 task.
 
 Private storage uses anonymous process-private mappings with `MADV_DONTFORK`.
 The Loader receives strided canonical CPU views during writing. Seal checks
@@ -583,5 +582,7 @@ fallback remains available. VAEs stay resident. `none` or an omitted preset keep
 resident. Python, CLI and stage configuration preserve the preset through the
 same engine projection as the stack selector. Legacy remains the default and
 keeps its existing offload options. New module presets require unified; legacy
-offload flags remain rejected in unified. Advanced presets, custom policies, actual shard storage, full fork cleanup,
-quantization gates and registration fast paths remain outside this profile.
+offload flags remain rejected in unified. Advanced presets, custom policies,
+actual shard storage, quantization gates and registration fast paths remain
+outside this profile. Native-extension forks that bypass Python's hooks remain
+unsupported.
