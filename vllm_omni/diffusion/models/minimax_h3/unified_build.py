@@ -104,6 +104,12 @@ def write_native_vae(
     tensors = _native_tensors(module)
     written: set[str] = set()
     for name, tensor in weights:
+        suffix = name.rsplit(".", 1)[-1]
+        if name not in tensors and suffix in ("weight_g", "weight_v"):
+            original = "original0" if suffix == "weight_g" else "original1"
+            mapped = name.removesuffix(suffix) + f"parametrizations.weight.{original}"
+            if mapped in tensors:
+                name = mapped
         if name not in tensors or name in written:
             raise ValueError(f"unexpected or duplicate native H3 VAE weight {name!r}")
         if load_dtypes is not None:

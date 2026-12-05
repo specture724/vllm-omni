@@ -136,6 +136,58 @@ def test_vae_writer_preserves_each_tensor_load_dtype_before_final_storage():
     torch.testing.assert_close(module.filter, source, rtol=0, atol=0)
 
 
+def _weight_norm_codec():
+    """Build the released decoder's actual convolution parametrization."""
+    model = nn.Module()
+    model.decoder = nn.Module()
+    model.decoder.conv_post = torch.nn.utils.parametrizations.weight_norm(nn.Conv1d(8, 1, 7, bias=False))
+    return model
+
+
+@pytest.mark.parametrize("old_keys", [False, True])
+def test_vae_writer_loads_released_weight_norm_keys_with_native_rounding(old_keys):
+    model = _weight_norm_codec()
+    reference = _weight_norm_codec().bfloat16()
+    canonical = tuple(model.state_dict())
+    values = [torch.full_like(tensor, 1.003) for tensor in model.state_dict().values()]
+    names = ("decoder.conv_post.weight_g", "decoder.conv_post.weight_v") if old_keys else canonical
+    weights = list(zip(names, values, strict=True))
+    reference.load_state_dict(dict(weights), strict=True)
+    reference.float()
+    identities = {name: id(parameter) for name, parameter in model.named_parameters()}
+    written = write_native_vae(model, weights, load_dtypes=dict.fromkeys(canonical, torch.bfloat16))
+    assert written == set(canonical)
+    assert identities == {name: id(parameter) for name, parameter in model.named_parameters()}
+    for name, actual in model.state_dict().items():
+        torch.testing.assert_close(actual, reference.state_dict()[name], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("old_first", [False, True])
+def test_vae_writer_rejects_old_and_new_weight_norm_duplicates(old_first):
+    model = _weight_norm_codec()
+    canonical, value = next(iter(model.state_dict().items()))
+    old = "decoder.conv_post.weight_g"
+    names = (old, canonical) if old_first else (canonical, old)
+    with pytest.raises(ValueError, match="duplicate.*parametrizations.weight.original0"):
+        write_native_vae(model, [(name, value) for name in names])
+
+
+def test_vae_writer_requires_both_released_weight_norm_originals():
+    model = _weight_norm_codec()
+    value = next(iter(model.state_dict().values()))
+    with pytest.raises(ValueError, match="missing.*parametrizations.weight.original1"):
+        write_native_vae(model, [("decoder.conv_post.weight_g", value)])
+
+
+def test_vae_writer_keeps_literal_weight_g_parameter_names():
+    model = nn.Module()
+    model.weight_g = nn.Parameter(torch.zeros(1))
+    assert write_native_vae(model, [("weight_g", torch.ones(1))]) == {"weight_g"}
+    assert model.weight_g.item() == 1
+    with pytest.raises(ValueError, match="unexpected.*weight_v"):
+        write_native_vae(model, [("weight_v", torch.ones(1))])
+
+
 @pytest.fixture
 def single_rank_tp():
     """Use the real one-rank Gloo group required by vLLM weight parameters."""
@@ -255,7 +307,17 @@ def native_checkpoint(tmp_path):
                 sample_rate=32000,
             )
             weights_path = path / config["source_safetensors_path"]
-        save_file(model.state_dict(), str(weights_path))
+        tensors = model.state_dict()
+        if part == "audio_vae":
+            tensors = {
+                name.replace(".parametrizations.weight.original0", ".weight_g").replace(
+                    ".parametrizations.weight.original1", ".weight_v"
+                ): tensor
+                for name, tensor in tensors.items()
+            }
+            assert any(name.endswith(".weight_g") for name in tensors)
+            assert not any(".parametrizations.weight." in name for name in tensors)
+        save_file(tensors, str(weights_path))
     return root
 
 

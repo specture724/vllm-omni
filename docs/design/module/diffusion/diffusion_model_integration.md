@@ -143,7 +143,9 @@ audio VAE classes from configuration, without calling their tensor-reading
 `from_pretrained` methods. Each retained video encoder/quant-convolution or
 decoder/post-quant-convolution subtree has an explicit source. Audio sources
 select retained codec children, including parametrized convolution originals
-and persistent anti-aliasing filters. Decode-only and encode-only pruning,
+and persistent anti-aliasing filters. Released audio `weight_g`/`weight_v` keys
+map to existing parametrization originals before dtype and completeness checks,
+matching the legacy state-dictionary prehook. Decode-only and encode-only pruning,
 wrapper aliases and module classes match legacy construction. Native DiT and
 the custom 50-layer Qwen encoder retain their existing streamed writers.
 
