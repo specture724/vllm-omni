@@ -17,7 +17,8 @@ implementation. Device resolution is deferred until the query is called.
 
 from __future__ import annotations
 
-from vllm_omni.diffusion.weight_management.components import execution_device
+import torch
+
 from vllm_omni.diffusion.weight_management.errors import (
     AllocationError,
     CommitError,
@@ -63,3 +64,10 @@ __all__ = [
     "WriteError",
     "execution_device",
 ]
+
+
+def execution_device() -> torch.device:
+    """Return this rank's execution device independently of weight placeholders."""
+    from vllm_omni.diffusion.distributed.utils import get_local_device
+
+    return get_local_device()
