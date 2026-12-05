@@ -283,6 +283,10 @@ machine. It runs before allocation and does not reread system state. Missing
 observations produce a warning. Allocation requires the admitted layout and
 election and succeeds at most once per manager.
 
+`execution_device()` delegates to the rank-local distributed device utility.
+H3 callers use it instead of inspecting a temporary meta or empty weight binding.
+It resolves the device only when called and does not import a concrete stack.
+
 ## Unified resident Offloader
 
 `offload/` implements no-policy planning and the resident transaction (RFC #9877,

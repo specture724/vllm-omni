@@ -10,13 +10,14 @@ weight-stack switch (01-2), the offload execution facts (01-3), the replica-wide
 confirmation protocol (01-4), the startup driver (01-5) and the worker dispatch
 (01-6).
 
-This package root only exports the startup state enum and the error types, so
-importing it never pulls in a concrete Loader, host weight manager, Offloader or
-configuration implementation.
+This package root exports state, errors and the execution-device query without
+importing a concrete Loader, host weight manager, Offloader or configuration
+implementation. Device resolution is deferred until the query is called.
 """
 
 from __future__ import annotations
 
+from vllm_omni.diffusion.weight_management.components import execution_device
 from vllm_omni.diffusion.weight_management.errors import (
     AllocationError,
     CommitError,
@@ -60,4 +61,5 @@ __all__ = [
     "WeightStack",
     "WeightStackError",
     "WriteError",
+    "execution_device",
 ]

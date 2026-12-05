@@ -24,6 +24,13 @@ from vllm_omni.diffusion.weight_management.errors import ConstructionError, Life
 Role = Literal["dit", "text_encoder", "image_encoder", "audio_encoder", "vae", "other"]
 
 
+def execution_device() -> torch.device:
+    """Return this rank's execution device independently of weight placeholders."""
+    from vllm_omni.diffusion.distributed.utils import get_local_device
+
+    return get_local_device()
+
+
 @dataclass(frozen=True)
 class ShardGroupSpec:
     """Named group size and this rank's local coordinate, validated during assembly."""
