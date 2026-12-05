@@ -8,6 +8,7 @@ import enum
 import logging
 from dataclasses import dataclass
 from functools import partial
+from operator import attrgetter
 from typing import Protocol
 
 import torch
@@ -100,11 +101,10 @@ class _State(enum.Enum):
 
 @dataclass
 class _HostSlotCleanup:
-    """Original registered slot that may acquire a new host tensor during writing."""
+    """Cataloged slot whose final tensor may be registered during writing."""
 
     module: nn.Module | None
     key: str
-    parameter: bool
     device: torch.device
     owned: bool = False
 
@@ -113,8 +113,9 @@ class _HostSlotCleanup:
         module, self.module = self.module, None
         if module is None or not self.owned:
             return
-        bindings = module._parameters if self.parameter else module._buffers
-        tensor = bindings[self.key]
+        tensor = module._parameters.get(self.key)
+        if tensor is None:
+            tensor = module._buffers.get(self.key)
         if tensor is not None and not tensor.is_meta:
             tensor.data = torch.empty(0, dtype=tensor.dtype, device=self.device)
 
@@ -177,14 +178,14 @@ def prepare_resident(
         if plan.units:
             transfer = ModuleTransfer(ctx, plan)
             ledger.register(transfer, ResourceKind.INFLIGHT, transfer.close)
-            for _, path, module in owned:
-                for parameter, bindings in ((True, module._parameters), (False, module._buffers)):
-                    for key in bindings:
-                        name = f"{path}.{key}" if path else key
-                        if name in plan._placements and plan.placement(name).residency == "host":
-                            cleanup = _HostSlotCleanup(module, key, parameter, ctx.device)
-                            host_cleanups.append(cleanup)
-                            ledger.register(cleanup, ResourceKind.PLACEHOLDER, cleanup.close)
+            for declared in plan._tensors.values():
+                if plan.placement(declared.name).residency == "host":
+                    for name in (declared.name, *declared.aliases):
+                        path, _, slot_key = name.rpartition(".")
+                        module = attrgetter(path)(model) if path else model
+                        cleanup = _HostSlotCleanup(module, slot_key, ctx.device)
+                        host_cleanups.append(cleanup)
+                        ledger.register(cleanup, ResourceKind.PLACEHOLDER, cleanup.close)
         with ctx.memory_pools.weights():
             for slot in plan._catalog.overlay_slots:
                 if ctx.faults is not None:

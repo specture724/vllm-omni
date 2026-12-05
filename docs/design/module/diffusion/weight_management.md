@@ -537,9 +537,11 @@ and event ordering on CPU. Event doubles establish no native pinned-memory claim
 The shared transaction prepares staging after capacity admission, returns
 canonical host views only while OPEN, and validates CPU residency and storage
 keys before commit. Final live references supply the sealed host sources;
-commit never reacquires writable views. Original registered slots provide
-abort cleanup even if Loader replaces a persistent buffer before a manifest
-exists. Ownership activates only after successful preparation handoff.
+commit never reacquires writable views. Preparation records cataloged host slots
+and aliases, including outputs registered by quantization after preparation.
+Abort resolves current parameter/buffer objects, tolerates absent outputs, and
+detaches storage before host close. Ownership activates only after successful
+preparation handoff.
 
 Movement guards capture original dtype/stride metadata before placeholder
 rebinding, so an empty placeholder cannot hide a format conversion. Commit
