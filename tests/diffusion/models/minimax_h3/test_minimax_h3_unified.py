@@ -32,6 +32,8 @@ from vllm_omni.diffusion.weight_management.loader.catalog import build_catalog
 from vllm_omni.diffusion.weight_management.loader.context import StructureContext
 from vllm_omni.diffusion.weight_management.loader.loader import StructureFacts, _modules, _postcheck, _sources
 from vllm_omni.diffusion.weight_management.startup import clear_process_weight_stack, set_process_weight_stack
+from vllm_omni.model_executor.models.minimax_h3.conditioning import MiniMaxH3EncoderMediaInput
+from vllm_omni.model_executor.models.minimax_h3.encoder_processing import PreparedEncoderInputs
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -349,11 +351,13 @@ def test_encoder_weight_structure_preserves_execution_ownership(monkeypatch, tmp
                 encode = Mock(return_value=torch.ones(1, 2))
                 monkeypatch.setattr(pipeline, "_distribute_encode_inputs", lambda *a: ids)
                 monkeypatch.setattr(pipeline, "_encode_text_hidden", encode)
-                prepared = SimpleNamespace(
+                prepared: PreparedEncoderInputs = PreparedEncoderInputs(
                     images=[],
                     qwen_videos=[],
                     prompt="test",
-                    media=SimpleNamespace(task="fl2va"),
+                    media=MiniMaxH3EncoderMediaInput(
+                        task="fl2va", height=16, width=16, num_frames=1, latent_t=1, audio_t=1
+                    ),
                     condition_labels=[],
                     video_timestamps=[],
                 )
