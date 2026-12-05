@@ -2,6 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Real native streams bind final storage and prove complete destination writes."""
 
+import fcntl
+import mmap
+import os
+import warnings
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -181,7 +185,9 @@ def native(tmp_path, monkeypatch):
     set_process_weight_stack(WeightStack.UNIFIED, owner=owner)
     loaders = []
 
-    def make(*, mode="normal", pipeline=False, missing=None, host=True, plain=False, buffer_dtype=torch.float32):
+    def make(
+        *, mode="normal", pipeline=False, missing=None, host=True, plain=False, buffer_dtype=torch.float32, plan=None
+    ):
         weights = {
             "weight": torch.tensor([[1.001, 2.002], [3.003, 4.004]]),
             "q": torch.full((2, 2), 10.0),
@@ -216,7 +222,7 @@ def native(tmp_path, monkeypatch):
             loader, "_construct", lambda: PlainPipeline(tmp_path) if plain else NativePipeline(tmp_path, mode, pipeline)
         )
         model, catalog = loader.build_structure()
-        preflight = loader.preflight(catalog, None)
+        preflight = loader.preflight(catalog, plan)
         host_names = {entry.name for entry in preflight.expected_manifest.entries} if host else {"part.weight"}
         storage = Storage(preflight.expected_manifest, host_names)
         return loader, model, preflight, storage, Transaction(storage), weights
@@ -407,3 +413,217 @@ def test_transaction_layout_validation_and_operation_lifecycle(native):
     assert model.part.weight.is_meta
     with pytest.raises(LifecycleError, match="only once"):
         loader.write(model, storage, transaction)
+
+
+class MemfdStorage:
+    """Writer-contract fixture with a real sealed memfd and read-only handoff."""
+
+    def __init__(self, manifest, values, *, waiter):
+        self.views = {}
+        self.notes = []
+        self.files = []
+        self.sealed = False
+        for entry in manifest.entries:
+            fd = os.memfd_create("writer-contract", os.MFD_ALLOW_SEALING | os.MFD_CLOEXEC)
+            os.ftruncate(fd, entry.nbytes)
+            writable = mmap.mmap(fd, entry.nbytes, access=mmap.ACCESS_WRITE)
+            target = torch.frombuffer(writable, dtype=entry.dtype).as_strided(entry.shape, entry.stride)
+            if waiter:
+                target.copy_(values[entry.name])
+                self.views[entry.name] = torch.empty_strided(
+                    entry.shape, entry.stride, dtype=entry.dtype, device="meta"
+                )
+            else:
+                self.views[entry.name] = target
+            self.files.append((entry, fd, writable))
+        self.readonly = []
+
+    def note_written(self, name):
+        assert name not in self.notes
+        self.notes.append(name)
+
+    def seal(self, manifest):
+        assert set(self.notes) == self.views.keys()
+        for entry, fd, writable in self.files:
+            readonly_fd = os.open(f"/proc/self/fd/{fd}", os.O_RDONLY | os.O_CLOEXEC)
+            try:
+                readonly = mmap.mmap(readonly_fd, entry.nbytes, access=mmap.ACCESS_READ)
+            finally:
+                os.close(readonly_fd)
+            with warnings.catch_warnings():
+                warnings.filterwarnings("ignore", message="The given buffer is not writable")
+                target = torch.frombuffer(readonly, dtype=entry.dtype).as_strided(entry.shape, entry.stride)
+            for tensor in manifest.live(entry.name):
+                self.rebind(tensor, target)
+            self.views[entry.name] = manifest.live(entry.name)[0]
+            writable.close()
+            seals = 0xF
+            fcntl.fcntl(fd, getattr(fcntl, "F_ADD_SEALS", 1033), seals)
+            assert fcntl.fcntl(fd, getattr(fcntl, "F_GET_SEALS", 1034)) == seals
+            self.readonly.append(readonly)
+        self.sealed = True
+
+    @staticmethod
+    def rebind(tensor, target):
+        if isinstance(tensor, nn.Parameter):
+            replacement = tensor.__class__.__new__(tensor.__class__, target)
+            replacement.requires_grad_(tensor.requires_grad)
+            replacement.__dict__.update(tensor.__dict__)
+        else:
+            replacement = target.detach()
+        torch.utils.swap_tensors(tensor, replacement)
+
+    def close(self):
+        self.views.clear()
+        for _, fd, writable in self.files:
+            writable.close()
+            os.close(fd)
+        self.files.clear()
+
+
+@pytest.mark.parametrize("waiter", [False, True])
+def test_memfd_seal_rebind_preserves_live_identity_and_provenance(native, monkeypatch, waiter):
+    loader, model, preflight, _, _, weights = native()
+    values = {
+        "part.weight": weights["weight"],
+        "part.qkv": torch.cat([weights["q"], weights["k"], weights["v"]]),
+        "part.scale": weights["scale"],
+        "part.cache": torch.tensor([7.0, 8.0]),
+    }
+    storage = MemfdStorage(preflight.expected_manifest, values, waiter=waiter)
+    parameter, marker = model.part.weight, model.part.weight.marker
+    if waiter:
+        monkeypatch.setattr(preflight.reader_state, "_read", lambda *_: pytest.fail("meta target read payload"))
+    try:
+        loader.write(model, storage, Transaction(storage))
+        final = loader.finalize(model, storage)
+        assert storage.sealed
+        assert {entry.written for entry in final.entries} == {"shared" if waiter else "self"}
+        assert model.part.weight is model.part.alias is parameter
+        assert type(parameter) is SpecialParameter and parameter.marker is marker
+        assert final.live("part.alias")[0] is parameter
+        for name, value in values.items():
+            assert torch.equal(final.live(name)[0], value)
+        loader.close()
+        assert torch.equal(parameter, weights["weight"])
+    finally:
+        loader.close()
+        storage.close()
+
+
+def test_shared_meta_targets_still_require_complete_observed_writes(native, monkeypatch):
+    loader, model, preflight, storage, transaction, _ = native(missing="v")
+    for entry in preflight.expected_manifest.entries:
+        storage.views[entry.name] = torch.empty_strided(entry.shape, entry.stride, dtype=entry.dtype, device="meta")
+    monkeypatch.setattr(preflight.reader_state, "_read", lambda *_: pytest.fail("meta target read payload"))
+    with pytest.raises(WriteError, match="incomplete native tensor writes.*part.qkv"):
+        loader.write(model, storage, transaction)
+    assert not storage.sealed and "part.qkv" not in storage.notes
+    assert model.part.weight.is_meta and model.part.cache.is_meta
+
+
+def test_sharded_meta_provenance_and_eval_placeholders_restore_actual_bindings(native, monkeypatch):
+    request = SimpleNamespace(units=(SimpleNamespace(backend="sharded", tensors=("part.weight", "part.qkv")),))
+    plan = SimpleNamespace(host_request=lambda: request)
+    loader, model, preflight, storage, transaction, _ = native(plan=plan)
+    entry = next(entry for entry in preflight.expected_manifest.entries if entry.name == "part.weight")
+    storage.views[entry.name] = torch.empty_strided(entry.shape, entry.stride, dtype=entry.dtype, device="meta")
+    parameter = model.part.weight
+    snapshots: list[int] = []
+
+    def evaluate():
+        snapshots.extend((model.part.weight.numel(), model.part.qkv.numel()))
+        assert model.part.weight is model.part.alias is parameter
+        return model
+
+    monkeypatch.setattr(model, "eval", evaluate)
+    loader.write(model, storage, transaction)
+    qkv_storage = model.part.qkv.untyped_storage()._cdata
+    final = loader.finalize(model, storage)
+    assert snapshots == [0, 0]
+    assert {entry.name: entry.written for entry in final.entries} == {
+        "part.weight": "out_of_range",
+        "part.qkv": "self",
+        "part.scale": "self",
+        "part.cache": "self",
+    }
+    assert model.part.weight is parameter and parameter.is_meta and parameter.shape == (2, 2)
+    assert model.part.qkv.shape == (6, 2) and model.part.qkv.untyped_storage()._cdata == qkv_storage
+
+
+@pytest.mark.parametrize("change", ["shape", "dtype", "identity", "alias", "meta", "overlap"])
+def test_seal_resnapshot_rejects_undeclared_binding_changes(native, change):
+    loader, model, _, storage, transaction, _ = native()
+    parameter, buffer = model.part.weight, model.part.scale
+    loader.write(model, storage, transaction)
+
+    def corrupt(final):
+        if change == "shape":
+            parameter.data = parameter.data.reshape(4)
+        elif change == "dtype":
+            parameter.data = parameter.data.to(torch.float64)
+        elif change == "identity":
+            model.part.weight = nn.Parameter(parameter.detach())
+        elif change == "alias":
+            model.part.alias = nn.Parameter(parameter.detach())
+        elif change == "meta":
+            torch.utils.swap_tensors(parameter, SpecialParameter(torch.empty_like(parameter, device="meta")))
+        else:
+            model.part.scale.data = parameter.data.view(-1)[:2]
+
+    storage.on_seal = corrupt
+    with pytest.raises(FinalizeError, match="changed a bound|invalid device|targets overlap"):
+        loader.finalize(model, storage)
+    assert model.part.weight is model.part.alias is parameter and parameter.is_meta
+    assert model.part.scale is buffer and model.part.cache.is_meta
+
+
+@pytest.mark.parametrize("phase", ["seal", "eval"])
+def test_rebound_storage_write_is_guarded_before_touching_readonly_pages(native, monkeypatch, phase):
+    loader, model, preflight, _, _, weights = native()
+    values = {
+        "part.weight": weights["weight"],
+        "part.qkv": torch.cat([weights["q"], weights["k"], weights["v"]]),
+        "part.scale": weights["scale"],
+        "part.cache": torch.tensor([7.0, 8.0]),
+    }
+    storage = MemfdStorage(preflight.expected_manifest, values, waiter=True)
+    seal = storage.seal
+
+    def seal_and_mutate(manifest):
+        seal(manifest)
+        model.part.weight.data.zero_()
+
+    if phase == "seal":
+        monkeypatch.setattr(storage, "seal", seal_and_mutate)
+    else:
+        monkeypatch.setattr(model, "eval", lambda: model.part.weight.data.zero_())
+    try:
+        loader.write(model, storage, Transaction(storage))
+        with pytest.raises(FinalizeError, match="immutable after sealing"):
+            loader.finalize(model, storage)
+        assert model.part.weight.is_meta and model.part.cache.is_meta
+    finally:
+        loader.close()
+        storage.close()
+
+
+@pytest.mark.parametrize("change_layout", [False, True])
+def test_sharded_eval_failure_restores_placeholder_then_original_bindings(native, monkeypatch, change_layout):
+    request = SimpleNamespace(units=(SimpleNamespace(backend="sharded", tensors=("part.weight", "part.qkv")),))
+    loader, model, _, storage, transaction, _ = native(plan=SimpleNamespace(host_request=lambda: request))
+    parameter, buffer = model.part.weight, model.part.scale
+
+    def evaluate():
+        assert parameter.numel() == model.part.qkv.numel() == 0
+        if change_layout:
+            parameter.data = parameter.data.reshape(0, 2)
+            return model
+        raise ValueError("eval probe failed")
+
+    monkeypatch.setattr(model, "eval", evaluate)
+    loader.write(model, storage, transaction)
+    with pytest.raises(FinalizeError, match="sharded placeholder" if change_layout else "eval probe failed"):
+        loader.finalize(model, storage)
+    assert parameter.is_meta and parameter.shape == (2, 2) and model.part.weight is model.part.alias is parameter
+    assert model.part.scale is buffer and model.part.qkv.shape == (6, 2)

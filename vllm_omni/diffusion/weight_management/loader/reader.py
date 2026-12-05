@@ -107,6 +107,7 @@ class Preflight:
     expected_manifest: ExpectedManifest
     content_identities: Mapping[str, str]
     reader_state: NativeReader
+    sharded_names: frozenset[str] = frozenset()
 
 
 def _natural_key(value: str) -> tuple[tuple[int, str | int], ...]:

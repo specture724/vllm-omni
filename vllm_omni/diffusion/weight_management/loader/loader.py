@@ -323,7 +323,13 @@ class UnifiedLoader:
             manifest = expected_manifest(catalog)
             identities = reader.prepare(model, catalog, self.context.declarations, _modules(model), manifest)
             self.context.check_violations()
-            self._preflight = Preflight(manifest, identities, reader)
+            sharded_names = frozenset(
+                name
+                for unit in (() if plan is None else plan.host_request().units)
+                if unit.backend == "sharded"
+                for name in unit.tensors
+            )
+            self._preflight = Preflight(manifest, identities, reader, sharded_names)
             return self._preflight
         except BaseException:
             reader.close()

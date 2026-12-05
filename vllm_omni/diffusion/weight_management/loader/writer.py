@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Native tensor binding and observed write coverage for private materialization.
+"""Native tensor binding and observed write coverage for final materialization.
 
 Native model loaders keep their mappings and TP slicing. Completeness comes
 from writes into bound destinations, never from their returned name sets.
@@ -12,7 +12,7 @@ import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Any, NoReturn
+from typing import Any, Literal, NoReturn
 
 import torch
 from torch import nn
@@ -65,6 +65,7 @@ class _Binding:
     tensor: torch.Tensor
     host: bool
     storage: tuple[int, int]
+    provenance: Literal["self", "shared", "out_of_range"]
     regions: list[tuple[int, int]] = field(default_factory=list)
     written: int = 0
 
@@ -97,9 +98,14 @@ class _WriteCoverage(TorchDispatchMode):
     def _region(self, tensor: torch.Tensor) -> tuple[_Binding, int, int] | None:
         """Map a full or contiguous packed slice to exactly one destination region."""
         identity, offset = _storage(tensor)
-        candidates = self.by_storage.get(identity, ())
-        for binding in candidates:
-            begin = binding.storage[1]
+        candidates = [(binding, binding.storage) for binding in self.by_storage.get(identity, ())]
+        if self.sealed:
+            candidates.extend(
+                (binding, current)
+                for binding in self.bindings.values()
+                if (current := _storage(binding.tensor))[0] == identity and current != binding.storage
+            )
+        for binding, (_, begin) in candidates:
             if tensor.numel() == 0:
                 if offset == begin and _layout(tensor) == _layout(binding.tensor):
                     return binding, 0, 0
@@ -119,7 +125,7 @@ class _WriteCoverage(TorchDispatchMode):
             first = (offset - begin) // tensor.element_size()
             return binding, first, first + tensor.numel()
         if candidates:
-            self._fail("write escapes the declared tensor storage extent", candidates[0].entry.name)
+            self._fail("write escapes the declared tensor storage extent", candidates[0][0].entry.name)
         return None
 
     def __torch_dispatch__(self, func: Any, types: Any, args: tuple = (), kwargs: dict | None = None) -> Any:
@@ -202,10 +208,10 @@ class NativeWriter:
                 host = target is not None
                 if target is None:
                     target = torch.empty_strided(entry.shape, entry.stride, dtype=entry.dtype, device=self.ctx.device)
-                if target.is_meta or _layout(target) != (entry.shape, entry.dtype, entry.stride):
+                if _layout(target) != (entry.shape, entry.dtype, entry.stride):
                     raise WriteError("transaction target has an invalid final layout", where=entry.name)
-                if host and target.device.type != "cpu":
-                    raise WriteError("host transaction target must be on CPU", where=entry.name)
+                if host and target.device.type not in ("cpu", "meta"):
+                    raise WriteError("host transaction target must be on CPU or meta", where=entry.name)
                 original = _resolve(self.model, entry.name)
                 if not isinstance(original, torch.Tensor):
                     raise WriteError("canonical destination is not a tensor", where=entry.name)
@@ -232,9 +238,16 @@ class NativeWriter:
                             seen.add((id(owner), key))
                             self._buffers.append((owner, key, owner._buffers[key]))
                             owner._buffers[key] = target
-                self.bindings[entry.name] = _Binding(entry, bound, host, _storage(bound))
+                provenance: Literal["self", "shared", "out_of_range"] = "self"
+                if host and target.is_meta:
+                    provenance = "out_of_range" if entry.name in self.preflight.sharded_names else "shared"
+                self.bindings[entry.name] = _Binding(entry, bound, host, _storage(bound), provenance)
                 if host and math.prod(entry.shape) == 0:
                     storage.note_written(entry.name)
+        self._verify_storage_ranges()
+
+    def _verify_storage_ranges(self) -> None:
+        """Reject overlapping canonical targets both before writing and after seal."""
         extents: dict[int, list[tuple[int, int, str]]] = {}
         for binding in self.bindings.values():
             identity, offset = binding.storage
@@ -244,10 +257,11 @@ class NativeWriter:
             previous_end = 0
             for begin, end, name in sorted(ranges):
                 if begin < previous_end:
-                    raise WriteError("transaction targets overlap across canonical tensors", where=name)
+                    error = FinalizeError if self._written else WriteError
+                    raise error("transaction targets overlap across canonical tensors", where=name)
                 previous_end = end
 
-    def _verify_bindings(self) -> None:
+    def _verify_bindings(self, *, resnapshot: bool = False) -> None:
         """Reject post-load replacement, movement, dtype/layout changes, or broken ties."""
         assert self.model is not None
         for binding in self.bindings.values():
@@ -257,10 +271,17 @@ class NativeWriter:
                 if (
                     tensor is not binding.tensor
                     or _layout(tensor) != (entry.shape, entry.dtype, entry.stride)
-                    or _storage(tensor) != binding.storage
+                    or (not (resnapshot and binding.host) and _storage(tensor) != binding.storage)
                 ):
                     error = FinalizeError if self._written else WriteError
                     raise error("native writer changed a bound tensor or alias", where=name)
+            if resnapshot and binding.host:
+                expected_device = "meta" if binding.provenance == "out_of_range" else "cpu"
+                if binding.tensor.device.type != expected_device:
+                    raise FinalizeError("sealed host tensor has an invalid device", where=entry.name)
+                binding.storage = _storage(binding.tensor)
+        if resnapshot:
+            self._verify_storage_ranges()
 
     def write(self, storage: HostStorage, transaction: LoadTransaction) -> None:
         """Stream native declarations and pipeline writers under actual write coverage."""
@@ -355,7 +376,7 @@ class NativeWriter:
                         "host" if binding.host else "device",
                         entry.name if binding.host else None,
                         entry.aliases,
-                        "self",
+                        binding.provenance,
                     )
                 )
             manifest = FinalManifest(
@@ -364,11 +385,13 @@ class NativeWriter:
                 tuple(entries),
                 _live=MappingProxyType(live),
             )
-            guard = _WriteCoverage(self.bindings, storage, sealed=True)
-            with torch.no_grad(), guard:
+            seal_guard = _WriteCoverage(self.bindings, storage, sealed=True)
+            with torch.no_grad(), seal_guard:
                 storage.seal(manifest)
-                self._verify_bindings()
-                self.model.eval()
+            seal_guard.verify(complete=False)
+            self._verify_bindings(resnapshot=True)
+            guard = _WriteCoverage(self.bindings, storage, sealed=True)
+            self._eval(guard)
             guard.verify(complete=False)
             self._verify_bindings()
             self.preflight.reader_state.trap.check_violations()
@@ -379,6 +402,29 @@ class NativeWriter:
             if isinstance(exc, Exception) and not isinstance(exc, WeightStackError):
                 raise FinalizeError(f"native finalization failed: {exc}") from exc
             raise
+
+    def _eval(self, guard: _WriteCoverage) -> None:
+        """Hide sharded parameters during evaluation and always restore sealed bindings."""
+        assert self.model is not None
+        placeholders = []
+        try:
+            for name in self.preflight.sharded_names:
+                binding = self.bindings[name]
+                if not isinstance(binding.tensor, nn.Parameter):
+                    continue
+                parameter = binding.tensor
+                placeholder = _parameter_like(parameter, torch.empty(0, dtype=parameter.dtype, device=self.ctx.device))
+                torch.utils.swap_tensors(parameter, placeholder)
+                placeholders.append((binding, placeholder, _storage(parameter)))
+            with torch.no_grad(), guard:
+                self.model.eval()
+            for binding, _, storage in placeholders:
+                parameter = binding.tensor
+                if _layout(parameter) != ((0,), binding.entry.dtype, (1,)) or _storage(parameter) != storage:
+                    raise FinalizeError("evaluation changed a sharded placeholder", where=binding.entry.name)
+        finally:
+            for binding, original, _ in reversed(placeholders):
+                torch.utils.swap_tensors(binding.tensor, original)
 
     def abort(self) -> None:
         """Restore original meta/CPU bindings locally after any pre-finalization failure."""
