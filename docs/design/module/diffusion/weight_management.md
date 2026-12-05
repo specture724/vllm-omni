@@ -430,7 +430,9 @@ sealing its shard, private local, and shared local storage in that order.
 Thin completion notifications accumulate out-of-owned boundary bytes once per
 canonical name. One pending list spans all thin components. At the largest padded
 thin Unit's byte threshold, the writing thread synchronously discards queued
-whole pages that cannot contain owned bytes. Partial writes receive no credit.
+pages covering completed extents, excluding every page containing owned bytes.
+Each dtype group occupies separate pages, so outward rounding cannot discard
+owned bytes in a neighboring group. Partial writes receive no credit.
 Seal flushes all eligible pages, including Loader-approved missing completions.
 The Loader remains responsible for semantic completeness. Discard failures abort
 startup. Retained pages preserve owned bytes and segment padding. Discarded
@@ -439,8 +441,9 @@ dtype group in shared flatten order, with mapping kind `shard`.
 
 Full-then-trim seal accepts declared changed replacements using their final shape,
 dtype, and stride. It recomputes Units through `flatten_shard_unit`, rejecting
-growth in tensor extents, padded Unit bytes, owned-covering host pages, aligned
-device shard slots, or component reservation bytes. New virtual reservations
+growth in padded Unit bytes, owned-covering host pages, aligned device shard
+slots, or component reservation bytes. Individual tensors may grow within those
+aggregate limits and the admitted transient-byte bound. New virtual reservations
 receive only owned intervals from the final live tensors. Copying avoids a second
 full physical model. Live canonical and alias objects rebind before old pages are
 discarded. Actual ring admission and final device-view rebuilding remain Offloader

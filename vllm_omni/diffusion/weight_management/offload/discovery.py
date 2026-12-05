@@ -1,6 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+"""Discover repeated blocks from component-owned module graphs and catalog metadata.
+
+_OwnedGraph isolates aliases and nested ownership; discover_blocks
+records paths without retaining modules or reading tensor payloads.
+"""
+
 from __future__ import annotations
 
 from operator import attrgetter

@@ -1,6 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+"""Reserve and seal process-local shards with ShardHostStorage.
+
+Page reclamation and final relayout preserve owned intervals; Reader ordering
+and device transport remain outside this module.
+"""
+
 from __future__ import annotations
 
 import os
@@ -30,9 +36,9 @@ if TYPE_CHECKING:
 
 
 def _outside_pages(start: int, end: int, group: ShardGroupPlacement) -> list[tuple[int, int]]:
-    """Select complete pages inside an extent that contain no owned byte."""
-    start = _round_page(start)
-    end = end // _PAGE_SIZE * _PAGE_SIZE
+    """Select extent-covering pages without owned bytes in an isolated dtype group."""
+    start = start // _PAGE_SIZE * _PAGE_SIZE
+    end = _round_page(end)
     if not group.owned_bytes:
         return [(start, end - start)] if end > start else []
     owned_start = group.owned_offset // _PAGE_SIZE * _PAGE_SIZE
@@ -48,6 +54,7 @@ class ShardHostStorage:
         if not layout._bound:
             raise LifecycleError("host layout must be bound before allocation")
         self._sysapi = sysapi
+        self._transient_bytes = layout.transient_bytes
         self._pid = os.getpid()
         self._closed = self._connected = self._sealed = False
         self._components = {component.component: component for component in layout.sharded}
@@ -129,10 +136,12 @@ class ShardHostStorage:
         return views, identity
 
     def _require_live(self) -> None:
+        """Raise LifecycleError after close or across fork, before accessing mappings."""
         if self._closed or self._pid != os.getpid():
             raise LifecycleError("shard storage is closed or belongs to another process")
 
     def _require_writable(self) -> None:
+        """Raise LifecycleError unless this process has connected unsealed storage."""
         self._require_live()
         if not self._connected or self._sealed:
             raise LifecycleError("host writes require connected unsealed storage")
@@ -296,8 +305,10 @@ class ShardHostStorage:
                             0 if 0 in entry.shape else 1 + sum((s - 1) * d for s, d in zip(entry.shape, entry.stride))
                         )
                         nbytes = span * entry.dtype.itemsize
-                        if nbytes > tensor.nbytes:
-                            raise FinalizeError("final shard tensor exceeds admitted bytes", where=tensor.name)
+                        if nbytes > self._transient_bytes:
+                            raise FinalizeError(
+                                "final shard tensor exceeds admitted transient bytes", where=tensor.name
+                            )
                         tensor = replace(
                             tensor, shape=entry.shape, dtype=entry.dtype, stride=entry.stride, nbytes=nbytes
                         )

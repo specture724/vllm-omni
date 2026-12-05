@@ -162,6 +162,46 @@ def test_global_threshold_duplicate_notifications_partial_writes_and_seal_bytes(
     storage.close()
 
 
+@pytest.mark.parametrize("rank", [0, 1])
+def test_completed_unaligned_boundaries_stay_within_admitted_cold_bound(rank):
+    entries = tuple(
+        replace(entry(f"a.u{i}.{group}.{name}", size), dtype=dtype, nbytes=size * dtype.itemsize)
+        for i in range(8)
+        for group, dtype in (("byte", torch.uint8), ("float", torch.float32))
+        for name, size in (("a", 1), ("b", 2 * PAGE // dtype.itemsize - 2), ("c", 1))
+    )
+    units = tuple(
+        ShardUnitRequest(f"a/u{i}", "a", "sharded", tuple(e.name for e in entries if e.name.startswith(f"a.u{i}.")))
+        for i in range(8)
+    )
+    plan, storage = allocate(entries, count=2, rank=rank, units=units)
+    tensors = {}
+    try:
+        for e in entries:
+            tensor = tensors[e.name] = storage.view(e.name)
+            if not tensor.is_meta:
+                tensor.fill_(17 if e.name.endswith(".b") else 31)
+            storage.note_written(e.name)
+        demand = plan.demand()
+        assert private_bytes(storage) < demand.shard_bytes + demand.cold_extra_bytes
+        assert resident_pages(storage) * mmap.PAGESIZE < demand.shard_bytes + demand.cold_extra_bytes
+        storage.seal(final_manifest(entries, tensors))
+        assert private_bytes(storage) == demand.shard_bytes
+        assert resident_pages(storage) * mmap.PAGESIZE == demand.shard_bytes
+        for planned in plan.sharded[0].units:
+            for group in planned.groups:
+                for extent in group.layout.tensors:
+                    start = max(extent.offset, group.owned_offset - group.offset)
+                    end = min(extent.offset + extent.nbytes, group.owned_offset - group.offset + group.owned_bytes)
+                    if end > start:
+                        tensor = tensors[extent.name]
+                        first = (start - extent.offset) // tensor.element_size()
+                        last = (end - extent.offset) // tensor.element_size()
+                        assert tensor[first:last].eq(17 if extent.name.endswith(".b") else 31).all()
+    finally:
+        storage.close()
+
+
 @pytest.mark.parametrize("cold", ["thin", "full_then_trim"])
 def test_seal_flushes_allowed_missing_completion_and_preserves_padding(cold):
     entries = (entry("a.weight", PAGE * 5 + 3),)
@@ -296,16 +336,57 @@ def test_full_trim_relayout_copies_only_owned_final_span_and_rebinds_aliases():
     storage.close()
 
 
-@pytest.mark.parametrize("failure", ["entry_growth", "dtype_groups", "undeclared", "shape", "binding"])
+@pytest.mark.parametrize("rank", [0, 1])
+def test_full_trim_accepts_final_tensor_growth_within_unchanged_unit_bounds(rank):
+    entries = (
+        entry("a.a", PAGE, aliases=("a.tied",), replaced_at_finalize=True),
+        entry("a.b", 3 * PAGE, replaced_at_finalize=True),
+    )
+    plan, storage = allocate(entries, cold="full_then_trim", count=2, rank=rank)
+    final_entries = tuple(replace(e, shape=(2 * PAGE,), nbytes=2 * PAGE) for e in entries)
+    tensors = {e.name: torch.full(e.shape, value, dtype=e.dtype) for e, value in zip(final_entries, (7, 13))}
+    tensors["a.tied"] = torch.nn.Parameter(tensors["a.a"], requires_grad=False)
+    try:
+        for e in entries:
+            storage.view(e.name).fill_(41)
+        storage.seal(final_manifest(final_entries, tensors))
+        ranges = storage.ranges(unit("a", "a.a", "a.b"))
+        assert len(ranges) == 1 and ranges[0].length == 2 * PAGE
+        assert private_bytes(storage) == plan.demand().shard_bytes == 2 * PAGE
+        assert resident_pages(storage) * mmap.PAGESIZE == 2 * PAGE
+        assert tensors["a.tied"].data_ptr() == tensors["a.a"].data_ptr()
+        assert tensors["a.a"].eq(7 if rank == 0 else 0).all()
+        assert tensors["a.b"].eq(13 if rank == 1 else 0).all()
+    finally:
+        storage.close()
+
+
+def test_full_trim_rejects_growth_beyond_admitted_transient_before_second_reservation(mocker):
+    entries = tuple(entry(f"a.{name}", PAGE, replaced_at_finalize=True) for name in "ab")
+    plan, storage = allocate(entries, cold="full_then_trim", count=2, rank=0)
+    assert plan.demand().transient_bytes == PAGE
+    reserve = mocker.spy(storage._sysapi, "reserve")
+    final_entries = (replace(entries[0], shape=(2 * PAGE,), nbytes=2 * PAGE), replace(entries[1], shape=(0,), nbytes=0))
+    tensors = {e.name: torch.zeros(e.shape, dtype=e.dtype) for e in final_entries}
+    try:
+        with pytest.raises(FinalizeError, match="transient"):
+            storage.seal(final_manifest(final_entries, tensors))
+        assert storage._closed
+        reserve.assert_not_called()
+    finally:
+        storage.close()
+
+
+@pytest.mark.parametrize("failure", ["unit_growth", "dtype_groups", "undeclared", "shape", "binding"])
 def test_relayout_rejects_growth_and_invalid_metadata_before_second_reservation(failure):
-    entries = (entry("a.a", 256, replaced_at_finalize=True), entry("a.b", 256, replaced_at_finalize=True))
+    entries = (entry("a.a", 256, replaced_at_finalize=True), entry("a.b", 512, replaced_at_finalize=True))
     _, storage = allocate(entries, cold="full_then_trim", count=2, rank=0)
     replacements = list(entries)
     tensors = {e.name: storage.view(e.name) for e in entries}
-    if failure == "entry_growth":
+    if failure == "unit_growth":
         replacements[0] = replace(entries[0], shape=(257,), nbytes=257)
     elif failure == "dtype_groups":
-        replacements[1] = replace(entries[1], dtype=torch.float32, shape=(64,), nbytes=256)
+        replacements[1] = replace(entries[1], dtype=torch.float32, shape=(128,), nbytes=512)
     elif failure == "undeclared":
         storage._components["a"] = replace(
             storage._components["a"],
