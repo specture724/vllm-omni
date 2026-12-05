@@ -13,8 +13,9 @@ import fnmatch
 import hashlib
 import json
 import math
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import asdict, dataclass
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -194,13 +195,13 @@ class LazyTensor(torch.Tensor):
     """
 
     @staticmethod
-    def __new__(cls, meta: torch.Tensor, read: Any) -> LazyTensor:
+    def __new__(cls, meta: torch.Tensor, read: Callable[[], torch.Tensor]) -> LazyTensor:
         """Create a wrapper with the declared metadata and no backing storage."""
         return torch.Tensor._make_wrapper_subclass(
             cls, meta.shape, strides=meta.stride(), dtype=meta.dtype, device="cpu", requires_grad=False
         )
 
-    def __init__(self, meta: torch.Tensor, read: Any) -> None:
+    def __init__(self, meta: torch.Tensor, read: Callable[[], torch.Tensor]) -> None:
         """Retain only a meta view and a Loader-owned materialization callback."""
         self._meta = meta
         self._read = read
@@ -230,9 +231,7 @@ class LazyTensor(torch.Tensor):
 
             return tree_unflatten(
                 [
-                    LazyTensor(value, lambda index=index: read_leaf(index))
-                    if isinstance(value, torch.Tensor)
-                    else value
+                    LazyTensor(value, partial(read_leaf, index)) if isinstance(value, torch.Tensor) else value
                     for index, value in enumerate(leaves)
                 ],
                 spec,
@@ -290,7 +289,6 @@ class NativeReader:
         patterns = source.files if isinstance(source, WeightSource) else (source.file,)
         try:
             paths = []
-            # The legacy resolver takes the first matching pattern, so resolve each explicit selection separately.
             for pattern in patterns or (None,):
                 root, matched, safe = self._resolver._prepare_weights(
                     source.location,
@@ -511,7 +509,7 @@ class NativeReader:
                     if self._closed:
                         raise LifecycleError("native reader is closed")
                     meta = torch.empty(header.shape, device="meta", dtype=header.dtype)
-                    yield header.name, LazyTensor(meta, lambda file=file, header=header: self._read(file, header))
+                    yield header.name, LazyTensor(meta, partial(self._read, file, header))
 
     def _read(self, file: ResolvedFile, header: TensorHeader) -> torch.Tensor:
         """Materialize one selected tensor inside a scope that ends before model code."""
