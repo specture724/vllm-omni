@@ -27,6 +27,9 @@ depends_on:
   - ../input_output_modality_contracts.md
   - diffusion_model_integration.md
 validation_paths:
+  - tests/diffusion/hooks/test_hook_registry.py
+  - tests/diffusion/hooks/test_hook_exceptions.py
+  - tests/diffusion/weight_management/offload/test_module_runtime.py
   - tests/diffusion/test_diffusion_engine.py
   - tests/diffusion/test_diffusion_engine_cleanup.py
   - tests/diffusion/test_diffusion_engine_dummy_run.py
@@ -85,6 +88,18 @@ define a model's denoising algorithm:
   [Diffusion model integration](diffusion_model_integration.md).
 
 ## Runtime at a glance
+
+`HookRegistry` composes model/cache hooks in sorted pre-forward order and
+reverse post-forward order. If a pre hook or forward fails, or a later post
+hook raises, it calls `on_forward_error` for successful pre hooks whose post
+has not started. Post hooks own cleanup once they start. Ordinary exceptional
+cleanup failures are logged while the original model error is preserved;
+cancellation takes precedence after pending exits are attempted.
+
+The unified module Offloader uses this exit path to balance nested Unit depth
+without taking over an existing cache `new_forward`. Its runtime owns the
+execution thread and serializes use, sleep and teardown. The detailed weight
+ownership contract is in [Weight management](weight_management.md).
 
 The stage owns `DiffusionEngine` and a `DiffusionExecutor` backend. The inline
 stage client keeps that stack in the caller process; a process-backed stage

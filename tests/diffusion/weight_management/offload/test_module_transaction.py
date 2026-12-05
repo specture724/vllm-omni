@@ -107,18 +107,19 @@ def write_and_seal(case, tx):
             original = attrgetter(tensor.name)(case.model)
             values[tensor.name] = original.detach().clone()
             target = tx.target(tensor.name)
-            assert target is not None
-            target.copy_(original)
-            if tensor.kind == "parameter":
-                original.data = target
-            else:
-                owner = attrgetter(tensor.module)(case.model)
-                owner._buffers[tensor.name.rsplit(".", 1)[-1]] = target
+            if target is not None:
+                target.copy_(original)
+                if tensor.kind == "parameter":
+                    original.data = target
+                else:
+                    owner = attrgetter(tensor.module)(case.model)
+                    owner._buffers[tensor.name.rsplit(".", 1)[-1]] = target
             refs = tuple(
                 {id(t): t for t in (attrgetter(name)(case.model) for name in (tensor.name, *tensor.aliases))}.values()
             )
             for name in (tensor.name, *tensor.aliases):
                 bindings[name] = refs
+            residency = case.plan.placement(tensor.name).residency
             entries.append(
                 FinalEntry(
                     tensor.name,
@@ -126,8 +127,8 @@ def write_and_seal(case, tx):
                     tensor.shape,
                     tensor.dtype,
                     tensor.stride,
-                    "host",
-                    tensor.name,
+                    residency,
+                    tensor.name if residency == "host" else None,
                     tensor.aliases,
                 )
             )
@@ -161,13 +162,10 @@ def test_module_commit_uses_final_live_host_views_after_seal(module_tx):
     assert all(param.numel() == 0 for param in case.model.parameters())
     assert case.model.text.layout.numel() == 0
     assert all(entry.fully_resident is False for entry in case.catalog.entries.values())
-    with pytest.raises(RuntimeFault, match="module.*hooks"):
-        with runtime.execution():
-            pytest.fail("module execution cannot start without automatic hooks")
-    runtime._transfer.load("text/module")
-    assert torch.equal(case.model.text.weight, expected["text.weight"])
-    assert torch.equal(case.model.text.layout, expected["text.layout"])
-    runtime._transfer.release("text/module")
+    with runtime.execution(), runtime.grad_mode():
+        case.model.text(torch.ones(1, 3))
+        assert torch.equal(case.model.text.weight, expected["text.weight"])
+        assert torch.equal(case.model.text.layout, expected["text.layout"])
     runtime.close()
     runtime.close()
     tx.abort()
@@ -266,3 +264,16 @@ def test_commit_failure_keeps_module_resources_for_explicit_abort(module_tx):
     assert case.storage.close_count == 0
     tx.abort()
     assert case.storage.close_count == 1 and all(param.numel() == 0 for param in case.model.parameters())
+
+
+def test_public_offloader_prepares_operational_module_path(module_tx):
+    """The public entry point reaches the actual staged forward path after commit."""
+    case = module_tx
+    tx = case.planner.prepare_materialization(case.model, case.plan, case.storage)
+    manifest, expected = write_and_seal(case, tx)
+    runtime = tx.commit(manifest)
+    with runtime.execution(), runtime.grad_mode():
+        actual = case.model.text(torch.ones(1, 3))
+        assert torch.equal(actual, torch.nn.functional.linear(torch.ones(1, 3), expected["text.weight"]))
+    runtime.close()
+    assert case.storage.close_count == 1

@@ -13,6 +13,7 @@ from typing import Protocol
 import torch
 from torch import nn
 
+from vllm_omni.diffusion.weight_management.components import pipeline_of
 from vllm_omni.diffusion.weight_management.errors import (
     CommitError,
     DeviceCapacityError,
@@ -21,6 +22,7 @@ from vllm_omni.diffusion.weight_management.errors import (
 )
 from vllm_omni.diffusion.weight_management.interfaces import HostStorage, StartupContext
 from vllm_omni.diffusion.weight_management.offload.guard import install_guard, owned_modules
+from vllm_omni.diffusion.weight_management.offload.hooks import install_hooks
 from vllm_omni.diffusion.weight_management.offload.plan import PlacementPlan, storage_span
 from vllm_omni.diffusion.weight_management.offload.runtime import UnifiedOffloadRuntime
 from vllm_omni.diffusion.weight_management.offload.transfer import ModuleTransfer
@@ -324,7 +326,9 @@ class UnifiedLoadTransaction:
         self._require_open()
         try:
             self._validate(final_manifest)
-            runtime = UnifiedOffloadRuntime(self._transfer)
+            runtime = UnifiedOffloadRuntime(self._plan, self._transfer)
+            if self._transfer is not None:
+                self._ledger.register(runtime, ResourceKind.INFLIGHT, self._transfer.drain)
             for name, tensor in tuple(self._slots.items()):
                 self._plan._catalog.bind_overlay_slot(name, tensor)
                 self._ledger.hand_over(tensor)
@@ -360,6 +364,8 @@ class UnifiedLoadTransaction:
                 self._ledger.register(module, ResourceKind.HOOKS, restore)
             if self._transfer is not None:
                 self._transfer.bind(final_manifest.live)
+            if self._plan.units or self._plan.triggers:
+                install_hooks(pipeline_of(self._plan._catalog), self._plan, runtime, self._ledger, self._ctx)
             self._owned = ()
             runtime._ledger = self._ledger.transfer()
             self._state = _State.COMMITTED

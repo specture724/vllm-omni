@@ -211,9 +211,7 @@ class UnifiedOffloader:
     def prepare_materialization(
         self, model: nn.Module, plan: PlacementPlan, storage: HostStorage
     ) -> UnifiedLoadTransaction:
-        """Admit device capacity and return the owning resident load transaction."""
-        if plan.units:
-            raise StackUnavailableError("module offload runtime is not implemented yet")
+        """Admit device capacity and return the owning resident/module transaction."""
         from vllm_omni.diffusion.weight_management.offload.transaction import prepare_resident
 
         return prepare_resident(self.ctx, model, plan, storage)

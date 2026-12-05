@@ -173,6 +173,14 @@ class ModuleTransfer:
         for stage in self._staging:
             stage.wait()
 
+    def drain(self) -> None:
+        """Wait for copies and compute before shutdown releases device storage."""
+        if self._closed:
+            return
+        self._wait()
+        if self._ctx.device.type != "cpu":
+            current_omni_platform.synchronize()
+
     def _release(self, state: _UnitState) -> None:
         """Restore every alias to placeholders before releasing a Unit allocation."""
         try:

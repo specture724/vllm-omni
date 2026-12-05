@@ -16,7 +16,7 @@ from vllm_omni.diffusion.weight_management.components import (
     TensorDecl,
     TransientNeed,
 )
-from vllm_omni.diffusion.weight_management.errors import PlanningError, StackUnavailableError
+from vllm_omni.diffusion.weight_management.errors import LifecycleError, PlanningError
 from vllm_omni.diffusion.weight_management.offload.plan import Transport, Trigger, UnitKind
 from vllm_omni.diffusion.weight_management.offload.planner import UnifiedOffloader
 from vllm_omni.diffusion.weight_management.policy import (
@@ -236,11 +236,10 @@ def test_shared_resident_data_does_not_merge_movable_units(offloader, module_pol
     assert plan.placement("dit.data").residency == plan.placement("text.data").residency == "device"
 
 
-def test_module_plan_cannot_enter_resident_transaction(offloader, module_policy):
-    """Preparation fails explicitly until its module runtime implementation lands."""
+def test_module_preparation_requires_confirmed_plan(offloader, module_policy):
+    """Module resources cannot be acquired before point-1 group confirmation."""
     plan = offloader.plan(
         catalog(component("dit", "dit"), component("text", "text_encoder")), topology(), module_policy
     )
-    plan.bind_groups({})
-    with pytest.raises(StackUnavailableError, match="module.*runtime"):
+    with pytest.raises(LifecycleError, match="groups must be bound"):
         offloader.prepare_materialization(object(), plan, object())

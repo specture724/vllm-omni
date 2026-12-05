@@ -305,10 +305,10 @@ Execution, sleep and close share a nonblocking lock; local exceptions and cleanu
 start no collectives. `offload/test_plan_none.py`, `test_transaction.py`,
 `test_guard.py` and `test_dependencies.py` cover these contracts on CPU.
 
-Transfer execution and compile setup remain unavailable until their own RFC
-units. Real host storage and overlay wrapper attachment are supplied by
-later Loader/HWM units. This foundation changes no legacy defaults or support
-claims; CPU telemetry substitutes do not establish native memory-pool behavior.
+Basic module transfers and execution use the transaction and runtime described
+below. Loader and private HWM supply final host storage and overlay attachment.
+Compilation remains deferred. Legacy defaults are unchanged; CPU telemetry
+substitutes do not establish native memory-pool behavior.
 
 ## Basic module offload policy
 
@@ -352,9 +352,9 @@ Offloader-owned frozen host-request records describe canonical local Units,
 two 256 MiB staging buffers when Units exist, and quantization transient demand.
 Planning reads no free-memory telemetry, allocates no tensors, mutates no model
 and installs no hooks. `offload/test_planner_module.py` covers these contracts.
-Nonempty Units still fail explicitly at preparation until module transfers and
-runtime hooks land. Discovery, layer/group partitioning, rings, AllGather,
-structured events and compilation remain outside this slice.
+Preparation materializes nonempty Units through the transaction below. Discovery,
+layer/group partitioning, rings, AllGather, structured events and compilation
+remain outside this slice.
 
 `offload/transfer.py` supplies the private staged-transfer primitive for 04-5.
 It captures detached final host views before rebinding live tensors to empty
@@ -376,11 +376,28 @@ exists. Ownership activates only after successful preparation handoff.
 Movement guards capture original dtype/stride metadata before placeholder
 rebinding, so an empty placeholder cannot hide a format conversion. Commit
 transfers module resources through the existing ledger; close removes guards,
-detaches aliases and releases local host ownership once. Module execution and
-the public module preparation entry point remain explicitly gated until 04-6
-installs runtime hooks. `offload/test_module_transaction.py` checks admission,
+detaches aliases and releases local host ownership once. The public module
+preparation entry point commits automatic use/trigger hooks.
+`offload/test_module_transaction.py` checks admission,
 targets, sealed-source commit, malformed manifests and fault/abort cleanup on
 CPU with telemetry substitutes; native hardware proof remains separate.
+
+`offload/hooks.py` uses the existing HookRegistry without replacing cache
+`new_forward` implementations. Unit roots and direct tensor owners enter a
+nested use depth; normal and exceptional exits balance that depth. Hook-only
+components record use without moving their own weights. All hooks require
+the thread owning `runtime.execution()`. Component transitions validate idle
+victims, release them and empty cache before allocating an incoming Unit.
+Encoders may coexist, while unselected VAE remains resident and hook-free.
+
+The runtime holds one nonblocking execution/lifecycle lock. Forward failure
+yields local Units and retains sealed host bytes for a later request. Sleep
+yields Units before allocator sleep; wake permits fresh copies. Close drains
+copies and compute before dropping device storage, removes owned hooks/guards
+and closes host storage locally. Capture cannot load or yield managed Units.
+No rings, AllGather, registration fast path or compilation are supplied.
+`offload/test_module_runtime.py` exercises real CPU forwards, nested failures,
+cache-hook composition, role transitions, thread ownership and sleep/wake.
 
 ## Basic unified activation
 
