@@ -324,3 +324,9 @@ and installs no hooks. `offload/test_planner_module.py` covers these contracts.
 Nonempty Units still fail explicitly at preparation until module transfers and
 runtime hooks land. Discovery, layer/group partitioning, rings, AllGather,
 structured events and compilation remain outside this slice.
+
+## Direct-worker deployment identity
+
+The basic private profile accepts a configured 32-character lowercase hexadecimal
+deployment ID, or proposes a random replica-local ID for topology confirmation.
+StageRuntime propagation and cross-worker sharing remain deferred.

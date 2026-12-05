@@ -4,10 +4,11 @@
 
 from __future__ import annotations
 
+import secrets
 import sys
 from typing import TYPE_CHECKING
 
-from ..errors import StackUnavailableError
+from ..errors import ConfigError, StackUnavailableError
 from .record import LocalRecord, read_local_record
 from .sysapi import SysApi
 
@@ -26,6 +27,15 @@ class HostWeightManagerImpl:
     def local_record(self) -> LocalRecord:
         """Sample fresh values on every call, including the memfd capability probe."""
         return read_local_record(self._ctx.rank, self._sysapi)
+
+    def deployment_id(self) -> tuple[str, bool]:
+        """Read a validated deployment ID, or propose a replica-local random ID."""
+        value = getattr(self._ctx.od_config, "deployment_id", None)
+        if value is None:
+            return secrets.token_hex(16), False
+        if not isinstance(value, str) or len(value) != 32 or any(c not in "0123456789abcdef" for c in value):
+            raise ConfigError("deployment_id must contain exactly 32 lowercase hexadecimal characters")
+        return value, True
 
 
 def create_host_weight_manager(ctx: StartupContext) -> HostWeightManagerImpl:
