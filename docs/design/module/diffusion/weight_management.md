@@ -171,3 +171,26 @@ MemAvailable when no finite level is readable. Mount roots bound discovery and
 ancestor traversal. `host/test_record.py` covers these contracts on CPU.
 The manager holds no system resources; deployment identity, layout, election,
 storage and admission arrive in later units.
+
+## Unified resident Offloader
+
+`offload/` implements no-policy planning and the resident transaction (RFC #9877,
+04-1). Plans snapshot canonical/alias placements and byte demand without model
+mutation or allocation. Group confirmation precedes capacity admission; declared
+overlay slots and unique unsourced nonpersistent buffers allocate in the weights
+pool. Preparation failure restores buffer bindings and leaves host storage with
+its caller. A returned transaction owns storage until commit or abort.
+
+Commit validates the entire final manifest and live bindings before publishing
+slots or one-time residency. It installs reversible instance movement guards on
+owned non-HSDP modules, then transfers the existing resource ledger to runtime.
+Guards validate conversions on small probes and preserve managed storage for
+same-device no-ops, including `to_empty`. Carved and HSDP ownership is respected.
+Execution, sleep and close share a nonblocking lock; local exceptions and cleanup
+start no collectives. `offload/test_plan_none.py`, `test_transaction.py`,
+`test_guard.py` and `test_dependencies.py` cover these contracts on CPU.
+
+Policy selection, transfer Units and compile setup remain unavailable until their
+own RFC units. Real host storage and overlay wrapper attachment are supplied by
+later Loader/HWM units. This foundation changes no legacy defaults or support
+claims; CPU telemetry substitutes do not establish native memory-pool behavior.

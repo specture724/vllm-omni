@@ -1,0 +1,304 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""Resident admission and single-owner materialization/commit transaction."""
+
+from __future__ import annotations
+
+import enum
+import logging
+from functools import partial
+from typing import Protocol
+
+import torch
+from torch import nn
+
+from vllm_omni.diffusion.weight_management.errors import (
+    CommitError,
+    DeviceCapacityError,
+    LifecycleError,
+    PrepareError,
+)
+from vllm_omni.diffusion.weight_management.interfaces import HostStorage, StartupContext
+from vllm_omni.diffusion.weight_management.offload.guard import install_guard, owned_modules
+from vllm_omni.diffusion.weight_management.offload.plan import PlacementPlan, storage_span
+from vllm_omni.diffusion.weight_management.offload.runtime import UnifiedOffloadRuntime
+from vllm_omni.diffusion.weight_management.startup import ResourceKind, ResourceLedger
+from vllm_omni.platforms import current_omni_platform
+
+logger = logging.getLogger(__name__)
+
+
+class _FinalEntry(Protocol):
+    """Final manifest fields read by resident validation."""
+
+    @property
+    def name(self) -> str:
+        """Return the canonical tensor name."""
+        ...
+
+    @property
+    def component(self) -> str:
+        """Return the component owner."""
+        ...
+
+    @property
+    def aliases(self) -> tuple[str, ...]:
+        """Return declared alias names."""
+        ...
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        """Return the final logical shape."""
+        ...
+
+    @property
+    def dtype(self) -> torch.dtype:
+        """Return the final element dtype."""
+        ...
+
+    @property
+    def stride(self) -> tuple[int, ...]:
+        """Return final element strides."""
+        ...
+
+    @property
+    def residency(self) -> str:
+        """Return final residency."""
+        ...
+
+    @property
+    def storage_key(self) -> str | None:
+        """Return the optional host storage key."""
+        ...
+
+
+class _FinalManifest(Protocol):
+    """Local final bindings supplied by the Loader, without importing it."""
+
+    @property
+    def entries(self) -> tuple[_FinalEntry, ...]:
+        """Return the immutable final entry sequence."""
+        ...
+
+    def live(self, name: str) -> tuple[torch.Tensor, ...]:
+        """Return live canonical and alias tensor objects."""
+        ...
+
+
+class _State(enum.Enum):
+    """Terminal transaction states prevent retrying one-time catalog mutations."""
+
+    OPEN = "open"
+    COMMIT_FAILED = "commit_failed"
+    COMMITTED = "committed"
+    ABORTED = "aborted"
+
+
+def _unsourced_buffers(
+    owned: tuple[tuple[str, str, nn.Module], ...],
+    plan: PlacementPlan,
+) -> dict[int, tuple[torch.Tensor, list[tuple[nn.Module, str]]]]:
+    """Group nonpersistent uncataloged buffer bindings by tensor identity."""
+    names = set(plan._placements)
+    buffers: dict[int, tuple[torch.Tensor, list[tuple[nn.Module, str]]]] = {}
+    for _, path, module in owned:
+        for name, tensor in module._buffers.items():
+            full_name = f"{path}.{name}" if path else name
+            if tensor is None or name not in module._non_persistent_buffers_set or full_name in names:
+                continue
+            buffers.setdefault(id(tensor), (tensor, []))[1].append((module, name))
+    return buffers
+
+
+def prepare_resident(
+    ctx: StartupContext,
+    model: nn.Module,
+    plan: PlacementPlan,
+    storage: HostStorage,
+) -> UnifiedLoadTransaction:
+    """Admit all resident demand before acquiring preparation-owned allocations."""
+    if not plan._bound:
+        raise LifecycleError("placement groups must be bound before preparation")
+    ledger = ResourceLedger()
+    slots: dict[str, torch.Tensor] = {}
+    moved: dict[int, torch.Tensor] = {}
+    rollback: list[tuple[nn.Module, str, torch.Tensor]] = []
+    tensor: torch.Tensor | None = None
+    try:
+        owned = owned_modules(model, plan._catalog)
+        buffers = _unsourced_buffers(owned, plan)
+        unsourced = sum(storage_span(tuple(t.shape), t.dtype, tuple(t.stride())) for t, _ in buffers.values())
+        demand = plan.device_demand
+        total = (
+            demand.resident_bytes
+            + demand.overlay_bytes
+            + demand.ring_bytes
+            + demand.shard_slot_bytes
+            + max(demand.write_transient_bytes, demand.service_use_bytes)
+            + unsourced
+        )
+        current_omni_platform.empty_cache()
+        free = current_omni_platform.get_free_memory(ctx.device)
+        if total > free:
+            raise DeviceCapacityError(
+                f"device capacity exceeded: resident={demand.resident_bytes}, overlay={demand.overlay_bytes}, "
+                f"ring={demand.ring_bytes}, shard_slot={demand.shard_slot_bytes}, "
+                f"write_transient={demand.write_transient_bytes}, service_use={demand.service_use_bytes}, "
+                f"unsourced={unsourced}, total={total}, free={free}",
+                fix="reduce the model recipe or select an offload policy",
+            )
+        with ctx.memory_pools.weights():
+            for slot in plan._catalog.overlay_slots:
+                if ctx.faults is not None:
+                    ctx.faults.hit("offload_prepare_slots", ctx.rank)
+                tensor = torch.zeros(slot.shape, dtype=slot.dtype, device=ctx.device)
+                slots[slot.name] = tensor
+                ledger.register(tensor, ResourceKind.DEVICE, partial(slots.pop, slot.name, None))
+            for key, (original, bindings) in buffers.items():
+                tensor = original.to(device=ctx.device, copy=True)
+                moved[key] = tensor
+                ledger.register(tensor, ResourceKind.DEVICE, partial(moved.pop, key, None))
+                for module, name in bindings:
+                    rollback.append((module, name, original))
+                    module._buffers[name] = tensor
+        transaction = UnifiedLoadTransaction(ctx, plan, owned, slots, ledger)
+        ledger.register(storage, ResourceKind.HOST_STORAGE, storage.close)
+        return transaction
+    except BaseException as exc:
+        tensor = None
+        for module, name, original in reversed(rollback):
+            module._buffers[name] = original
+        try:
+            ledger.close()
+        except Exception:
+            logger.exception("resident preparation cleanup failed")
+        if isinstance(exc, (DeviceCapacityError, PrepareError)) or not isinstance(exc, Exception):
+            raise
+        raise PrepareError("resident materialization failed") from exc
+
+
+class UnifiedLoadTransaction:
+    """Own prepared resources until one successful commit or explicit abort."""
+
+    def __init__(
+        self,
+        ctx: StartupContext,
+        plan: PlacementPlan,
+        owned: tuple[tuple[str, str, nn.Module], ...],
+        slots: dict[str, torch.Tensor],
+        ledger: ResourceLedger,
+    ) -> None:
+        """Retain only resources already acquired by resident preparation."""
+        self._ctx = ctx
+        self._plan = plan
+        self._owned = owned
+        self._slots = slots
+        self._ledger = ledger
+        self._state = _State.OPEN
+
+    def _require_open(self) -> None:
+        """Reject targets and commits once any terminal transition starts."""
+        if self._state is not _State.OPEN:
+            raise LifecycleError(f"load transaction is {self._state.value}")
+
+    def target(self, tensor_key: str) -> torch.Tensor | None:
+        """Resolve a resident/HSDP target without requesting a host view."""
+        self._require_open()
+        self._plan.placement(tensor_key)
+        return None
+
+    def _validate(self, manifest: _FinalManifest) -> None:
+        """Validate every entry and live alias before publishing any catalog fact."""
+        entries = {}
+        for entry in manifest.entries:
+            if entry.name in entries:
+                raise CommitError("duplicate manifest name", where=entry.name)
+            entries[entry.name] = entry
+        if set(entries) != set(self._plan._tensors):
+            raise CommitError(
+                f"manifest names differ: missing={sorted(set(self._plan._tensors) - set(entries))}, "
+                f"extra={sorted(set(entries) - set(self._plan._tensors))}",
+                where="final_manifest.entries",
+            )
+        for component, catalog_entry in self._plan._catalog.entries.items():
+            for declared in catalog_entry.tensors:
+                entry = entries[declared.name]
+                expected: dict[str, object] = {
+                    "component": component,
+                    "aliases": declared.aliases,
+                    "residency": self._plan.placement(declared.name).residency,
+                    "storage_key": None,
+                }
+                if declared.name not in catalog_entry.finalize_replaced:
+                    expected.update(shape=declared.shape, dtype=declared.dtype, stride=declared.stride)
+                for field, value in expected.items():
+                    if getattr(entry, field) != value:
+                        raise CommitError(f"manifest {field} mismatch", where=declared.name)
+                canonical: torch.Tensor | None = None
+                for name in (declared.name, *declared.aliases):
+                    try:
+                        live = manifest.live(name)
+                    except Exception as exc:
+                        raise CommitError("manifest live lookup failed", where=name) from exc
+                    if not live:
+                        raise CommitError("manifest live references are empty", where=name)
+                    for tensor in live:
+                        if not isinstance(tensor, torch.Tensor):
+                            raise CommitError("manifest live reference is not a tensor", where=name)
+                        for field, value, actual in (
+                            ("shape", entry.shape, tuple(tensor.shape)),
+                            ("dtype", entry.dtype, tensor.dtype),
+                            ("stride", entry.stride, tuple(tensor.stride())),
+                        ):
+                            if actual != value:
+                                raise CommitError(f"live {field} mismatch", where=name)
+                        if not catalog_entry.hsdp_managed:
+                            if tensor.is_meta or tensor.device != self._ctx.device:
+                                raise CommitError("live device mismatch", where=name)
+                            if canonical is not None and (
+                                tensor.untyped_storage().data_ptr() != canonical.untyped_storage().data_ptr()
+                                or tensor.storage_offset() != canonical.storage_offset()
+                            ):
+                                raise CommitError("live alias storage mismatch", where=name)
+                            canonical = tensor
+
+    def commit(self, final_manifest: _FinalManifest) -> UnifiedOffloadRuntime:
+        """Publish validated residency/guards, then transfer the ledger last."""
+        self._require_open()
+        try:
+            self._validate(final_manifest)
+            runtime = UnifiedOffloadRuntime()
+            for name, tensor in tuple(self._slots.items()):
+                self._plan._catalog.bind_overlay_slot(name, tensor)
+                self._ledger.hand_over(tensor)
+                del self._slots[name]
+            for name, placement in self._plan.components.items():
+                self._plan._catalog.set_fully_resident(name, placement.fully_resident)
+                logger.info("fully-resident component=%s value=%s", name, placement.fully_resident)
+            owned_by_component: dict[str, dict[int, tuple[str, nn.Module]]] = {
+                name: {} for name in self._plan.components
+            }
+            for component, path, module in self._owned:
+                owned_by_component[component][id(module)] = (path, module)
+            for component, path, module in self._owned:
+                if self._ctx.faults is not None:
+                    self._ctx.faults.hit("offload_commit_hooks", self._ctx.rank)
+                restore = install_guard(module, component, path, owned_by_component[component], self._ctx.device)
+                self._ledger.register(module, ResourceKind.HOOKS, restore)
+            self._owned = ()
+            runtime._ledger = self._ledger.transfer()
+            self._state = _State.COMMITTED
+            return runtime
+        except BaseException as exc:
+            self._state = _State.COMMIT_FAILED
+            if isinstance(exc, CommitError) or not isinstance(exc, Exception):
+                raise
+            raise CommitError("resident commit failed", where="final_manifest or catalog/guards") from exc
+
+    def abort(self) -> None:
+        """Close owned resources once without restoring permanent model weights."""
+        if self._state in (_State.COMMITTED, _State.ABORTED):
+            return
+        self._state = _State.ABORTED
+        self._owned = ()
+        self._ledger.close()

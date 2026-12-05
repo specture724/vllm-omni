@@ -18,13 +18,17 @@ validation_paths:
   - tests/diffusion/offloader/**
 upstream_refs:
   - torch.nn.Module.to
-last_reviewed: 2026-08-25
+last_reviewed: 2026-12-05
 ---
 
 # Diffusion offloader
 
 The offloader owns component residency, transfer scheduling, memory accounting,
 prefetch, and teardown for diffusion execution.
+
+The unified resident foundation is documented in
+[Weight management](weight_management.md#unified-resident-offloader). Its
+no-policy transaction is separate from the legacy strategy implementations.
 
 ## Candidate invariants
 
