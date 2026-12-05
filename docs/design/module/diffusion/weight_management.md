@@ -193,8 +193,11 @@ payload. Other operations read individual tensors through the existing trusted
 scope, which ends before control returns to model code. Safetensors `get_slice`
 reads only values covered by the composed view, before any dtype conversions.
 Exact source rectangles, including row/column TP narrows and permuted views,
-use one selection. Other supported compositions invert logical indices in
-tiles of at most 65,536 elements and coalesce contiguous source intervals.
+use one selection. Regular runs through copying reshapes and contiguous-input
+views compose source intervals from metadata, capped at 4,096 intervals. This
+includes grouped projection rows followed by native TP slicing. Remaining
+supported compositions invert logical indices in tiles of at most 65,536
+elements and coalesce contiguous source intervals.
 Intermediate dtype rounding is preserved. Public lazy metadata retains shape,
 stride, and storage offset; selected materialized payloads use compact storage
 instead of allocating the source view's unused gaps. Storage-based

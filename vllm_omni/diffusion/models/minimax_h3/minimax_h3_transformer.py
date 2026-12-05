@@ -300,13 +300,13 @@ _FORWARD_SUPPORTED_KWARGS = frozenset(
 )
 
 
-def _reorder_grouped_qkv_to_qkv(
+def _split_grouped_qkv(
     weight: torch.Tensor,
     *,
     num_query_groups: int,
     heads_per_group: int,
     head_dim: int,
-) -> torch.Tensor:
+) -> tuple[torch.Tensor, ...]:
     per_group = (heads_per_group + 2) * head_dim
     expected_out = num_query_groups * per_group
     if weight.shape[0] != expected_out:
@@ -322,12 +322,24 @@ def _reorder_grouped_qkv_to_qkv(
         [heads_per_group * head_dim, head_dim, head_dim],
         dim=1,
     )
+    return (
+        q.reshape(num_query_groups * heads_per_group * head_dim, *rest_shape),
+        k.reshape(num_query_groups * head_dim, *rest_shape),
+        v.reshape(num_query_groups * head_dim, *rest_shape),
+    )
+
+
+def _reorder_grouped_qkv_to_qkv(
+    weight: torch.Tensor,
+    *,
+    num_query_groups: int,
+    heads_per_group: int,
+    head_dim: int,
+) -> torch.Tensor:
     return torch.cat(
-        [
-            q.reshape(num_query_groups * heads_per_group * head_dim, *rest_shape),
-            k.reshape(num_query_groups * head_dim, *rest_shape),
-            v.reshape(num_query_groups * head_dim, *rest_shape),
-        ],
+        _split_grouped_qkv(
+            weight, num_query_groups=num_query_groups, heads_per_group=heads_per_group, head_dim=head_dim
+        ),
         dim=0,
     )
 
@@ -1342,18 +1354,19 @@ class MiniMaxH3DiTModel(nn.Module):
                 qkv_parts.setdefault(name, set()).add(layout)
             elif name.endswith((".attn.qkv_proj.weight", ".attn.qkv_proj.weight_scale")):
                 # The native checkpoint groups Q/K/V per head for both the
-                # weight and its scale. Transform both before entering vLLM's
-                # loader so each scale stays aligned with its weight rows.
+                # weight and its scale. Load projections directly so native TP
+                # slicing and meta-target copies happen before payload reads.
                 if name.endswith(".weight_scale") and loaded_weight.numel() == 1:
                     weight_loader(param, loaded_weight)
                 else:
-                    loaded_weight = _reorder_grouped_qkv_to_qkv(
+                    projections = _split_grouped_qkv(
                         loaded_weight,
                         num_query_groups=self.arch.num_attention_heads,
                         heads_per_group=1,
                         head_dim=self.arch.attention_head_dim,
                     )
-                    weight_loader(param, loaded_weight)
+                    for shard, projection in zip(("q", "k", "v"), projections):
+                        weight_loader(param, projection, shard)
             elif name.endswith(
                 (
                     ".attn.qkv_proj.qweight",

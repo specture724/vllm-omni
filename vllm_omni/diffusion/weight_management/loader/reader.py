@@ -264,6 +264,46 @@ def _source_indices(plan: _SlicePlan, start: int, stop: int) -> torch.Tensor:
     return indices
 
 
+def _regular_intervals(plan: _SlicePlan) -> list[tuple[int, int]] | None:
+    intervals = [(0, plan.meta.numel())]
+    for step in reversed(plan.steps):
+        if step.logical_identity:
+            continue
+        before, after = step.before, step.after
+        if (
+            before.shape == after.shape
+            and before.stride() == after.stride()
+            and before.storage_offset() == after.storage_offset()
+        ):
+            continue
+        if not before.is_contiguous():
+            return None
+        block = 1
+        for size, stride in reversed(tuple(zip(after.shape, after.stride()))):
+            if size > 1 and stride != block:
+                break
+            block *= size
+        logical_strides = torch.empty(after.shape, device="meta").stride()
+        mapped: list[tuple[int, int]] = []
+        for start, stop in intervals:
+            while start < stop:
+                offset = after.storage_offset() - before.storage_offset()
+                offset += sum(
+                    (start // logical_stride % size) * stride
+                    for size, stride, logical_stride in zip(after.shape, after.stride(), logical_strides)
+                )
+                length = min(stop - start, block - start % block)
+                if mapped and mapped[-1][1] == offset:
+                    mapped[-1] = (mapped[-1][0], offset + length)
+                else:
+                    mapped.append((offset, offset + length))
+                    if len(mapped) > 4096:
+                        return None
+                start += length
+        intervals = mapped
+    return intervals
+
+
 def _interval_selections(
     start: int, stop: int, shape: tuple[int, ...]
 ) -> Iterator[tuple[tuple[int | slice, ...], int]]:
@@ -667,6 +707,14 @@ class NativeReader:
                     value = value.reshape(tuple(plan.meta.shape[dim] for dim in order))
                     return value.permute(tuple(order.index(dim) for dim in range(value.ndim)))
                 result = torch.empty(plan.meta.numel(), dtype=plan.meta.dtype)
+                intervals = _regular_intervals(plan)
+                if intervals is not None:
+                    cursor = 0
+                    for begin, end in intervals:
+                        for region, length in _interval_selections(begin, end, header.shape):
+                            result[cursor : cursor + length] = _convert(source[region], plan.dtypes).reshape(-1)
+                            cursor += length
+                    return result.reshape(plan.meta.shape)
                 for start in range(0, result.numel(), 65536):
                     stop = min(start + 65536, result.numel())
                     indices, permutation = _source_indices(plan, start, stop).sort()
