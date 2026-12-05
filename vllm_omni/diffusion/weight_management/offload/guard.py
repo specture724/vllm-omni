@@ -45,15 +45,15 @@ def _direct_tensors(module: nn.Module) -> Iterator[torch.Tensor]:
             yield tensor
 
 
-def _probe(tensor: torch.Tensor, device: torch.device) -> torch.Tensor:
+def _probe(dtype: torch.dtype, stride: tuple[int, ...], device: torch.device) -> torch.Tensor:
     """Build a tiny probe preserving dtype, rank and stride orientation."""
-    strides = [0] * tensor.ndim
+    strides = [0] * len(stride)
     step = 1
-    for dim in sorted(range(tensor.ndim), key=lambda dim: tensor.stride(dim)):
-        if tensor.stride(dim):
+    for dim in sorted(range(len(stride)), key=lambda dim: stride[dim]):
+        if stride[dim]:
             strides[dim] = step
             step *= 2
-    return torch.empty_strided((2,) * tensor.ndim, tuple(strides), dtype=tensor.dtype, device=device)
+    return torch.empty_strided((2,) * len(stride), tuple(strides), dtype=dtype, device=device)
 
 
 def install_guard(
@@ -62,6 +62,7 @@ def install_guard(
     path: str,
     owned: Mapping[int, tuple[str, nn.Module]],
     device: torch.device,
+    layouts: Mapping[int, tuple[torch.dtype, tuple[int, ...]]],
 ) -> Callable[[], None]:
     """Install an instance guard and return exact prior-dispatch restoration."""
     had_override = "_apply" in module.__dict__
@@ -79,7 +80,8 @@ def install_guard(
             current_path = owned[id(current)][0]
             for tensor in _direct_tensors(current):
                 try:
-                    probe = _probe(tensor, device)
+                    dtype, stride = layouts.get(id(tensor), (tensor.dtype, tuple(tensor.stride())))
+                    probe = _probe(dtype, stride, device)
                     before = (probe.device, probe.dtype, probe.stride())
                     converted = fn(probe)
                     changed = [

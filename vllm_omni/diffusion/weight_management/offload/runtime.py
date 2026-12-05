@@ -7,6 +7,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager
 from threading import Lock
+from typing import TYPE_CHECKING
 
 import torch
 
@@ -14,16 +15,20 @@ from vllm_omni.diffusion.weight_management.errors import RuntimeFault
 from vllm_omni.diffusion.weight_management.startup import ResourceLedger
 from vllm_omni.platforms import current_omni_platform
 
+if TYPE_CHECKING:
+    from vllm_omni.diffusion.weight_management.offload.transfer import ModuleTransfer
+
 
 class UnifiedOffloadRuntime:
     """Own a transferred ledger and permit one local operation at a time."""
 
-    def __init__(self) -> None:
+    def __init__(self, transfer: ModuleTransfer | None = None) -> None:
         """Prepare runtime state before the transaction transfers its ledger."""
         self._ledger: ResourceLedger | None = None
         self._lock = Lock()
         self._closed = False
         self._asleep = False
+        self._transfer = transfer
 
     def grad_mode(self) -> AbstractContextManager[None]:
         """Use inference mode for a runtime with no transfer rings."""
@@ -51,6 +56,8 @@ class UnifiedOffloadRuntime:
             self._require_live()
             if self._asleep:
                 raise RuntimeFault("resident runtime is asleep")
+            if self._transfer is not None:
+                raise RuntimeFault("module execution requires RFC 04-6 runtime hooks")
             yield
 
     def before_sleep(self) -> None:
@@ -77,5 +84,8 @@ class UnifiedOffloadRuntime:
                 return
             self._closed = True
             ledger, self._ledger = self._ledger, None
-            if ledger is not None:
-                ledger.close()
+            try:
+                if ledger is not None:
+                    ledger.close()
+            finally:
+                self._transfer = None

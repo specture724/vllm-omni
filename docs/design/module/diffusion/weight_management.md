@@ -366,7 +366,21 @@ device storage without writing back to host. Local cleanup uses the existing
 resource ledger and remains idempotent after partial allocation or copy failure.
 `offload/test_module_transfer.py` checks bytes, strides, aliases, tensor identity
 and event ordering on CPU. Event doubles establish no native pinned-memory claim.
-Startup transaction integration and runtime hooks remain separate work.
+The shared transaction prepares staging after capacity admission, returns
+canonical host views only while OPEN, and validates CPU residency and storage
+keys before commit. Final live references supply the sealed host sources;
+commit never reacquires writable views. Original registered slots provide
+abort cleanup even if Loader replaces a persistent buffer before a manifest
+exists. Ownership activates only after successful preparation handoff.
+
+Movement guards capture original dtype/stride metadata before placeholder
+rebinding, so an empty placeholder cannot hide a format conversion. Commit
+transfers module resources through the existing ledger; close removes guards,
+detaches aliases and releases local host ownership once. Module execution and
+the public module preparation entry point remain explicitly gated until 04-6
+installs runtime hooks. `offload/test_module_transaction.py` checks admission,
+targets, sealed-source commit, malformed manifests and fault/abort cleanup on
+CPU with telemetry substitutes; native hardware proof remains separate.
 
 ## Basic unified activation
 

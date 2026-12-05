@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import enum
 import logging
+from dataclasses import dataclass
 from functools import partial
 from typing import Protocol
 
@@ -22,6 +23,7 @@ from vllm_omni.diffusion.weight_management.interfaces import HostStorage, Startu
 from vllm_omni.diffusion.weight_management.offload.guard import install_guard, owned_modules
 from vllm_omni.diffusion.weight_management.offload.plan import PlacementPlan, storage_span
 from vllm_omni.diffusion.weight_management.offload.runtime import UnifiedOffloadRuntime
+from vllm_omni.diffusion.weight_management.offload.transfer import ModuleTransfer
 from vllm_omni.diffusion.weight_management.startup import ResourceKind, ResourceLedger
 from vllm_omni.platforms import current_omni_platform
 
@@ -94,6 +96,27 @@ class _State(enum.Enum):
     ABORTED = "aborted"
 
 
+@dataclass
+class _HostSlotCleanup:
+    """Original registered slot that may acquire a new host tensor during writing."""
+
+    module: nn.Module | None
+    key: str
+    parameter: bool
+    device: torch.device
+    owned: bool = False
+
+    def close(self) -> None:
+        """Detach current storage only after successful preparation ownership handoff."""
+        module, self.module = self.module, None
+        if module is None or not self.owned:
+            return
+        bindings = module._parameters if self.parameter else module._buffers
+        tensor = bindings[self.key]
+        if tensor is not None and not tensor.is_meta:
+            tensor.data = torch.empty(0, dtype=tensor.dtype, device=self.device)
+
+
 def _unsourced_buffers(
     owned: tuple[tuple[str, str, nn.Module], ...],
     plan: PlacementPlan,
@@ -116,7 +139,7 @@ def prepare_resident(
     plan: PlacementPlan,
     storage: HostStorage,
 ) -> UnifiedLoadTransaction:
-    """Admit all resident demand before acquiring preparation-owned allocations."""
+    """Admit permanent/use demand before acquiring preparation-owned allocations."""
     if not plan._bound:
         raise LifecycleError("placement groups must be bound before preparation")
     ledger = ResourceLedger()
@@ -124,6 +147,8 @@ def prepare_resident(
     moved: dict[int, torch.Tensor] = {}
     rollback: list[tuple[nn.Module, str, torch.Tensor]] = []
     tensor: torch.Tensor | None = None
+    transfer: ModuleTransfer | None = None
+    host_cleanups: list[_HostSlotCleanup] = []
     try:
         owned = owned_modules(model, plan._catalog)
         buffers = _unsourced_buffers(owned, plan)
@@ -147,6 +172,17 @@ def prepare_resident(
                 f"unsourced={unsourced}, total={total}, free={free}",
                 fix="reduce the model recipe or select an offload policy",
             )
+        if plan.units:
+            transfer = ModuleTransfer(ctx, plan)
+            ledger.register(transfer, ResourceKind.INFLIGHT, transfer.close)
+            for _, path, module in owned:
+                for parameter, bindings in ((True, module._parameters), (False, module._buffers)):
+                    for key in bindings:
+                        name = f"{path}.{key}" if path else key
+                        if name in plan._placements and plan.placement(name).residency == "host":
+                            cleanup = _HostSlotCleanup(module, key, parameter, ctx.device)
+                            host_cleanups.append(cleanup)
+                            ledger.register(cleanup, ResourceKind.PLACEHOLDER, cleanup.close)
         with ctx.memory_pools.weights():
             for slot in plan._catalog.overlay_slots:
                 if ctx.faults is not None:
@@ -161,8 +197,10 @@ def prepare_resident(
                 for module, name in bindings:
                     rollback.append((module, name, original))
                     module._buffers[name] = tensor
-        transaction = UnifiedLoadTransaction(ctx, plan, owned, slots, ledger)
+        transaction = UnifiedLoadTransaction(ctx, plan, owned, slots, ledger, storage, transfer)
         ledger.register(storage, ResourceKind.HOST_STORAGE, storage.close)
+        for cleanup in host_cleanups:
+            cleanup.owned = True
         return transaction
     except BaseException as exc:
         tensor = None
@@ -172,6 +210,11 @@ def prepare_resident(
             ledger.close()
         except Exception:
             logger.exception("resident preparation cleanup failed")
+        if transfer is not None:
+            try:
+                transfer.close()
+            except Exception:
+                logger.exception("module preparation cleanup failed")
         if isinstance(exc, (DeviceCapacityError, PrepareError)) or not isinstance(exc, Exception):
             raise
         raise PrepareError("resident materialization failed") from exc
@@ -187,6 +230,8 @@ class UnifiedLoadTransaction:
         owned: tuple[tuple[str, str, nn.Module], ...],
         slots: dict[str, torch.Tensor],
         ledger: ResourceLedger,
+        storage: HostStorage,
+        transfer: ModuleTransfer | None,
     ) -> None:
         """Retain only resources already acquired by resident preparation."""
         self._ctx = ctx
@@ -195,6 +240,14 @@ class UnifiedLoadTransaction:
         self._slots = slots
         self._ledger = ledger
         self._state = _State.OPEN
+        self._storage: HostStorage | None = storage
+        self._transfer = transfer
+        self._host_keys = {
+            alias: tensor.name
+            for tensor in plan._tensors.values()
+            if plan.placement(tensor.name).residency == "host"
+            for alias in (tensor.name, *tensor.aliases)
+        }
 
     def _require_open(self) -> None:
         """Reject targets and commits once any terminal transition starts."""
@@ -202,9 +255,11 @@ class UnifiedLoadTransaction:
             raise LifecycleError(f"load transaction is {self._state.value}")
 
     def target(self, tensor_key: str) -> torch.Tensor | None:
-        """Resolve a resident/HSDP target without requesting a host view."""
+        """Resolve resident/HSDP targets or canonical writable host views while open."""
         self._require_open()
-        self._plan.placement(tensor_key)
+        if self._plan.placement(tensor_key).residency == "host":
+            assert self._storage is not None
+            return self._storage.view(self._host_keys[tensor_key])
         return None
 
     def _validate(self, manifest: _FinalManifest) -> None:
@@ -223,13 +278,14 @@ class UnifiedLoadTransaction:
         for component, catalog_entry in self._plan._catalog.entries.items():
             for declared in catalog_entry.tensors:
                 entry = entries[declared.name]
+                residency = self._plan.placement(declared.name).residency
                 expected: dict[str, object] = {
                     "component": component,
                     "aliases": declared.aliases,
-                    "residency": self._plan.placement(declared.name).residency,
-                    "storage_key": None,
+                    "residency": residency,
+                    "storage_key": declared.name if residency == "host" else None,
                 }
-                if declared.name not in catalog_entry.finalize_replaced:
+                if residency == "host" or declared.name not in catalog_entry.finalize_replaced:
                     expected.update(shape=declared.shape, dtype=declared.dtype, stride=declared.stride)
                 for field, value in expected.items():
                     if getattr(entry, field) != value:
@@ -253,7 +309,8 @@ class UnifiedLoadTransaction:
                             if actual != value:
                                 raise CommitError(f"live {field} mismatch", where=name)
                         if not catalog_entry.hsdp_managed:
-                            if tensor.is_meta or tensor.device != self._ctx.device:
+                            device = torch.device("cpu") if residency == "host" else self._ctx.device
+                            if tensor.is_meta or tensor.device != device:
                                 raise CommitError("live device mismatch", where=name)
                             if canonical is not None and (
                                 tensor.untyped_storage().data_ptr() != canonical.untyped_storage().data_ptr()
@@ -267,7 +324,7 @@ class UnifiedLoadTransaction:
         self._require_open()
         try:
             self._validate(final_manifest)
-            runtime = UnifiedOffloadRuntime()
+            runtime = UnifiedOffloadRuntime(self._transfer)
             for name, tensor in tuple(self._slots.items()):
                 self._plan._catalog.bind_overlay_slot(name, tensor)
                 self._ledger.hand_over(tensor)
@@ -280,14 +337,34 @@ class UnifiedLoadTransaction:
             }
             for component, path, module in self._owned:
                 owned_by_component[component][id(module)] = (path, module)
+            layouts_by_component = {
+                name: {
+                    id(tensor): (tensor.dtype, tuple(tensor.stride()))
+                    for _, module in modules.values()
+                    for tensor in (*module._parameters.values(), *module._buffers.values())
+                    if tensor is not None
+                }
+                for name, modules in owned_by_component.items()
+            }
             for component, path, module in self._owned:
                 if self._ctx.faults is not None:
                     self._ctx.faults.hit("offload_commit_hooks", self._ctx.rank)
-                restore = install_guard(module, component, path, owned_by_component[component], self._ctx.device)
+                restore = install_guard(
+                    module,
+                    component,
+                    path,
+                    owned_by_component[component],
+                    self._ctx.device,
+                    layouts_by_component[component],
+                )
                 self._ledger.register(module, ResourceKind.HOOKS, restore)
+            if self._transfer is not None:
+                self._transfer.bind(final_manifest.live)
             self._owned = ()
             runtime._ledger = self._ledger.transfer()
             self._state = _State.COMMITTED
+            self._storage = None
+            self._transfer = None
             return runtime
         except BaseException as exc:
             self._state = _State.COMMIT_FAILED
@@ -301,4 +378,6 @@ class UnifiedLoadTransaction:
             return
         self._state = _State.ABORTED
         self._owned = ()
+        self._storage = None
+        self._transfer = None
         self._ledger.close()

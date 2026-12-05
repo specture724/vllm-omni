@@ -63,6 +63,8 @@ def test_capture_load_yield_preserves_values_layout_aliases_and_identity(transfe
         assert case.model.text.strided.stride() == (8, 2)
         output = case.model.text(torch.ones(1, 3))
         assert torch.equal(output, torch.ones(1, 3) @ case.expected["text.weight"].T)
+        with torch.no_grad():
+            case.model.text.weight.add_(123)
         case.transfer.release("text/module")
         assert case.model.text.weight.numel() == case.model.text.strided.numel() == 0
         assert not case.transfer.resident("text/module")
