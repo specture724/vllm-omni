@@ -220,6 +220,47 @@ and supported transformers conversion records, and marks unsupported conversions
 for manual translation. Drafts have no validation versions and cannot load until
 actual pretrained comparisons establish their checked-in versions and rules.
 
+## Legacy comparison baseline
+
+`tests/diffusion/weight_management/baseline/` exports `compare_against_legacy`
+and `export_legacy_hashes`. Each load runs in a separate subprocess. Legacy uses
+the normal pipeline loader without offload. Unified uses the complete resident
+startup with no policy and rejects any nonempty host allocation layout. This
+real empty resident stack supplies the no-host-allocation semantics of the RFC's
+comparison doubles. The worker currently supports one rank on CPU or CUDA.
+Actual fixed H3 video structures require real checkpoints and GPU validation;
+the generated tiny fixture is an independent family, not a native H3 model.
+
+Snapshots include module paths/classes, parameters, persistent and nonpersistent
+buffers, and explicit external module/data paths. Unified component declarations
+extend those roots. H3 metadata includes VAE remote trees and the plain fp32
+vision rotary `_inv_freq` attribute. Effective configuration, module configuration,
+quantization metadata, and video normalization metadata accompany the tensors.
+Adaptive tiling is not executed during this load-only comparison.
+
+SHA256 covers logical tensor values in row-major order through at most 65,536
+elements per compact CPU tile. Byte views preserve bfloat16 and float8. Tensor
+strides and storage offsets are separate fields. Hashes exclude unused storage
+gaps. Object alias relations are distinct from shared untyped-storage relations;
+the latter include disjoint views and do not claim overlap. Empty storages have
+no shared-storage relation. No numerical tolerance is applied.
+
+JSON requests, snapshots, logs, return codes, and comparison differences use
+separate files. Imported loader/writer paths and before/after source hashes
+accompany each snapshot. Existing mode evidence, including failed logs, cannot
+be overwritten. A saved legacy
+snapshot can be reused only for the same family, checkpoint, overrides, and
+device. Checkpoint immutability remains the caller's responsibility.
+`ComparisonException` requires a scoped path pattern, field, reason, and umbrella
+gate reference. The exception inventory is empty. Load failures propagate.
+
+`loader/fingerprints.py` inventories the initial native H3 readers and converters,
+including notes for optional legacy-only profiles. It does not inventory other
+families. Fingerprints dedent source and hash its AST without source locations,
+comments, whitespace, or leading module/class/function docstrings. Other strings
+remain significant. Empty type-parameter fields are omitted across Python AST
+versions. Tests recompute the checked-in digests from imported source.
+
 ## Native safetensors preflight
 
 `loader/reader.py` resolves ordered `WeightSource`, `BufferSource`, and existing
