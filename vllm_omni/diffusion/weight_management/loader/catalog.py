@@ -31,6 +31,7 @@ from vllm_omni.diffusion.weight_management.components import (
     Role,
     ShardGroupSpec,
     TensorDecl,
+    TransientNeed,
 )
 from vllm_omni.diffusion.weight_management.errors import ConstructionError
 
@@ -91,6 +92,16 @@ def _infer(pipeline: nn.Module) -> tuple[ComponentDecl, ...]:
     return tuple(declarations)
 
 
+@dataclass(frozen=True)
+class ComponentFacts:
+    """Rule/quantization facts supplied before catalog indexes are assembled."""
+
+    rule_tables: tuple[str, ...] = ()
+    hsdp_managed: bool = False
+    shapes_final: bool = True
+    finalize_replaced: tuple[str, ...] = ()
+
+
 def build_catalog(
     pipeline: nn.Module,
     *,
@@ -98,6 +109,8 @@ def build_catalog(
     overlay_slots: tuple[OverlaySlotDecl, ...] = (),
     dtype_violations: tuple[str, ...] = (),
     adapter_formats: Mapping[str, Callable[[nn.Module], bool]] | None = None,
+    component_facts: Mapping[str, ComponentFacts] | None = None,
+    write_transient: TransientNeed = TransientNeed(0, 0),
 ) -> ComponentCatalog:
     """Build and register pipeline metadata without allocating or moving model tensors.
 
@@ -109,10 +122,13 @@ def build_catalog(
     invalid declarations. Ownership/dtype diagnostics are reported only when the
     returned catalog's require_complete() raises PlanningError."""
     sources = sources or {}
+    component_facts = component_facts or {}
     declarations = _DECLARATIONS.get(pipeline)
     if declarations is None:
         declarations = _infer(pipeline)
-    source_tensor_ids = {id(tensor) for path in sources if isinstance(tensor := _resolve(pipeline, path), torch.Tensor)}
+    source_tensor_ids = {
+        id(source_value) for path in sources if isinstance(source_value := _resolve(pipeline, path), torch.Tensor)
+    }
     names: set[str] = set()
     present: dict[str, bool] = {}
     shard_groups: dict[str, ShardGroupSpec] = {}
@@ -231,7 +247,15 @@ def build_catalog(
         )
     entries = {
         decl.name: CatalogEntry(
-            decl, roots[decl.name], carved[decl.name], tuple(component_tensors[decl.name]), (), False, True, (), None
+            decl,
+            roots[decl.name],
+            carved[decl.name],
+            tuple(component_tensors[decl.name]),
+            component_facts.get(decl.name, ComponentFacts()).rule_tables,
+            component_facts.get(decl.name, ComponentFacts()).hsdp_managed,
+            component_facts.get(decl.name, ComponentFacts()).shapes_final,
+            component_facts.get(decl.name, ComponentFacts()).finalize_replaced,
+            None,
         )
         for decl in declarations
         if component_tensors[decl.name]
@@ -242,6 +266,7 @@ def build_catalog(
         overlay_slots=overlay_slots,
         ownership_violations=tuple(ownership_violations),
         dtype_violations=dtype_violations,
+        write_transient=write_transient,
         module_owners={path: owner for path, owner in module_owners.items() if owner in entries},
     )
     _CATALOGS[pipeline] = result

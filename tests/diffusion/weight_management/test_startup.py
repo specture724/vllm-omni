@@ -76,5 +76,7 @@ def test_unavailable_loader_reports_legacy_fix():
         run_unified_startup(ctx)
     message = str(exc_info.value)
     assert "[stage 2][rank 0/1][construct_modules]" in message
-    assert "weight_management.loader" in message
+    assert "create_loader" not in message
+    assert "create_host_weight_manager" in message
+    assert "create_offloader" in message
     assert "--weight-backend legacy" in message

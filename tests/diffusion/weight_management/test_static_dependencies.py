@@ -93,6 +93,8 @@ def _runtime_imports(tree: ast.AST, qual: str = "") -> list[tuple[str, str]]:
         elif isinstance(node, ast.ImportFrom):
             prefix = "." * node.level + (node.module or "")
             out.append((where, prefix))
+            if node.module is None:
+                out.extend((where, prefix + alias.name) for alias in node.names if alias.name != "*")
         for child in ast.iter_child_nodes(node):
             _visit(child, scope)
 
@@ -141,6 +143,9 @@ def _check_t1_file(path: Path) -> list[str]:
     tree = ast.parse(path.read_text(encoding="utf-8"))
     violations: list[str] = []
     for scope, mod in _runtime_imports(tree):
+        if mod.startswith("."):
+            package = ".".join(("vllm_omni.diffusion.weight_management", *path.relative_to(WM_ROOT).parent.parts))
+            mod = importlib.util.resolve_name(mod, package)
         if mod == "vllm_omni.host_weight_runtime" or mod.startswith("vllm_omni.host_weight_runtime."):
             violations.append(f"{rel}:{scope} imports forbidden {mod}")
         if mod == "vllm_omni.diffusion.offloader.config" or mod.startswith("vllm_omni.diffusion.offloader."):
@@ -149,6 +154,13 @@ def _check_t1_file(path: Path) -> list[str]:
         if rel in ("group.py", "startup.py"):
             for concrete in (
                 "vllm_omni.diffusion.weight_management.loader",
+                "vllm_omni.diffusion.weight_management.host",
+                "vllm_omni.diffusion.weight_management.offload",
+            ):
+                if mod == concrete or mod.startswith(concrete + "."):
+                    violations.append(f"{rel}:{scope} imports concrete implementation {mod}")
+        if rel.startswith("loader/"):
+            for concrete in (
                 "vllm_omni.diffusion.weight_management.host",
                 "vllm_omni.diffusion.weight_management.offload",
             ):
@@ -332,6 +344,38 @@ with open(sys.argv[1], "w", encoding="utf-8") as fh:
     res = subprocess.run([sys.executable, "-c", code, str(out)], capture_output=True, text=True, timeout=180)
     assert res.returncode == 0, res.stderr
     assert json.loads(out.read_text(encoding="utf-8")) == []
+
+
+def test_loader_runtime_graph_uses_interfaces_without_concrete_host_or_offloader():
+    code = """
+import sys
+from vllm_omni.diffusion.weight_management.loader.loader import UnifiedLoader
+forbidden = (
+    "vllm_omni.host_weight_runtime",
+    "vllm_omni.diffusion.offloader",
+    "vllm_omni.diffusion.weight_management.host",
+    "vllm_omni.diffusion.weight_management.offload",
+)
+assert not [name for name in sys.modules if any(name == p or name.startswith(p + ".") for p in forbidden)]
+"""
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=180)
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "from vllm_omni.diffusion.weight_management.host import HostWeightManagerImpl",
+        "from ..offload import create_offloader",
+        "from .. import host",
+    ],
+)
+def test_loader_concrete_dependencies_are_rejected(tmp_path, monkeypatch, statement):
+    monkeypatch.setitem(globals(), "WM_ROOT", tmp_path)
+    path = tmp_path / "loader" / "bad.py"
+    path.parent.mkdir()
+    path.write_text(statement + "\n")
+    assert any("concrete implementation" in item for item in _check_t1_file(path))
 
 
 def test_t3_t4_t5_model_lora_cache_boundaries():

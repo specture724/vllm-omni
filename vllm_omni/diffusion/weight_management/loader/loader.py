@@ -1,0 +1,330 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""UnifiedLoader owns structure construction and its retained read-trap lifetime.
+
+Native/custom constructors feed typed postcheck facts into catalog assembly.
+Checkpoint preflight, writes, and finalization belong to subsequent Loader tasks.
+"""
+
+from __future__ import annotations
+
+import importlib
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Literal, NoReturn
+
+import torch
+from torch import nn
+
+from vllm_omni.diffusion.model_loader.construct import BufferSource, WeightDeclaration, WeightSource
+from vllm_omni.diffusion.weight_management.components import (
+    _DECLARATIONS,
+    ComponentCatalog,
+    OverlaySlotDecl,
+    TransientNeed,
+)
+from vllm_omni.diffusion.weight_management.errors import (
+    ConstructionError,
+    LifecycleError,
+    StackUnavailableError,
+    WeightStackError,
+)
+from vllm_omni.diffusion.weight_management.interfaces import HostStorage, LoadTransaction, StartupContext
+from vllm_omni.diffusion.weight_management.loader.catalog import (
+    ComponentFacts,
+    _infer,
+    _resolve,
+    build_catalog,
+)
+from vllm_omni.diffusion.weight_management.loader.context import StructureContext, swap_meta_parameter
+
+if TYPE_CHECKING:
+    from vllm_omni.diffusion.weight_management.offload import PlacementPlan
+
+
+@dataclass(frozen=True)
+class StructureFacts:
+    """Typed rule/quant/overlay producer inputs consumed before catalog assembly.
+
+    Dtype paths name parameters. Overlay exemptions name exact tensors, never
+    whole modules. This object owns no lifetime beyond Loader construction.
+    """
+
+    final_dtypes: Mapping[str, torch.dtype] = field(default_factory=dict)
+    components: Mapping[str, ComponentFacts] = field(default_factory=dict)
+    overlay_slots: tuple[OverlaySlotDecl, ...] = ()
+    overlay_tensors: tuple[torch.Tensor, ...] = ()
+    dtype_violations: tuple[str, ...] = ()
+    write_transient: TransientNeed = TransientNeed(0, 0)
+
+
+def _modules(pipeline: nn.Module) -> dict[str, nn.Module]:
+    """Resolve the same first-root ordering as catalog, including ordinary objects."""
+    declarations = _DECLARATIONS.get(pipeline)
+    if declarations is None:
+        declarations = _infer(pipeline)
+    result: dict[str, nn.Module] = {}
+    for declaration in declarations:
+        paths = (declaration.path,) if isinstance(declaration.path, str) else declaration.path
+        for path in paths:
+            module = _resolve(pipeline, path)
+            if isinstance(module, nn.Module):
+                for child_path, child in module.named_modules(prefix=path, remove_duplicate=False):
+                    result.setdefault(child_path, child)
+    for path, module in pipeline.named_modules(remove_duplicate=False):
+        result.setdefault(path, module)
+    return result
+
+
+def _sources(
+    modules: Mapping[str, nn.Module], declarations: Mapping[int, WeightDeclaration]
+) -> tuple[dict[str, str], frozenset[int]]:
+    """Assign declared streams by identity and carve nested registered module roots."""
+    canonical: dict[int, str] = {}
+    for path, module in modules.items():
+        canonical.setdefault(id(module), path)
+    missing = set(declarations) - set(canonical)
+    if missing:
+        raise ConstructionError("declared weight module is absent from pipeline and declared component roots")
+    descendants = {
+        identity: {id(child) for child in declaration.module.modules()}
+        for identity, declaration in declarations.items()
+    }
+    data: dict[int, str] = {}
+    for identity, declaration in declarations.items():
+        for source in declaration.sources:
+            if isinstance(source, BufferSource):
+                tensor = _resolve(declaration.module, source.buffer)
+                registered = any(
+                    tensor is value and name in module._non_persistent_buffers_set
+                    for module in declaration.module.modules()
+                    for name, value in module._buffers.items()
+                )
+                if not isinstance(tensor, torch.Tensor) or not tensor.is_meta or not registered:
+                    raise ConstructionError(
+                        "BufferSource must name a registered meta nonpersistent buffer",
+                        where=f"{canonical[identity]}.{source.buffer}",
+                    )
+                data[id(tensor)] = f"declared:{canonical[identity]}"
+    sources: dict[str, str] = {}
+    for path, module in modules.items():
+        candidates = [identity for identity, children in descendants.items() if id(module) in children]
+        owners = [
+            identity
+            for identity in candidates
+            if not any(other != identity and other in descendants[identity] for other in candidates)
+        ]
+        if len(owners) > 1:
+            raise ConstructionError("multiple declared source owners", where=path)
+        weight_owner = (
+            owners[0]
+            if owners and any(isinstance(source, WeightSource) for source in declarations[owners[0]].sources)
+            else None
+        )
+        for name, tensor in (*module._parameters.items(), *module._buffers.items()):
+            if tensor is None:
+                continue
+            key = f"{path}.{name}" if path else name
+            if id(tensor) in data:
+                sources[key] = data[id(tensor)]
+            elif weight_owner is not None and (
+                name in module._parameters or name not in module._non_persistent_buffers_set
+            ):
+                sources[key] = f"declared:{canonical[weight_owner]}"
+    return sources, frozenset(data)
+
+
+def _postcheck(modules: Mapping[str, nn.Module], data_ids: frozenset[int], facts: StructureFacts) -> None:
+    """Apply final meta dtypes and reject real parameters or derived meta state."""
+    tensors = {
+        f"{path}.{name}" if path else name: parameter
+        for path, module in modules.items()
+        for name, parameter in module._parameters.items()
+        if parameter is not None
+    }
+    selected: dict[int, torch.dtype] = {}
+    for path, dtype in facts.final_dtypes.items():
+        parameter = tensors.get(path)
+        if parameter is None or not isinstance(dtype, torch.dtype):
+            raise ConstructionError("invalid final-dtype parameter declaration", where=path)
+        if id(parameter) in selected and selected[id(parameter)] != dtype:
+            raise ConstructionError("tied parameter has conflicting final dtypes", where=path)
+        selected[id(parameter)] = dtype
+    for path, parameter in tensors.items():
+        if not parameter.is_meta:
+            raise ConstructionError("parameter retained real storage", where=path)
+        swap_meta_parameter(parameter, selected.get(id(parameter)))
+    exempt = data_ids | {id(tensor) for tensor in facts.overlay_tensors}
+    violations: list[str] = []
+    for path, module in modules.items():
+        for name, value in vars(module).items():
+            if name in ("_parameters", "_modules"):
+                continue
+            values = (
+                value.items()
+                if isinstance(value, dict)
+                else enumerate(value)
+                if isinstance(value, (list, tuple))
+                else (("", value),)
+            )
+            for key, item in values:
+                if isinstance(item, torch.Tensor) and item.is_meta and id(item) not in exempt:
+                    violations.append(f"{path or '<pipeline>'}.{name}{f'[{key}]' if key != '' else ''}")
+    if violations:
+        raise ConstructionError(
+            "meta buffers/attributes derived from weight values: " + ", ".join(violations),
+            where=", ".join(violations),
+            fix="use --weight-backend legacy or declare source-backed buffers",
+        )
+
+
+def _exception_location(error: BaseException) -> str:
+    """Locate the innermost model frame for contextual constructor diagnostics."""
+    result = "<constructor>"
+    traceback = error.__traceback__
+    while traceback is not None:
+        frame = traceback.tb_frame
+        module = frame.f_globals.get("__name__", "")
+        if not module.startswith(
+            ("torch", "transformers", "diffusers", "safetensors", "vllm_omni.diffusion.weight_management")
+        ):
+            result = f"{frame.f_code.co_filename}:{traceback.tb_lineno}/{frame.f_code.co_name}"
+        traceback = traceback.tb_next
+    return result
+
+
+class UnifiedLoader:
+    """Own one structure build and all construction resources until close()."""
+
+    def __init__(self, ctx: StartupContext) -> None:
+        """Retain startup inputs without claiming globals, pools, or other resources."""
+        self.ctx = ctx
+        self.context: StructureContext | None = None
+        self._closed = False
+
+    def _construct(self) -> nn.Module:
+        """Invoke existing native/custom constructors without device or sleep pools."""
+        if self.ctx.load_format == "default":
+            from vllm_omni.diffusion.registry import initialize_model
+
+            return initialize_model(self.ctx.od_config)
+        if self.ctx.load_format == "custom_pipeline":
+            from vllm_omni.diffusion.config import set_current_diffusion_config
+            from vllm_omni.diffusion.model_loader.diffusers_loader import _resolve_custom_pipeline_cls
+
+            cls = _resolve_custom_pipeline_cls(self.ctx.custom_pipeline_name)
+            with set_current_diffusion_config(self.ctx.od_config):
+                return cls(od_config=self.ctx.od_config)
+        raise StackUnavailableError(
+            f"structure construction for load_format={self.ctx.load_format!r} is unavailable",
+            phase="build_structure",
+            fix="use --weight-backend legacy",
+        )
+
+    def _structure_facts(self, model: nn.Module) -> StructureFacts:
+        """Request later rule/quant/overlay producers only when the model needs them."""
+        assert self.context is not None
+        declarations = _DECLARATIONS.get(model, ())
+        unsupported = (
+            getattr(self.ctx.od_config, "quantization_config", None) is not None
+            or bool(getattr(self.ctx.od_config, "max_lora_rank", None))
+            or bool(getattr(self.ctx.od_config, "lora_path", None))
+            or any(declaration.fixed_adapters for declaration in declarations)
+        )
+        if unsupported:
+            raise StackUnavailableError(
+                "quant/adapter/overlay construction producers are unavailable",
+                phase="build_structure",
+                fix="use --weight-backend legacy",
+            )
+        if any(value.rules is not None for value in self.context.declarations.values()):
+            package = "vllm_omni.diffusion.weight_management.loader.rules"
+            try:
+                producer = importlib.import_module(package).construction_facts
+            except (ModuleNotFoundError, AttributeError) as exc:
+                raise StackUnavailableError(
+                    "rule construction producer is unavailable",
+                    phase="build_structure",
+                    fix="use --weight-backend legacy",
+                ) from exc
+            facts = producer(model, self.ctx, tuple(self.context.declarations.values()))
+            if not isinstance(facts, StructureFacts):
+                raise ConstructionError("construction producer must return StructureFacts")
+            return facts
+        return StructureFacts()
+
+    def build_structure(self) -> tuple[nn.Module, ComponentCatalog]:
+        """Build once, postcheck, and seal while retaining read traps until close.
+
+        Failure restores all globals before propagating a contextual constructor
+        error. Completeness diagnostics remain deferred to catalog planning.
+        """
+        if self._closed or self.context is not None:
+            raise LifecycleError("Loader structure can be built only once")
+        context = self.context = StructureContext()
+        try:
+            context.__enter__()
+            from vllm.config import set_current_vllm_config
+            from vllm.utils.torch_utils import set_default_torch_dtype
+
+            with (
+                set_current_vllm_config(self.ctx.vllm_config),
+                set_default_torch_dtype(getattr(self.ctx.od_config, "dtype", torch.get_default_dtype())),
+            ):
+                model = self._construct()
+            from vllm_omni.platforms import current_omni_platform
+
+            current_omni_platform.empty_cache()
+            modules = _modules(model)
+            facts = self._structure_facts(model)
+            sources, data_ids = _sources(modules, context.declarations)
+            _postcheck(modules, data_ids, facts)
+            context.check_violations()
+            catalog = build_catalog(
+                model,
+                sources=sources,
+                overlay_slots=facts.overlay_slots,
+                dtype_violations=facts.dtype_violations,
+                component_facts=facts.components,
+                write_transient=facts.write_transient,
+            )
+            context.seal()
+            return model, catalog
+        except BaseException as exc:
+            context.__exit__(type(exc), exc, exc.__traceback__)
+            self._closed = True
+            if isinstance(exc, Exception) and not isinstance(exc, WeightStackError):
+                raise ConstructionError(
+                    f"{type(exc).__name__}: {exc}",
+                    where=_exception_location(exc),
+                    fix="use --weight-backend legacy",
+                ) from exc
+            raise
+
+    def preflight(self, catalog: ComponentCatalog, plan: PlacementPlan) -> NoReturn:
+        """Reject unavailable source preflight until RFC02-4 supplies the reader."""
+        self._unavailable("preflight")
+
+    def write(self, model: nn.Module, storage: HostStorage, transaction: LoadTransaction) -> NoReturn:
+        """Reject unavailable writing until RFC02-5 supplies materialization."""
+        self._unavailable("write")
+
+    def finalize(self, model: nn.Module, storage: HostStorage) -> NoReturn:
+        """Reject unavailable finalization; never return a successful stub manifest."""
+        self._unavailable("finalize")
+
+    def _unavailable(self, stage: Literal["preflight", "write", "finalize"]) -> NoReturn:
+        """Reject closed/unbuilt use or an unfinished stage with explicit guidance."""
+        if self._closed or self.context is None or self.context.phase != "SEALED":
+            raise LifecycleError("Loader operation requires a live sealed structure")
+        if stage in ("write", "finalize"):
+            self.context.set_operation("write" if stage == "write" else "finalize")
+        raise StackUnavailableError(
+            f"unified Loader {stage} is unavailable", phase=stage, fix="use --weight-backend legacy"
+        )
+
+    def close(self) -> None:
+        """Idempotently close the context without destroying pipeline catalog queries."""
+        self._closed = True
+        if self.context is not None:
+            self.context.close()

@@ -454,6 +454,19 @@ def from_pretrained_with_prefetch(
     ``local_files_only`` loads cannot be healed by re-fetching, so they raise
     on the first failure exactly as before.
     """
+    from vllm_omni.diffusion.weight_management.interfaces import WeightStack
+    from vllm_omni.diffusion.weight_management.startup import process_weight_stack
+
+    if process_weight_stack() is WeightStack.UNIFIED:
+        from vllm_omni.diffusion.model_loader.construct import hf_component
+
+        return hf_component(
+            factory,
+            model,
+            subfolder=subfolder,
+            local_files_only=local_files_only,
+            **from_pretrained_kwargs,
+        )
     prefetch_list = list(prefetch_list)
     revision = from_pretrained_kwargs.get("revision")
     can_heal = not local_files_only and bool(model) and not os.path.isdir(model)

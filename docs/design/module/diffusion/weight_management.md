@@ -57,6 +57,20 @@ selecting placement. Construction records missing or multiple ownership and
 rule-produced dtype violations. Planning raises `PlanningError` with all
 recorded paths.
 
+### WM-INV-005: Structure construction consumes no checkpoint tensors
+
+**Rule:** One process-wide `StructureContext` owns construction patches and
+read traps. A second live context fails immediately. Parameters become meta
+without changing their identity, subclass, loader metadata, or ties. Buffers
+retain ordinary CPU construction. Module movement retains dtype and layout
+requests while discarding device requests. `to_empty` fails during construction.
+
+Sealing restores construction patches and disables declarations. Read traps
+remain active until Loader closes, including writing and finalization. Trusted
+reader scopes are nested and thread-local. Caught violations remain recorded
+for explicit postchecks. Cleanup restores imported aliases and descriptors and
+preserves an active original error.
+
 ## Unified catalog boundary
 
 `weight_management/components.py` defines model declarations and catalog
@@ -98,3 +112,49 @@ single-assignment. Overlay bindings require the declared shape and dtype.
 contracts on CPU and meta tensors. Rule execution, tensor output declarations,
 overlays, and the later consumer query migration populate the remaining
 catalog metadata in their own RFC units.
+
+## Structure construction boundary
+
+`model_loader/construct.py` supplies `build_component`, `declare_weights`,
+`hf_component`, and frozen `WeightSource` and `BufferSource` declarations.
+Legacy factories retain their original calls. Unified declarations require
+CONSTRUCT, reject duplicate module identities, and preserve ordered sources.
+Nested registrations carve inner module ownership. Buffer sources identify
+registered meta nonpersistent buffers, including component roots reached
+through ordinary objects.
+
+`UnifiedLoader.build_structure()` uses the existing native registry constructor
+or custom pipeline resolver without a device or sleep-pool context. It applies
+typed `StructureFacts`, checks meta parameters and derived meta attributes,
+checks retained read violations, and assembles catalog metadata before sealing.
+Rule-produced component metadata enters `build_catalog` through typed inputs.
+Ownership and dtype diagnostics remain deferred until planning.
+
+HF dispatch reads JSON and constructs from configuration. It resolves AutoModel
+classes before checking their concrete rule tables. Tokenizers, schedulers,
+processors, and configuration classes keep their normal calls. Missing tables
+fail with the class name and generation command. Loading quantizers and
+unsupported loading-mechanism arguments fail before construction.
+
+Both transformer helper functions retain their linear replacement and other
+setup statements. D06 suppresses only their eager parameter initialization
+during CONSTRUCT. Legacy prefetch retry behavior remains unchanged.
+
+The structure factory does not imply a complete loading implementation.
+Unavailable rule, quantization, adapter, and overlay producers fail explicitly.
+Checkpoint preflight, writing, and finalization also fail explicitly until their
+own tasks supply those stages. No successful placeholder manifest is returned.
+
+The five Loader test seams cover context, traps, model-facing APIs, HF entry,
+and registry construction. The support matrix records actual construction,
+failure locations, missing rules, completeness diagnostics, and component roles.
+Missing resource configurations remain failed gate inputs. The matrix adds no
+migrated flag and does not imply GPU correctness or output parity.
+
+`loader/matrix.py` accepts explicit resource expectations for cases that must
+construct weight-bearing components. Those expectations detect deferred-only
+constructors without changing Loader's valid tensorless-rank behavior.
+The tracked resource manifest records provenance. A frozen baseline identifies
+pre-existing registry names with unresolved construction. Registry additions
+must supply checkpoint-free resources and construct successfully. The baseline
+hash prevents adding a new unsupported name through an artifact refresh.
