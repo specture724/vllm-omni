@@ -19,7 +19,7 @@ from torch import nn
 from torch.utils._python_dispatch import TorchDispatchMode
 from torch.utils._pytree import tree_flatten
 
-from vllm_omni.diffusion.model_loader.construct import WeightDeclaration
+from vllm_omni.diffusion.model_loader.construct import BufferSource, WeightDeclaration
 from vllm_omni.diffusion.weight_management.errors import FinalizeError, LifecycleError, WeightStackError, WriteError
 from vllm_omni.diffusion.weight_management.interfaces import HostStorage, LoadTransaction, StartupContext
 from vllm_omni.diffusion.weight_management.loader.catalog import _resolve
@@ -119,7 +119,6 @@ class _WriteCoverage(TorchDispatchMode):
             first = (offset - begin) // tensor.element_size()
             return binding, first, first + tensor.numel()
         if candidates:
-            # A host arena may contain gaps, but a writer must never address them.
             self._fail("write escapes the declared tensor storage extent", candidates[0].entry.name)
         return None
 
@@ -281,6 +280,17 @@ class NativeWriter:
                     if not streams:
                         continue
                     binding = streams[0].binding
+                    for stream in streams:
+                        if isinstance(stream.source, BufferSource):
+                            target = declaration.module.get_buffer(stream.source.buffer)
+                            for file in stream.files:
+                                for header in file.tensors:
+                                    if header.dtype != target.dtype:
+                                        path = f"{binding}.{header.name}" if binding else header.name
+                                        raise WriteError(
+                                            f"buffer source dtype mismatch: {header.dtype} != {target.dtype}",
+                                            where=path,
+                                        )
                     tensors = self.preflight.reader_state.iter_tensors(binding)
                     if declaration.writer is not None:
                         result = declaration.writer(declaration.module, tensors)
@@ -298,7 +308,6 @@ class NativeWriter:
                             getattr(target, "weight_loader", default_weight_loader)(target, tensor)
                         result = None
                     if result is not None:
-                        # A writer may return a generator that performs its writes while consumed.
                         for _name in result:
                             pass
                 if any(stream.pipeline for stream in self.preflight.reader_state.streams):

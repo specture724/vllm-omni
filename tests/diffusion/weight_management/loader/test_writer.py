@@ -181,7 +181,7 @@ def native(tmp_path, monkeypatch):
     set_process_weight_stack(WeightStack.UNIFIED, owner=owner)
     loaders = []
 
-    def make(*, mode="normal", pipeline=False, missing=None, host=True, plain=False):
+    def make(*, mode="normal", pipeline=False, missing=None, host=True, plain=False, buffer_dtype=torch.float32):
         weights = {
             "weight": torch.tensor([[1.001, 2.002], [3.003, 4.004]]),
             "q": torch.full((2, 2), 10.0),
@@ -199,7 +199,7 @@ def native(tmp_path, monkeypatch):
                 "empty": torch.empty(0, 3),
             }
         save_file(weights, tmp_path / "model.safetensors")
-        save_file({"cached": torch.tensor([7.0, 8.0])}, tmp_path / "cache.safetensors")
+        save_file({"cached": torch.tensor([7.0, 8.0], dtype=buffer_dtype)}, tmp_path / "cache.safetensors")
         context = replace(
             make_startup_context(),
             od_config=SimpleNamespace(
@@ -308,6 +308,19 @@ def test_close_after_write_restores_unfinalized_bindings(native):
     assert parameter.is_meta and model.part.weight is model.part.alias is parameter
     assert model.part.scale is buffer and model.part.cache.is_meta
     assert not storage.sealed
+
+
+@pytest.mark.parametrize("pipeline", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float64])
+def test_buffer_source_dtype_mismatch_rejected_before_custom_writer(native, pipeline, dtype):
+    loader, model, preflight, storage, transaction, weights = native(pipeline=pipeline, buffer_dtype=dtype)
+    parameter = model.part.weight
+    with pytest.raises(WriteError, match="buffer.*dtype") as error:
+        loader.write(model, storage, transaction)
+    assert "part.cache" in str(error.value)
+    assert model.part.weight is model.part.alias is parameter
+    assert parameter.is_meta and model.part.cache.is_meta
+    assert storage.notes == [] and not storage.sealed
 
 
 def test_close_always_restores_read_traps_after_writer_cleanup_error(native, monkeypatch):
