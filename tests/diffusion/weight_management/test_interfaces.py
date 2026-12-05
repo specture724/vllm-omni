@@ -279,8 +279,10 @@ def test_topology_fields_are_ordered_by_rank_and_frozen():
         "world_size",
         "records",
         "coordinates",
+        "replica_startup_id",
     ]
     assert topology.world_size == len(topology.records) == len(topology.coordinates)
+    assert topology.replica_startup_id == ""
     with pytest.raises(dataclasses.FrozenInstanceError):
         topology.deployment_id = "f" * 32
 

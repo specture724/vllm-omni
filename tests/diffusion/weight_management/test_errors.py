@@ -76,14 +76,14 @@ def test_message_format_includes_all_context():
     error = ConfigError(
         "switch value 'broken' is not one of legacy, unified",
         where="vllm_omni/diffusion/data.py::OmniDiffusionConfig",
-        fix="use --diffusion-weight-stack legacy",
+        fix="use --weight-backend legacy",
     )
     error.stage_id = 0
     error.rank = 1
     error.world_size = 2
     assert str(error) == (
         "[weight-stack][stage 0][rank 1/2][config] switch value 'broken' is not one of legacy, unified; "
-        "at vllm_omni/diffusion/data.py::OmniDiffusionConfig; fix: use --diffusion-weight-stack legacy"
+        "at vllm_omni/diffusion/data.py::OmniDiffusionConfig; fix: use --weight-backend legacy"
     )
 
 
@@ -180,6 +180,7 @@ def test_step_error_mapping_matches_rfc_table():
         "point0_topology": GroupConfirmationError,
         "point1_fingerprints": GroupConfirmationError,
         "confirm": GroupConfirmationError,
+        "point1_cohorts": GroupConfirmationError,
         "point1_elections": GroupConfirmationError,
         "admit": GroupConfirmationError,
         "point2_ready": GroupConfirmationError,
