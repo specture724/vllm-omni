@@ -8,7 +8,6 @@ Native safetensors preflight retains lazy streams for the subsequent writer.
 
 from __future__ import annotations
 
-import importlib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
@@ -59,6 +58,7 @@ class StructureFacts:
     overlay_slots: tuple[OverlaySlotDecl, ...] = ()
     overlay_tensors: tuple[torch.Tensor, ...] = ()
     dtype_violations: tuple[str, ...] = ()
+    no_quantization: tuple[str, ...] = ()
     write_transient: TransientNeed = TransientNeed(0, 0)
 
 
@@ -245,19 +245,9 @@ class UnifiedLoader:
                 fix="use --weight-backend legacy",
             )
         if any(value.rules is not None for value in self.context.declarations.values()):
-            package = "vllm_omni.diffusion.weight_management.loader.rules"
-            try:
-                producer = importlib.import_module(package).construction_facts
-            except (ModuleNotFoundError, AttributeError) as exc:
-                raise StackUnavailableError(
-                    "rule construction producer is unavailable",
-                    phase="build_structure",
-                    fix="use --weight-backend legacy",
-                ) from exc
-            facts = producer(model, self.ctx, tuple(self.context.declarations.values()))
-            if not isinstance(facts, StructureFacts):
-                raise ConstructionError("construction producer must return StructureFacts")
-            return facts
+            from vllm_omni.diffusion.weight_management.loader.rules.execution import construction_facts
+
+            return construction_facts(model, self.ctx, tuple(self.context.declarations.values()))
         return StructureFacts()
 
     def build_structure(self) -> tuple[nn.Module, ComponentCatalog]:
@@ -285,7 +275,10 @@ class UnifiedLoader:
             modules = _modules(model)
             facts = self._structure_facts(model)
             sources, data_ids = _sources(modules, context.declarations)
-            quantization = self._quantization = QuantizationPlan(modules)
+            excluded = {id(modules[path]) for path in facts.no_quantization}
+            quantization = self._quantization = QuantizationPlan(
+                {path: module for path, module in modules.items() if id(module) not in excluded}
+            )
             _postcheck(modules, data_ids, facts)
             context.check_violations()
             catalog = build_catalog(

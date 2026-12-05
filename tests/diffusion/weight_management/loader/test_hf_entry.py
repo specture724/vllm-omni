@@ -2,8 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """HF construction reads JSON, requires checked-in rules, and preserves legacy calls."""
 
-from dataclasses import dataclass
-
 import pytest
 import torch
 from diffusers import AutoencoderKL
@@ -14,16 +12,19 @@ from vllm_omni.diffusion.model_loader.hub_prefetch import from_pretrained_with_p
 from vllm_omni.diffusion.weight_management.errors import ConstructionError
 from vllm_omni.diffusion.weight_management.interfaces import WeightStack
 from vllm_omni.diffusion.weight_management.loader.context import StructureContext, current_context
+from vllm_omni.diffusion.weight_management.loader.rules import RuleTable
 from vllm_omni.diffusion.weight_management.startup import clear_process_weight_stack, set_process_weight_stack
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
 
-@dataclass(frozen=True)
-class RuleFixture:
-    cls: str = "transformers.BertModel"
-    version: int = 1
-    post_construct: tuple[str, ...] = ()
+def rule_fixture(cls="transformers.BertModel", post_construct=()):
+    return RuleTable(
+        cls=cls,
+        version=1,
+        validated_with={cls.partition(".")[0]: "5.22.0" if cls.startswith("transformers") else "0.42.1"},
+        post_construct=post_construct,
+    )
 
 
 def post_construct(model):
@@ -44,7 +45,7 @@ def unified():
 
 def test_prefetch_dispatch_constructs_json_only_and_declares_source(tmp_path, monkeypatch, unified):
     BertConfig(hidden_size=8, intermediate_size=8, num_hidden_layers=1, num_attention_heads=1).save_pretrained(tmp_path)
-    rule: construct.RuleReference = RuleFixture()
+    rule: RuleTable = rule_fixture()
     monkeypatch.setattr(construct, "_rule_for", lambda cls: rule)
     with StructureContext() as context:
         model = from_pretrained_with_prefetch(
@@ -73,7 +74,7 @@ def test_missing_rule_is_explicit_and_config_only_calls_still_work(tmp_path, uni
 
 
 def test_diffusers_construction_uses_requested_dtype_and_restores_default(monkeypatch, unified):
-    rule: construct.RuleReference = RuleFixture(cls="diffusers.AutoencoderKL")
+    rule: RuleTable = rule_fixture(cls="diffusers.AutoencoderKL")
     monkeypatch.setattr(construct, "_rule_for", lambda cls: rule)
     original_dtype = torch.get_default_dtype()
     with StructureContext() as context:
@@ -92,7 +93,7 @@ def test_diffusers_construction_uses_requested_dtype_and_restores_default(monkey
 
 
 def test_diffusers_constructor_error_restores_default_dtype(monkeypatch, unified):
-    rule: construct.RuleReference = RuleFixture(cls="diffusers.AutoencoderKL")
+    rule: RuleTable = rule_fixture(cls="diffusers.AutoencoderKL")
     monkeypatch.setattr(construct, "_rule_for", lambda cls: rule)
     original_dtype = torch.get_default_dtype()
     with StructureContext() as context:
@@ -110,7 +111,7 @@ def test_diffusers_constructor_error_restores_default_dtype(monkeypatch, unified
 
 def test_hf_configuration_factory_must_return_its_resolved_model_class(tmp_path, monkeypatch, unified):
     BertConfig(hidden_size=8, intermediate_size=8, num_hidden_layers=1, num_attention_heads=1).save_pretrained(tmp_path)
-    monkeypatch.setattr(construct, "_rule_for", lambda cls: RuleFixture())
+    monkeypatch.setattr(construct, "_rule_for", lambda cls: rule_fixture())
     monkeypatch.setattr(BertModel, "_from_config", classmethod(lambda cls, config, **kwargs: torch.nn.Linear(1, 1)))
     with StructureContext() as context:
         with pytest.raises(ConstructionError, match="factory must return an instance of.*BertModel"):
@@ -157,7 +158,7 @@ def test_hf_legacy_factory_receives_exact_args_and_no_retry():
 def test_hf_source_metadata_and_callback_stay_in_construction(tmp_path, monkeypatch, unified):
     folder = tmp_path / "encoder"
     BertConfig(hidden_size=8, intermediate_size=8, num_hidden_layers=1, num_attention_heads=1).save_pretrained(folder)
-    table: construct.RuleReference = RuleFixture(post_construct=(f"{__name__}.post_construct",))
+    table: RuleTable = rule_fixture(post_construct=(f"{__name__}.post_construct",))
     monkeypatch.setattr(construct, "_rule_for", lambda cls: table)
     with StructureContext() as context:
         model = construct.hf_component(

@@ -57,7 +57,7 @@ def prepare(path, sources, *, custom=False):
     declare_components(model, (ComponentDecl("dit", "dit", "part"),))
     catalog = build_catalog(model, sources={"part.weight": "declared:part"})
     declaration = WeightDeclaration(
-        model.part, tuple(sources), None, (lambda module, weights: None) if custom else None
+        model.part, tuple(sources), None, (lambda module, weights: None) if custom else None, torch.float32
     )
     return model, catalog, declaration
 
@@ -265,7 +265,7 @@ def test_source_backed_buffer_and_pipeline_prefixed_stream(tmp_path):
     declare_components(model, (ComponentDecl("dit", "dit", "part"),))
     catalog = build_catalog(model, sources={"part.lookup": "declared:part"})
     declaration = WeightDeclaration(
-        model.part, (BufferSource("lookup", str(tmp_path), "buffer.safetensors", "cached"),), None, None
+        model.part, (BufferSource("lookup", str(tmp_path), "buffer.safetensors", "cached"),), None, None, torch.float32
     )
     with StructureContext() as context:
         reader = NativeReader(context_for(tmp_path), context.trap)

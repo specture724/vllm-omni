@@ -109,9 +109,9 @@ alive. Discovered blocks, overlay bindings, and committed residency are each
 single-assignment. Overlay bindings require the declared shape and dtype.
 
 `tests/diffusion/weight_management/loader/test_catalog.py` exercises these
-contracts on CPU and meta tensors. Rule execution, tensor output declarations,
-overlays, and the later consumer query migration populate the remaining
-catalog metadata in their own RFC units.
+contracts on CPU and meta tensors. Rule execution populates table identities and final dtype/layout metadata.
+Tensor output declarations, overlays, and the later consumer query migration
+populate the remaining catalog metadata in their own RFC units.
 
 ## Structure construction boundary
 
@@ -141,7 +141,7 @@ setup statements. D06 suppresses only their eager parameter initialization
 during CONSTRUCT. Legacy prefetch retry behavior remains unchanged.
 
 The structure factory does not imply a complete loading implementation.
-Unavailable rule, quantization, adapter, and overlay producers fail explicitly.
+Unavailable quantization, adapter, and overlay producers fail explicitly.
 Dense native safetensors use the preflight and materialization paths below.
 Other unsupported loading producers fail explicitly; construction alone does
 not establish that a model's native sources and writers are available.
@@ -160,12 +160,65 @@ pre-existing registry names with unresolved construction. Registry additions
 must supply checkpoint-free resources and construct successfully. The baseline
 hash prevents adding a new unsupported name through an artifact refresh.
 
+## HF rule tables
+
+`loader/rules/types.py` defines frozen `RuleTable` records. The registry has one
+checked-in `TABLE` per class; callers may pass a table, registered class name, or
+qualified table object. Each table pins its validated library versions. A version
+mismatch or unvalidated draft fails construction. Content identity includes the
+class, table version, all rule fields, and pinned library versions. Component
+content identities also include the declared JSON configuration and construction
+dtype because initializer values and intermediate rounding can depend on them.
+
+Construction uses table dtype rules, parameter ties, runtime dtype selections,
+and conditional memory formats to establish final meta layouts. Runtime dtype
+conditions use the execution device's platform type. Preserved/runtime fp32
+parameters reject quantization methods through deferred catalog diagnostics;
+planning reports the affected module and method. Qualified post-construction
+callbacks run during HF dispatch before source declaration.
+
+The reader applies regex ignore patterns and ordered regex renames, ordered source-pattern merges,
+and naturally ordered stacks to metadata/lazy tensors. Later declared sources
+win duplicate keys before conversion. Merges and stacks retain bounded lazy view
+plans. Downstream TP slices or copying reshapes read only covered source runs in
+65,536-element tiles, and copying into meta targets reads no payload. Direct
+checkpoint fp32 and stage-rounded fp32 retain different conversion sequences.
+
+The writer applies transpose, reshape, weight-normalization folding, and qualified
+custom transforms before the single tracked final-storage copy. Device transforms
+run on the execution device; meta destinations use validated metadata. Indivisible
+custom and weight-normalization transforms defer payload work until one target
+is copied, so their outputs cannot accumulate across the component. Custom
+transforms must support meta tensors for header-only preflight. Finalization
+initializes only wholly unwritten rule-declared parameters under the same write
+tracker, then verifies canonical/alias bindings before sealing storage. Unwritten
+parameters without an initializer still fail startup.
+
+The initial generic table covers `transformers.UMT5EncoderModel`, the concrete
+class named in RFC #9875 section 6. Its tiny configuration lives under
+`loader/rules/configs/`. Native H3 keeps its existing custom encoder and writers.
+`tests/diffusion/weight_management/loader/rules/test_rule_tables.py` parametrizes
+all registry tables and compares actual `save_pretrained`/`from_pretrained` state
+against resident UnifiedLoader writes at fp32, bf16, and fp16, including names,
+shapes, dtypes, strides, bytes, buffers, and object aliases. Transformers 5.22.0
+applies UMT5's ordinary keep-fp32 metadata only in fp16; the table records that
+stage-dtype condition explicitly rather than consulting class metadata at runtime.
+`test_execution.py` covers real safetensors, default and TP loaders, exact source
+read selections, meta targets, transforms, initializers, and deferred dtype errors.
+These tests do not establish another model's migration or GPU inference parity.
+
+`python -m vllm_omni.diffusion.weight_management.loader.rules.generate <cls>`
+prints a local class-metadata draft. It derives ties, ignored keys, fp32 patterns,
+and supported transformers conversion records, and marks unsupported conversions
+for manual translation. Drafts have no validation versions and cannot load until
+actual pretrained comparisons establish their checked-in versions and rules.
+
 ## Native safetensors preflight
 
 `loader/reader.py` resolves ordered `WeightSource`, `BufferSource`, and existing
 native pipeline sources using the project's checkpoint resolver. The initial
-profile accepts safetensors; torch checkpoints, quantized formats, and rule
-conversion producers remain separate work. Explicit file selections are each
+profile accepts safetensors; torch checkpoints and checkpoint-format quantization
+adapters remain separate work. Explicit file selections are each
 resolved, while unqualified directories use the existing index resolution.
 Header preflight checks file extent, tensor metadata, duplicate keys, filters,
 and strip/add prefixes without reading tensor payloads. Ordinary declared state

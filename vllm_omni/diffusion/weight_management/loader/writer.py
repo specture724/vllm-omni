@@ -8,8 +8,9 @@ from writes into bound destinations, never from their returned name sets.
 
 from __future__ import annotations
 
+import fnmatch
 import math
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Literal, NoReturn
@@ -26,6 +27,7 @@ from vllm_omni.diffusion.weight_management.loader.catalog import _resolve
 from vllm_omni.diffusion.weight_management.loader.manifest import FinalEntry, FinalManifest, ManifestEntry
 from vllm_omni.diffusion.weight_management.loader.quant import QuantizationPlan, QuantLayer
 from vllm_omni.diffusion.weight_management.loader.reader import Preflight
+from vllm_omni.diffusion.weight_management.loader.rules.types import Initializer
 
 
 def _storage(tensor: torch.Tensor) -> tuple[int, int]:
@@ -209,6 +211,7 @@ class NativeWriter:
         self.quantization = quantization
         self._quant_slots: list[tuple[nn.Module, str, nn.Parameter | None]] = []
         self._preweights: dict[str, dict[str, _Binding]] = {}
+        self._tracker: _WriteCoverage | None = None
 
     def _bind(self, transaction: LoadTransaction, storage: HostStorage) -> None:
         """Bind every final destination once, preserving parameter identities and ties."""
@@ -471,7 +474,7 @@ class NativeWriter:
         try:
             self._bind(transaction, storage)
             coverage = dict(self.bindings)
-            tracker = _WriteCoverage(coverage, storage)
+            tracker = self._tracker = _WriteCoverage(coverage, storage)
             self._wrap_quant_loaders(tracker, coverage)
             self._validate_quant_producers()
             with torch.no_grad(), tracker:
@@ -495,7 +498,7 @@ class NativeWriter:
                                             f"buffer source dtype mismatch: {header.dtype} != {target.dtype}",
                                             where=path,
                                         )
-                    tensors = self.preflight.reader_state.iter_tensors(binding)
+                    tensors = self._rule_stream(binding, declaration)
                     if declaration.writer is not None:
                         result = declaration.writer(declaration.module, tensors)
                     elif callable(getattr(declaration.module, "load_weights", None)):
@@ -526,7 +529,15 @@ class NativeWriter:
                 missing = [layer.path for layer in self.quantization.layers if not layer.complete]
                 if missing:
                     raise WriteError("incomplete quantized layers: " + ", ".join(missing))
-            tracker.verify()
+            tracker.verify(complete=False)
+            initializers = self._initializers()
+            missing = [
+                name
+                for name, binding in self.bindings.items()
+                if binding.written != binding.elements and name not in initializers
+            ]
+            if missing:
+                raise WriteError("incomplete native tensor writes: " + ", ".join(missing))
             self._verify_bindings()
             self.preflight.reader_state.trap.check_violations()
             self._written = True
@@ -536,11 +547,95 @@ class NativeWriter:
                 raise WriteError(f"native model writer failed: {exc}") from exc
             raise
 
+    def _rule_stream(self, binding: str, declaration: WeightDeclaration) -> Iterator[tuple[str, torch.Tensor]]:
+        """Transform final values while keeping shared/meta targets free of payload reads."""
+        reader = self.preflight.reader_state
+        tensors = reader.iter_tensors(binding)
+        if declaration.rules is None:
+            yield from tensors
+            return
+        from vllm_omni.diffusion.weight_management.loader.rules.execution import transform_values, value_dtype
+
+        table, stage = reader.rules[binding]
+        if not table.write_transforms:
+            yield from tensors
+            return
+        prefix = binding + "." if binding else ""
+        meta_targets = {
+            name[len(prefix) :]: reader.rule_metadata[binding][name[len(prefix) :]]
+            for name, state in self.bindings.items()
+            if name.startswith(prefix) and state.tensor.is_meta and name[len(prefix) :] in reader.rule_metadata[binding]
+        }
+        values = transform_values(table, dict(tensors), self.ctx.device, meta_targets)
+        for name, value in values.items():
+            if value.is_floating_point():
+                dtype, rounding = value_dtype(table, name, stage, self.ctx.device.type)
+                if rounding == "stage_rounded":
+                    value = value.to(dtype=stage)
+                value = value.to(dtype=dtype)
+            yield name, value
+
+    def _initializers(self) -> dict[str, tuple[Initializer, nn.Module]]:
+        """Resolve initializer patterns to canonical destinations for finalization."""
+        from vllm_omni.diffusion.weight_management.loader.rules import resolve_table
+
+        result: dict[str, tuple[Initializer, nn.Module]] = {}
+        names = {id(binding.tensor): name for name, binding in self.bindings.items()}
+        for declaration in self.declarations.values():
+            if declaration.rules is None:
+                continue
+            table = resolve_table(declaration.rules)
+            if not table.initializers:
+                continue
+            subtree = {id(module) for module in declaration.module.modules()}
+            carved = {
+                id(child)
+                for other in self.declarations.values()
+                if other is not declaration and id(other.module) in subtree
+                for child in other.module.modules()
+            }
+            for path, parameter in declaration.module.named_parameters(remove_duplicate=False):
+                if id(declaration.module.get_submodule(path.rpartition(".")[0])) in carved:
+                    continue
+                name = names.get(id(parameter))
+                if name is None:
+                    continue
+                for rule in table.initializers:
+                    if fnmatch.fnmatchcase(path, rule.parameter):
+                        if name in result and result[name][0] != rule:
+                            raise WriteError("conflicting initializers for aliased parameter", where=name)
+                        result[name] = (rule, declaration.module)
+        return result
+
+    def _initialize_unwritten(self) -> None:
+        """Write declared missing parameters once under the same byte coverage tracker."""
+        from vllm.utils.import_utils import resolve_obj_by_qualname
+
+        assert self._tracker is not None
+        with torch.no_grad(), self._tracker:
+            for name, (rule, module) in self._initializers().items():
+                binding = self.bindings[name]
+                if binding.written == binding.elements:
+                    continue
+                if binding.written:
+                    raise WriteError("initializer cannot overwrite partially written parameter", where=name)
+                target = binding.tensor
+                if target.is_meta:
+                    value = torch.empty_like(target)
+                elif rule.kind == "from_config":
+                    value = resolve_obj_by_qualname(rule.fn)(module.config)
+                else:
+                    constant = 1.0 if rule.kind == "ones" else rule.value if rule.kind == "constant" else 0.0
+                    value = torch.full_like(target, constant)
+                target.copy_(value)
+        self._tracker.verify()
+
     def finalize(self, storage: HostStorage) -> FinalManifest:
         """Verify live final tensors, seal storage, then enter eval without byte writes."""
         if not self._written or self._finalized or self.model is None or storage is not self._storage:
             raise LifecycleError("native finalization requires one successful write with the same storage")
         try:
+            self._initialize_unwritten()
             self._verify_bindings()
             entries = []
             live = {}
@@ -634,6 +729,7 @@ class NativeWriter:
         self._buffers.clear()
         self.bindings.clear()
         self._written = False
+        self._tracker = None
 
     def close(self) -> None:
         """Release transient bindings, preserving successfully finalized model tensors."""
@@ -646,3 +742,4 @@ class NativeWriter:
         self._quant_slots.clear()
         self._preweights.clear()
         self.quantization = None
+        self._tracker = None

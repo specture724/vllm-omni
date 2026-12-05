@@ -13,7 +13,7 @@ import inspect
 import os
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal, Protocol, TypeVar
+from typing import Any, Literal, TypeVar
 
 import torch
 from torch import nn
@@ -22,30 +22,12 @@ from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm_omni.diffusion.weight_management.errors import ConstructionError, LifecycleError
 from vllm_omni.diffusion.weight_management.interfaces import WeightStack
 from vllm_omni.diffusion.weight_management.loader.context import StructureContext, current_context
+from vllm_omni.diffusion.weight_management.loader.rules.types import RuleTable
 from vllm_omni.diffusion.weight_management.loader.trap import call_location
 from vllm_omni.diffusion.weight_management.startup import process_weight_stack
 
 T = TypeVar("T")
 ModelT = TypeVar("ModelT", bound=nn.Module)
-
-
-class RuleReference(Protocol):
-    """Construction-facing fields supplied by RFC02-3's checked-in RuleTable."""
-
-    @property
-    def cls(self) -> str:
-        """Return the checked-in qualified model-class name."""
-        ...
-
-    @property
-    def version(self) -> int:
-        """Return the checked-in table version."""
-        ...
-
-    @property
-    def post_construct(self) -> tuple[str, ...]:
-        """Return callbacks executed before declaring the HF source."""
-        ...
 
 
 @dataclass(frozen=True)
@@ -110,8 +92,9 @@ class WeightDeclaration:
 
     module: nn.Module
     sources: tuple[WeightSource | BufferSource, ...]
-    rules: RuleReference | str | None
+    rules: RuleTable | str | None
     writer: WeightWriter | None
+    stage_dtype: torch.dtype
 
 
 def is_building_structure() -> bool:
@@ -144,7 +127,7 @@ def declare_weights(
     module: nn.Module,
     *,
     sources: WeightSource | BufferSource | Sequence[WeightSource | BufferSource],
-    rules: RuleReference | str | None = None,
+    rules: RuleTable | str | None = None,
     writer: WeightWriter | None = None,
 ) -> None:
     """Register a module once during CONSTRUCT; nested modules own their subtrees.
@@ -162,12 +145,24 @@ def declare_weights(
         raise ConstructionError("sources must contain WeightSource or BufferSource declarations")
     if writer is not None and not callable(writer):
         raise ConstructionError("writer must be callable")
-    if rules is not None and not isinstance(rules, str) and not isinstance(getattr(rules, "cls", None), str):
-        raise ConstructionError("rules must be a rule table or qualified name")
-    context.declarations[id(module)] = WeightDeclaration(module, values, rules, writer)
+    if rules is not None:
+        from vllm_omni.diffusion.weight_management.loader.rules import resolve_table
+
+        rules = resolve_table(rules)
+
+    context.declarations[id(module)] = WeightDeclaration(
+        module,
+        values,
+        rules,
+        writer,
+        next(
+            (parameter.dtype for parameter in module.parameters() if parameter.is_floating_point()),
+            torch.get_default_dtype(),
+        ),
+    )
 
 
-def _rule_for(cls: type) -> RuleReference:
+def _rule_for(cls: type) -> RuleTable:
     """Resolve a checked-in class table; missing tables fail before construction."""
     name = f"{cls.__module__}.{cls.__qualname__}"
     public_module = cls.__module__.partition(".")[0]
@@ -175,21 +170,16 @@ def _rule_for(cls: type) -> RuleReference:
         module = importlib.import_module(public_module)
         if getattr(module, cls.__name__, None) is cls:
             name = f"{public_module}.{cls.__name__}"
-    package = "vllm_omni.diffusion.weight_management.loader.rules"
-    try:
-        registry = importlib.import_module(package)
-    except ModuleNotFoundError as exc:
-        if exc.name != package:
-            raise
-        registry = None
-    table = getattr(registry, "TABLES", {}).get(name) if registry is not None else None
+    from vllm_omni.diffusion.weight_management.loader.rules import TABLES, resolve_table
+
+    table = TABLES.get(name)
     if table is None:
         raise ConstructionError(
             f"missing checked-in rule table for {name}",
             where=call_location(),
-            fix=f"python -m {package}.generate {name}",
+            fix=f"python -m vllm_omni.diffusion.weight_management.loader.rules.generate {name}",
         )
-    return table
+    return resolve_table(table)
 
 
 def _weight_class(cls: type) -> bool:
@@ -291,11 +281,10 @@ def _hf_dispatch(cls: type[ModelT], model: str, subfolder: str | None, kwargs: d
         else:
             raise ConstructionError(f"cannot resolve AutoModel class {cls.__name__} from its configuration")
     table = _rule_for(cls)
-    dtype = options.pop("torch_dtype", options.pop("dtype", None))
-    if dtype is not None:
-        if dtype == "auto":
-            dtype = config.get("torch_dtype", config.get("dtype")) if isinstance(config, Mapping) else config.dtype
-        options["torch_dtype" if issubclass(cls, ModelMixin) else "dtype"] = dtype
+    from vllm_omni.diffusion.weight_management.loader.rules.execution import constructor_dtype
+
+    dtype = constructor_dtype(table, config, options.pop("torch_dtype", options.pop("dtype", None)))
+    options["torch_dtype" if issubclass(cls, ModelMixin) else "dtype"] = dtype
     allowed = set(inspect.signature(cls).parameters) - {"self", "config"}
     allowed |= {"dtype", "torch_dtype", "attn_implementation", "experts_implementation"}
     if set(options) - allowed:
