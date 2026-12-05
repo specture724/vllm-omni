@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Byte-accurate local ring execution through the real startup transaction."""
 
 from contextlib import nullcontext
 from dataclasses import replace
@@ -26,14 +25,12 @@ fixed_case = fixed_cases.fixed_case
 
 @pytest.fixture
 def ring_case(fixed_case, monkeypatch):
-    """Keep actual CPU tensor copies while recording stream/event dependencies."""
     case = configure_case(fixed_case, monkeypatch)
     yield case
     case.runtime.close()
 
 
 def configure_case(case, monkeypatch):
-    """Commit any local layer plan using real byte copies and recorded event ordering."""
     from vllm_omni.platforms import current_omni_platform
 
     platform = case.platform
@@ -61,7 +58,6 @@ def configure_case(case, monkeypatch):
 
 
 def forward_block(case, index):
-    """Compare a real hooked Linear invocation with its retained full-load source."""
     weight = case.values[f"dit.blocks.{index}.weight"]
     inputs = torch.ones(1, weight.shape[1])
     actual = case.model.dit.blocks[index](inputs)
@@ -71,7 +67,6 @@ def forward_block(case, index):
 
 @pytest.mark.parametrize("order", [(0, 1, 2, 0), (0, 2, 1, 1, 0, 2), (2, 0, 2, 1)])
 def test_ring_forwards_use_only_fixed_backing_through_skips_and_prediction_misses(ring_case, order):
-    """Every executed block reads correct bytes without a per-Unit allocation."""
     case = ring_case
     transfer = case.runtime._transfer
     backing = transfer.ring(Transport.RANK_LOCAL).buffer
@@ -94,7 +89,6 @@ def test_ring_forwards_use_only_fixed_backing_through_skips_and_prediction_misse
 
 
 def test_ring_scope_capture_sleep_and_reload_preserve_fixed_address(ring_case):
-    """Sleep empties live bindings but preserves the admitted fixed allocation."""
     case = ring_case
     backing = case.runtime._transfer.ring(Transport.RANK_LOCAL).buffer
     address = backing.data_ptr()
@@ -119,13 +113,10 @@ def test_ring_scope_capture_sleep_and_reload_preserve_fixed_address(ring_case):
 
 
 def test_caught_forward_error_keeps_cache_override_and_allows_next_unit(ring_case):
-    """Registry exceptional unwind balances a failed block even when its caller catches it."""
     case = ring_case
     failure = ValueError("cache forward failed")
 
     class CacheHook(ModelHook):
-        """Read resident weights then fail once in the existing replacement-forward path."""
-
         fail = True
 
         def new_forward(self, module, *args, **kwargs):
@@ -150,7 +141,6 @@ def test_caught_forward_error_keeps_cache_override_and_allows_next_unit(ring_cas
 
 
 def test_caught_prefetch_error_resets_entry_before_next_forward(ring_case, monkeypatch):
-    """A failed pre-forward prefetch cannot strand active Unit or depth state."""
     case = ring_case
     transfer = case.runtime._transfer
     copy_into = transfer.copy_into
@@ -175,12 +165,9 @@ def test_caught_prefetch_error_resets_entry_before_next_forward(ring_case, monke
 
 @pytest.fixture
 def two_dit_case(fixed_case, monkeypatch):
-    """Build two independently ordered DiTs with nested direct tensor owners."""
     case = fixed_case
 
     class Block(nn.Module):
-        """Read root-owned and child-owned weights inside one streaming Unit."""
-
         def __init__(self):
             super().__init__()
             self.weight = nn.Parameter(torch.randn(2, 2))
@@ -211,7 +198,6 @@ def two_dit_case(fixed_case, monkeypatch):
 
 
 def test_two_dits_nested_tensor_owners_and_actual_successors_share_one_ring(two_dit_case):
-    """Nested owners retain the active Unit while interleaved DiTs learn real order."""
     case = two_dit_case
     inputs = torch.ones(1, 2)
     with case.runtime.execution(), case.runtime.grad_mode():
@@ -229,7 +215,6 @@ def test_two_dits_nested_tensor_owners_and_actual_successors_share_one_ring(two_
 
 
 def test_nested_different_streaming_unit_rejected_before_displacement(two_dit_case):
-    """A nested component cannot overwrite the outer Unit's executing weights."""
     case = two_dit_case
     first = case.model.first.blocks[0]
     second = case.model.second.blocks[0]
@@ -249,7 +234,6 @@ def test_nested_different_streaming_unit_rejected_before_displacement(two_dit_ca
 
 
 def test_done_event_precedes_reuse_and_ready_follows_actual_copy(ring_case, monkeypatch):
-    """The submitted dependency trace protects compute before a position is overwritten."""
     case = ring_case
     transfer = case.runtime._transfer
     copy_into = transfer.copy_into
@@ -279,7 +263,6 @@ def test_done_event_precedes_reuse_and_ready_follows_actual_copy(ring_case, monk
 
 
 def test_failed_drain_preserves_forward_error_and_rejects_future_execution(ring_case, monkeypatch):
-    """Unavailable state retains a diagnostic string rather than tensor-bearing tracebacks."""
     case = ring_case
     original = ValueError("forward failed")
 
@@ -300,7 +283,6 @@ def test_failed_drain_preserves_forward_error_and_rejects_future_execution(ring_
 
 
 def test_ring_close_is_local_idempotent_and_releases_all_bindings(ring_case, monkeypatch):
-    """Terminal cleanup removes hooks and fixed views without starting a collective."""
     case = ring_case
     resources = case.runtime._transfer.ring(Transport.RANK_LOCAL)
 

@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Actual extension dispatch authorizes managed VAE decoding and excludes rebuilds."""
 
 from dataclasses import replace
 from types import SimpleNamespace
@@ -24,7 +23,6 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
 @pytest.fixture
 def vae_runtime(monkeypatch):
-    """Commit a selected VAE and DiT with real final host sources and use hooks."""
     model = nn.Module()
     model.vae = nn.Linear(3, 3, bias=False)
     model.dit = nn.Linear(3, 3, bias=False)
@@ -56,12 +54,9 @@ def vae_runtime(monkeypatch):
 
 
 def make_wrapper(case, extension):
-    """Construct the production dynamic worker class without initializing an accelerator."""
     from vllm_omni.diffusion.worker.diffusion_worker import WorkerWrapperBase
 
     class BaseWorker:
-        """Provide a real dispatch target and the minimal lifecycle used by reinitialization."""
-
         def __init__(self, *, local_rank, rank, od_config, skip_load_model):
             self.od_config = od_config
             self.model_runner = case.runner
@@ -88,7 +83,6 @@ def make_wrapper(case, extension):
 
 @pytest.mark.parametrize("method", ["decode_video_latents_to_uint8", "decode_accumulated_video_latents_to_uint8"])
 def test_real_dreamzero_decode_methods_load_selected_vae(vae_runtime, method):
-    """Both unchanged DreamZero RPCs load VAE bytes inside the generic runtime scope."""
     from vllm_omni.diffusion.models.dreamzero.video_export_worker import DreamZeroVideoExportWorkerExtension
 
     case = vae_runtime
@@ -114,7 +108,6 @@ def test_real_dreamzero_decode_methods_load_selected_vae(vae_runtime, method):
 
 
 def test_extension_failure_releases_scope_and_original_error(vae_runtime):
-    """An extension failure reaches the caller unchanged after local Unit recovery."""
     case = vae_runtime
     failure = ValueError("decode failed")
     case.calls = []
@@ -134,7 +127,6 @@ def test_extension_failure_releases_scope_and_original_error(vae_runtime):
 
 
 def test_actual_custom_reinitialization_closes_runtime_outside_scope(vae_runtime, monkeypatch):
-    """The real rebuild method can close the old runtime without reentrant-lock failure."""
     from vllm_omni.diffusion.worker import diffusion_worker as worker_module
 
     case = vae_runtime
@@ -155,7 +147,6 @@ def test_actual_custom_reinitialization_closes_runtime_outside_scope(vae_runtime
 
 @pytest.mark.parametrize("stack", ["legacy", "unified"])
 def test_extension_without_runtime_preserves_direct_dispatch(vae_runtime, stack):
-    """Legacy and unified dummy workers invoke extensions without a runtime handle."""
     case = vae_runtime
     case.ctx.od_config.weight_backend = stack
     case.calls = []

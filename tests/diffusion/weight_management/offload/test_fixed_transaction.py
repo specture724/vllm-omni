@@ -276,7 +276,6 @@ def test_replacement_rebuilds_final_ring_views_or_rejects_growth(fixed_case, gro
 
 
 def test_use_loader_rejects_streaming_without_scheduling(fixed_case):
-    """The use loader cannot bypass ring readiness and compute-completion scheduling."""
     from vllm_omni.diffusion.weight_management.errors import RuntimeFault
 
     case = fixed_case

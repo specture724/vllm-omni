@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""HSDP gradient-context ownership across request and stepwise unified execution."""
 
 from contextlib import nullcontext
 from types import SimpleNamespace

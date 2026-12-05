@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Caught ring-entry failures preserve an enclosing use Unit's live weights."""
 
 from dataclasses import replace
 
@@ -22,7 +21,6 @@ fixed_case = fixed_cases.fixed_case
 
 
 def test_caught_prefetch_error_preserves_outer_use_depth_and_bytes(fixed_case, monkeypatch):
-    """Peer encoder nesting cannot yield the still-executing outer encoder on entry failure."""
     case = fixed_case
     model = nn.Module()
     model.outer = nn.Linear(3, 2, bias=False)
@@ -63,8 +61,6 @@ def test_caught_prefetch_error_preserves_outer_use_depth_and_bytes(fixed_case, m
     monkeypatch.setattr(transfer, "copy_into", fail_prefetch)
 
     class OuterHook(ModelHook):
-        """Catch inner entry failure before reading the outer owner's weights again."""
-
         def new_forward(self, module, *args, **kwargs):
             with pytest.raises(ValueError) as caught:
                 model.inner.blocks[0](torch.ones(1, 3))

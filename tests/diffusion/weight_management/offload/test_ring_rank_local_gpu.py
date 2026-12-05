@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Real CUDA ring copies, queued forwards and bounded steady allocator use."""
 
 from dataclasses import replace
 
@@ -26,7 +25,6 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, *hardware_marks(res
 
 @pytest.mark.parametrize("pin", [False, True], ids=["synchronous-pageable", "asynchronous-pinned"])
 def test_real_ring_queued_forwards_sleep_and_steady_memory(pin):
-    """Pinned staging exercises separate-stream readiness; pageable copies cover fallback."""
     if not current_omni_platform.is_cuda() or current_omni_platform.get_device_count() < 1:
         pytest.skip("requires an allocated CUDA device")
     device = current_omni_platform.get_torch_device(0)
@@ -84,7 +82,6 @@ def test_real_ring_queued_forwards_sleep_and_steady_memory(pin):
         order = (0, 2, 1, 1, 0, 2, 0, 1)
 
         def wave():
-            """Queue a whole miss-heavy wave before any device-to-host result check."""
             with runtime.execution(), runtime.grad_mode():
                 outputs = [model.dit.blocks[index](inputs[index]) for index in order]
             for index, output in zip(order, outputs):

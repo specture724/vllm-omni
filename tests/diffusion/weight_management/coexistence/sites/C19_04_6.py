@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Register generic extension execution authorization for RFC 04-6."""
 
 ROW = "C19"
 PR = "04-6"

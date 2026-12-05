@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Existing deployment sharing stays worker-owned state rather than a diffusion input."""
 
 import copy
 from dataclasses import fields
@@ -18,7 +17,6 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
 
 def test_existing_sharing_state_defaults_to_none_and_survives_worker_transport():
-    """The legacy loader sees absence until startup attaches its existing deployment config."""
     config = OmniDiffusionConfig(model=None)
     assert config.weight_sharing is None
     loader = object.__new__(DiffusersPipelineLoader)
@@ -53,13 +51,11 @@ def test_existing_sharing_state_defaults_to_none_and_survives_worker_transport()
 
 @pytest.mark.parametrize("constructor", [OmniDiffusionConfig, OmniDiffusionConfig.from_kwargs])
 def test_diffusion_inputs_cannot_set_worker_sharing(constructor):
-    """Runtime typing must not add a diffusion constructor or normalized input control."""
     with pytest.raises((TypeError, ValueError), match="weight_sharing"):
         constructor(model=None, weight_sharing={"provider_stage": 0, "consumer_stage": 1})
 
 
 def test_diffusion_yaml_cannot_set_worker_sharing(tmp_path):
-    """YAML remains unable to inject the existing AR/DiT deployment state."""
     path = tmp_path / "diffusion.yaml"
     path.write_text("weight_sharing:\n  provider_stage: 0\n  consumer_stage: 1\n")
     with pytest.raises((TypeError, ValueError), match="weight_sharing"):
