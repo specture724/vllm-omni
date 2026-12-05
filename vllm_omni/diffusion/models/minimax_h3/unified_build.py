@@ -1,0 +1,242 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""Native H3 configuration factories and explicit checkpoint ownership."""
+
+from __future__ import annotations
+
+import importlib
+import json
+from collections.abc import Iterable, Mapping
+from functools import partial
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+import torch
+from torch import nn
+from transformers.dynamic_module_utils import get_class_from_dynamic_module
+from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+from vllm.utils.torch_utils import set_default_torch_dtype
+
+from vllm_omni.diffusion.model_loader.construct import WeightSource, declare_weights
+from vllm_omni.diffusion.weight_management.components import ComponentDecl, ShardGroupSpec, declare_components
+from vllm_omni.diffusion.weight_management.errors import ConstructionError
+from vllm_omni.diffusion.weight_management.interfaces import WeightStack
+from vllm_omni.diffusion.weight_management.startup import process_weight_stack
+
+if TYPE_CHECKING:
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+
+
+def using_unified_weights() -> bool:
+    """Select the model's ownership branch without changing legacy defaults."""
+    return process_weight_stack() is WeightStack.UNIFIED
+
+
+def validate_native_profile(config: OmniDiffusionConfig, *, decoder: bool = False) -> None:
+    """Reject optional tensor-reading profiles before native construction starts."""
+    if not using_unified_weights():
+        return
+    additional = config.additional_config or {}
+    unsupported = [
+        key
+        for key in (
+            "minimax_h3_file_backed_offload",
+            "minimax_h3_adaln_cache_path",
+            "minimax_h3_ref_adaln_cache_path",
+            "video_vae_decoder",
+            "lightvae_decoder_path",
+            "latent_upscaler_path",
+        )
+        if additional.get(key)
+    ]
+    for key in ("quantization_config", "lora_path", "max_lora_rank", "controlnet_model_path", "kv_offload_config"):
+        if getattr(config, key, None):
+            unsupported.append(key)
+    if not config.enforce_eager:
+        unsupported.append("compiled execution (set enforce_eager=True)")
+    if getattr(config, "cache_backend", None) not in (None, "none"):
+        unsupported.append("cache_backend")
+    if not decoder:
+        cache = config.cache_config or {}
+        enabled = (
+            cache.get("minimax_h3_adaln_cache", True)
+            if isinstance(cache, Mapping)
+            else getattr(cache, "minimax_h3_adaln_cache", True)
+        )
+        if enabled is not False:
+            unsupported.append("exact AdaLN cache (set minimax_h3_adaln_cache=False)")
+        offload = (
+            cache.get("minimax_h3_adaln_offload", False)
+            if isinstance(cache, Mapping)
+            else getattr(cache, "minimax_h3_adaln_offload", False)
+        )
+        if offload:
+            unsupported.append("minimax_h3_adaln_offload")
+        if str(config.task_type or "auto").lower() not in ("fl2va", "t2va"):
+            unsupported.append("task_type (select fl2va)")
+    if unsupported:
+        raise ConstructionError("native H3 unified does not support: " + ", ".join(unsupported))
+
+
+def _remote_class(component_path: str, config: dict[str, Any]) -> type[nn.Module]:
+    """Resolve the already trust-gated remote wrapper without loading weights."""
+    reference = (config.get("auto_map") or {}).get("AutoModel")
+    if not isinstance(reference, str):
+        raise ConstructionError(f"{component_path}/config.json must define auto_map.AutoModel")
+    return get_class_from_dynamic_module(reference, component_path)
+
+
+def _native_tensors(module: nn.Module) -> dict[str, torch.Tensor]:
+    """Select parameters and checkpointed buffers without derived RoPE caches."""
+    tensors = dict(module.named_parameters())
+    persistent = module.state_dict().keys()
+    tensors.update((name, tensor) for name, tensor in module.named_buffers() if name in persistent)
+    return tensors
+
+
+def write_native_vae(
+    module: nn.Module,
+    weights: Iterable[tuple[str, torch.Tensor]],
+    *,
+    load_dtypes: Mapping[str, torch.dtype] | None = None,
+) -> set[str]:
+    """Preserve native load-time rounding before writing final VAE tensors once."""
+    tensors = _native_tensors(module)
+    written: set[str] = set()
+    for name, tensor in weights:
+        if name not in tensors or name in written:
+            raise ValueError(f"unexpected or duplicate native H3 VAE weight {name!r}")
+        if load_dtypes is not None:
+            tensor = tensor.to(dtype=load_dtypes[name])
+        default_weight_loader(tensors[name], tensor)
+        written.add(name)
+    if missing := tensors.keys() - written:
+        raise ValueError(f"missing native H3 VAE weights: {sorted(missing)}")
+    return written
+
+
+def build_video_vae(component_path: str, config: dict[str, Any], *, encode_only: bool, decode_only: bool) -> nn.Module:
+    """Construct the checkpoint's exact native video tree from JSON only."""
+    from .vae import _remove_modules
+
+    wrapper = _remote_class(component_path, config)
+    namespace = importlib.import_module(wrapper.__module__)
+    classes = getattr(namespace, "_SOURCE_CLASSES", {})
+    source_name = config.get("source_class_name")
+    if source_name not in classes:
+        raise ConstructionError(f"unsupported native H3 video VAE source class {source_name!r}")
+    if bool(config["vae_parallel_tiling"]):
+        namespace._ensure_vae_parallel_state()
+    source_path = Path(component_path) / config["source_path"]
+    source_cls = classes[source_name]
+    kwargs = {
+        name: int(config[f"vae_{name}"])
+        for name in (
+            "clip_length",
+            "token_drop",
+            "encoder_tiling",
+            "decoder_tiling",
+            "parallel_tiling",
+            "tile_size",
+            "tile_overlap_min",
+            "encoder_parallel",
+            "decoder_parallel",
+            "chunk_dim",
+        )
+    }
+    load_dtype = torch.float32 if encode_only else torch.get_default_dtype()
+    with set_default_torch_dtype(load_dtype), torch.device("cpu"):
+        model, _unused = source_cls.from_config(
+            source_cls.load_config(str(source_path)), return_unused_kwargs=True, **kwargs
+        )
+    if encode_only:
+        _remove_modules(model, ("decoder", "post_quant_conv"))
+    elif decode_only:
+        _remove_modules(model, ("encoder", "quant_conv"))
+    for name in ("encoder", "quant_conv", "post_quant_conv", "decoder"):
+        child = getattr(model, name, None)
+        if child is None:
+            continue
+        declare_weights(
+            child,
+            sources=WeightSource(
+                str(source_path),
+                files=(config["source_safetensors_path"],),
+                include=(f"{name}.*",),
+                strip_prefix=f"{name}.",
+            ),
+            writer=partial(
+                write_native_vae, load_dtypes={key: tensor.dtype for key, tensor in _native_tensors(child).items()}
+            ),
+        )
+    return wrapper(model.eval())
+
+
+def build_audio_vae(component_path: str, config: dict[str, Any], *, encode_only: bool, decode_only: bool) -> nn.Module:
+    """Construct DAC/BigVGAN from YAML and metadata without its eager state reader."""
+    from .vae import _remove_modules
+
+    wrapper = _remote_class(component_path, config)
+    namespace = importlib.import_module(wrapper.__module__)
+    root = Path(component_path)
+    audio_config = namespace._load_yaml(root / config["source_config_path"])
+    metadata = json.loads((root / config["source_metadata_path"]).read_text(encoding="utf-8"))["metadata"]["kwargs"]
+    load_dtype = torch.float32 if encode_only else torch.get_default_dtype()
+    with set_default_torch_dtype(load_dtype), torch.device("cpu"):
+        model = namespace.DacAudioVAE(
+            encoder_rates=metadata["encoder_rates"],
+            decoder_rates=metadata["decoder_rates"],
+            attn_proj=metadata["attn_proj"],
+            decoder_type=metadata["decoder_type"],
+            decoder_dim=audio_config["model_config"]["decoder_dim"],
+            vae_latent_channels=audio_config["model_config"]["vae_latent_channels"],
+            sample_rate=metadata["sample_rate"],
+        )
+    if encode_only:
+        _remove_modules(model, ("decoder", "dec_in_proj", "logs_proj"))
+    elif decode_only:
+        _remove_modules(model, ("encoder", "pre_block", "mean_proj"))
+    declare_weights(
+        model,
+        sources=WeightSource(
+            component_path,
+            files=(config["source_safetensors_path"],),
+            include=tuple(f"{name}.*" for name, _ in model.named_children()),
+        ),
+        writer=partial(
+            write_native_vae, load_dtypes={key: tensor.dtype for key, tensor in _native_tensors(model).items()}
+        ),
+    )
+    return wrapper(model.eval())
+
+
+def declare_native_components(pipeline: nn.Module) -> None:
+    """Declare real video halves, audio and native DiT/Qwen ownership once."""
+    if not using_unified_weights():
+        return
+    declarations = []
+    if getattr(pipeline, "transformer", None) is not None:
+        declarations.append(ComponentDecl("transformer", "dit", "transformer", repeated_blocks=("blocks",)))
+    encoder = getattr(pipeline, "text_encoder", None)
+    if encoder is not None:
+        group = pipeline.text_encoder_group
+        declarations.append(
+            ComponentDecl(
+                "text_encoder",
+                "text_encoder",
+                "text_encoder",
+                repeated_blocks=("vision.blocks", "text_model.layers") if encoder.is_loaded else None,
+                shard_group=ShardGroupSpec("h3_text_encoder", group.world_size, group.rank_in_group)
+                if encoder.is_loaded
+                else None,
+            )
+        )
+    video = getattr(pipeline, "video_vae", None)
+    if video is not None:
+        for part, names in (("encoder", ("encoder", "quant_conv")), ("decoder", ("post_quant_conv", "decoder"))):
+            roots = tuple(f"video_vae.remote.model.{name}" for name in names if hasattr(video.model, name))
+            if roots:
+                declarations.append(ComponentDecl(f"video_vae_{part}", "vae", roots))
+    if getattr(pipeline, "audio_vae", None) is not None:
+        declarations.append(ComponentDecl("audio_vae", "vae", "audio_vae"))
+    declare_components(pipeline, declarations)

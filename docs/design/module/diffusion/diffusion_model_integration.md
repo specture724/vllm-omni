@@ -138,6 +138,36 @@ the PDD configuration and fused heads, tokenizer, processor, and VAE. Finding
 `model_index.json` in a cold or partially populated cache does not establish
 that these other required assets are available.
 
+Native MiniMax-H3 unified construction uses the checkpoint's custom video and
+audio VAE classes from configuration, without calling their tensor-reading
+`from_pretrained` methods. Each retained video encoder/quant-convolution or
+decoder/post-quant-convolution subtree has an explicit source. Audio sources
+select retained codec children, including parametrized convolution originals
+and persistent anti-aliasing filters. Decode-only and encode-only pruning,
+wrapper aliases and module classes match legacy construction. Native DiT and
+the custom 50-layer Qwen encoder retain their existing streamed writers.
+
+VAE final storage remains FP32, with the existing backend-specific video
+decoder linear FP16 rounding applied before catalog assembly. The native
+writer captures each tensor's construction dtype before those final casts:
+full/decode legacy loading rounds through the ambient stage dtype, while
+encoder-only construction explicitly uses FP32. Unified writes preserve that
+rounding rather than directly copying FP32 source bytes into final storage. DiT FP32
+exceptions retain the native writer's validation. Unified media preparation
+uses `execution_device()` and does not cast the whole VAE or install its
+private legacy stagers. Returned decoded tensors are staged to CPU before
+the next output's denoise pass, independently of legacy offloader hooks.
+
+The initial native unified profile requires eager FL2VA, dense weights and
+`cache_config.minimax_h3_adaln_cache=false`. Modular releases, adapters,
+quantization, optional sidecars, ControlNet and learned/replacement decoders
+are rejected before their tensor reads. Legacy defaults and loading paths
+remain available. This construction contract does not establish full-model
+inference or GPU offload parity. The native-source tests in
+`tests/diffusion/models/minimax_h3/test_minimax_h3_unified.py` accept an explicit
+metadata/source snapshot through `MINIMAX_H3_NATIVE_FIXTURE` and generate small
+native safetensors locally; they do not download model payloads.
+
 ## HunyuanImage3 AR KV token identity
 
 The HunyuanImage3 AR-to-DiT bridge carries the original prompt and generated

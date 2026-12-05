@@ -1145,7 +1145,11 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         encoder_group: Any | None = None,
         quant_config: QuantizationConfig | None = None,
     ) -> None:
+        """Build the native vision and retained text layers from configuration."""
         super().__init__()
+        from .unified_build import using_unified_weights
+
+        self._unified_weights = using_unified_weights()
         self.device_target = device
         self.encoder_group = encoder_group
         self.quant_config = quant_config
@@ -1163,6 +1167,8 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         self._tp_size = int(encoder_group.world_size) if encoder_group is not None else 1
         from .checkpoint_quantization import FastH3NVFP4Config
 
+        if self._unified_weights and getattr(config, "quantization_config", None):
+            raise ValueError("native H3 unified does not support quantized Qwen checkpoints")
         hf_quant_config = getattr(config, "quantization_config", None)
         if not isinstance(hf_quant_config, dict):
             hf_quant_config = {}
@@ -1297,6 +1303,9 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         return offloader
 
     def load_to_device(self) -> None:
+        """Leave unified residency transitions to its runtime hooks."""
+        if getattr(self, "_unified_weights", False):
+            return
         if not self.is_loaded:
             return
         if self.text_model.block_offloader is not None:
@@ -1320,6 +1329,9 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         self.text_model.to(self.device_target)
 
     def offload_to_cpu(self) -> None:
+        """Leave unified residency transitions to its runtime hooks."""
+        if getattr(self, "_unified_weights", False):
+            return
         if not self.is_loaded:
             return
         if self.text_model.block_offloader is not None:

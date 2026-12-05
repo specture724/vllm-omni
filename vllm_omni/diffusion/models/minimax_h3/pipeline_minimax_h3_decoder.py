@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""Native video/audio decoder stage with explicit unified weight ownership."""
+
 from __future__ import annotations
 
 from collections.abc import Iterable
@@ -28,6 +30,7 @@ from .pipeline_minimax_h3 import (
     _prepare_minimax_h3_video_output,
     get_minimax_h3_post_process_func,
 )
+from .unified_build import declare_native_components, using_unified_weights, validate_native_profile
 from .vae import MiniMaxH3AudioVAE, MiniMaxH3VideoVAE
 from .vae_mxfp8 import supports_h3_vae_mxfp8_cpu_load
 
@@ -58,6 +61,8 @@ def resolve_minimax_h3_decoder_model_path(
 class MiniMaxH3DecoderPipeline(
     nn.Module, DiffusionPipelineProfilerMixin, SupportAudioOutput, SupportsComponentDiscovery
 ):
+    """Decode stage handoff latents with the released native codecs."""
+
     supports_step_execution: ClassVar[bool] = False
     supports_cpu_load_with_online_quantization = staticmethod(supports_h3_vae_mxfp8_cpu_load)
     dummy_run_num_frames: ClassVar[int] = 0
@@ -82,9 +87,12 @@ class MiniMaxH3DecoderPipeline(
     _is_output_owner_rank = staticmethod(MiniMaxH3Pipeline._is_output_owner_rank)
 
     def __init__(self, *, od_config: OmniDiffusionConfig, prefix: str = "") -> None:
+        """Construct only decoder halves and register their selected sources."""
         del prefix
         super().__init__()
         self.od_config = od_config
+        self._unified_weights = using_unified_weights()
+        validate_native_profile(od_config, decoder=True)
         self.parallel_config = od_config.parallel_config
         self.device = get_local_device()
         model_path = Path(
@@ -119,13 +127,17 @@ class MiniMaxH3DecoderPipeline(
         )
         self.vae = self.video_vae
         self.weights_sources = []
+        declare_native_components(self)
         self.setup_diffusion_pipeline_profiler(
             enable_diffusion_pipeline_profiler=od_config.enable_diffusion_pipeline_profiler
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        """Leave unified writes to declarations; retain legacy constructor credit."""
         # Both VAEs are loaded from native checkpoints in the constructor.
         del weights
+        if getattr(self, "_unified_weights", False):
+            return set()
         return {name for name, _ in self.named_parameters()}
 
     @torch.no_grad()

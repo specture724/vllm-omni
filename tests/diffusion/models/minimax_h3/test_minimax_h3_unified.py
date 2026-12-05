@@ -1,0 +1,360 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""Native H3 construction/source parity, without a downloaded weight payload."""
+
+import importlib
+import json
+import os
+import shutil
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import torch
+from safetensors import safe_open
+from safetensors.torch import save_file
+from torch import nn
+from transformers.dynamic_module_utils import get_class_from_dynamic_module
+from vllm.utils.torch_utils import set_default_torch_dtype
+
+from vllm_omni.diffusion.models.minimax_h3.unified_build import (
+    declare_native_components,
+    validate_native_profile,
+    write_native_vae,
+)
+from vllm_omni.diffusion.models.minimax_h3.vae import MiniMaxH3AudioVAE, MiniMaxH3VideoVAE
+from vllm_omni.diffusion.weight_management.errors import ConstructionError
+from vllm_omni.diffusion.weight_management.interfaces import WeightStack
+from vllm_omni.diffusion.weight_management.loader.catalog import build_catalog
+from vllm_omni.diffusion.weight_management.loader.context import StructureContext
+from vllm_omni.diffusion.weight_management.loader.loader import StructureFacts, _modules, _postcheck, _sources
+from vllm_omni.diffusion.weight_management.startup import clear_process_weight_stack, set_process_weight_stack
+
+pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
+
+
+@pytest.fixture
+def unified():
+    owner = object()
+    set_process_weight_stack(WeightStack.UNIFIED, owner=owner)
+    try:
+        yield
+    finally:
+        clear_process_weight_stack(owner=owner)
+
+
+def _config(**overrides):
+    values = dict(
+        additional_config={},
+        enforce_eager=True,
+        cache_config={"minimax_h3_adaln_cache": False},
+        task_type="fl2va",
+        cache_backend="none",
+    )
+    values.update(overrides)
+    return SimpleNamespace(**values)
+
+
+@pytest.mark.parametrize(
+    "overrides,match",
+    [
+        ({"additional_config": {"minimax_h3_adaln_cache_path": "unopened.safetensors"}}, "adaln_cache_path"),
+        ({"additional_config": {"latent_upscaler_path": "unopened.safetensors"}}, "latent_upscaler_path"),
+        ({"additional_config": {"video_vae_decoder": "unopened.safetensors"}}, "video_vae_decoder"),
+        ({"additional_config": {"lightvae_decoder_path": "unopened.safetensors"}}, "lightvae_decoder_path"),
+        ({"lora_path": "unopened.safetensors"}, "lora_path"),
+        ({"quantization_config": object()}, "quantization_config"),
+        ({"cache_config": {}}, "minimax_h3_adaln_cache=False"),
+        ({"cache_config": {"minimax_h3_adaln_cache": False, "minimax_h3_adaln_offload": True}}, "adaln_offload"),
+        ({"task_type": "ref2va"}, "select fl2va"),
+        ({"enforce_eager": False}, "enforce_eager=True"),
+    ],
+)
+def test_native_profile_rejects_unsupported_options_before_tensor_reads(unified, overrides, match):
+    with StructureContext() as context:
+        with pytest.raises(ConstructionError, match=match):
+            validate_native_profile(_config(**overrides))
+        context.check_violations()
+
+
+def test_native_profile_keeps_legacy_options_untouched():
+    validate_native_profile(_config(lora_path="legacy.safetensors", cache_config={}))
+
+
+def test_unified_decoder_does_not_claim_constructor_weights():
+    from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3_decoder import MiniMaxH3DecoderPipeline
+
+    decoder = MiniMaxH3DecoderPipeline.__new__(MiniMaxH3DecoderPipeline)
+    nn.Module.__init__(decoder)
+    decoder.codec = nn.Linear(2, 2)
+    decoder._unified_weights = True
+    assert decoder.load_weights(iter(())) == set()
+    decoder._unified_weights = False
+    assert decoder.load_weights(iter(())) == {"codec.weight", "codec.bias"}
+
+
+def test_unified_output_release_does_not_depend_on_legacy_offloader_hooks(monkeypatch):
+    from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
+
+    pipeline = MiniMaxH3Pipeline.__new__(MiniMaxH3Pipeline)
+    nn.Module.__init__(pipeline)
+    pipeline._unified_weights = True
+    pipeline._model_cpu_offload_modules = []
+    monkeypatch.setattr(pipeline, "_is_output_owner_rank", lambda: False)
+    output = pipeline._offload_model_cpu_stage_output(torch.ones(2, 3, dtype=torch.uint8))
+    assert output.is_meta and output.shape == (2, 3) and output.dtype == torch.uint8
+    pipeline._unified_weights = False
+    original = torch.ones(2, 3)
+    assert pipeline._offload_model_cpu_stage_output(original) is original
+
+
+def test_vae_writer_requires_every_parameter_and_persistent_buffer():
+    module = nn.Linear(2, 2)
+    module.register_buffer("filter", torch.zeros(2))
+    module.register_buffer("derived", torch.zeros(1), persistent=False)
+    with pytest.raises(ValueError, match="missing.*filter"):
+        write_native_vae(module, [("weight", torch.ones(2, 2)), ("bias", torch.ones(2))])
+    stream = [(name, torch.ones_like(value)) for name, value in module.state_dict().items()]
+    assert write_native_vae(module, stream) == {"weight", "bias", "filter"}
+    assert module.derived.item() == 0
+    with pytest.raises(ValueError, match="duplicate"):
+        write_native_vae(module, [stream[0], stream[0]])
+
+
+def test_vae_writer_preserves_each_tensor_load_dtype_before_final_storage():
+    module = nn.Linear(1, 1, bias=False)
+    module.register_buffer("filter", torch.zeros(1))
+    source = torch.tensor([1.003], dtype=torch.float32)
+    parameter = module.weight
+    write_native_vae(
+        module,
+        [("weight", source.reshape(1, 1)), ("filter", source)],
+        load_dtypes={"weight": torch.bfloat16, "filter": torch.float32},
+    )
+    assert module.weight is parameter and parameter.dtype == torch.float32
+    assert parameter.item() == source.bfloat16().float().item() != source.item()
+    torch.testing.assert_close(module.filter, source, rtol=0, atol=0)
+
+
+@pytest.fixture
+def single_rank_tp():
+    """Use the real one-rank Gloo group required by vLLM weight parameters."""
+    from vllm.distributed.parallel_state import (
+        destroy_distributed_environment,
+        destroy_model_parallel,
+        get_tp_group,
+        init_distributed_environment,
+        initialize_model_parallel,
+    )
+    from vllm.utils.network_utils import get_file_store_init_method
+
+    try:
+        init_distributed_environment(
+            world_size=1,
+            rank=0,
+            local_rank=0,
+            distributed_init_method=get_file_store_init_method(),
+            backend="gloo",
+        )
+        initialize_model_parallel()
+        yield get_tp_group()
+    finally:
+        destroy_model_parallel()
+        destroy_distributed_environment()
+
+
+def test_native_qwen_builds_50_custom_layers_without_weight_reads(unified, tmp_path, single_rank_tp):
+    from transformers import Qwen3VLConfig, Qwen3VLTextConfig, Qwen3VLVisionConfig
+
+    from vllm_omni.diffusion.models.minimax_h3.encoder import MiniMaxH3Qwen3VLEncoder
+
+    text = Qwen3VLTextConfig(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=52,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+    )
+    vision = Qwen3VLVisionConfig(
+        depth=1,
+        hidden_size=32,
+        intermediate_size=64,
+        num_heads=4,
+        num_position_embeddings=16,
+        out_hidden_size=32,
+    )
+    Qwen3VLConfig(text_config=text.to_dict(), vision_config=vision.to_dict()).save_pretrained(tmp_path)
+    with StructureContext() as context:
+        encoder = MiniMaxH3Qwen3VLEncoder(
+            str(tmp_path),
+            device=torch.device("cpu"),
+            load_model=True,
+            encoder_group=single_rank_tp,
+        )
+        assert len(encoder.text_model.layers) == 50
+        assert not hasattr(encoder.text_model, "norm")
+        assert all(parameter.is_meta and parameter.dtype == torch.bfloat16 for parameter in encoder.parameters())
+        assert encoder.vision.rotary_pos_emb._inv_freq.device.type == "cpu"
+        assert encoder.vision.rotary_pos_emb._inv_freq.dtype == torch.float32
+        context.check_violations()
+
+
+@pytest.fixture
+def native_checkpoint(tmp_path):
+    """Generate small native safetensors using the pinned checkpoint's real code.
+
+    MINIMAX_H3_NATIVE_FIXTURE names a local metadata/source-only snapshot's root;
+    no network, checkpoint payload or substitute model is used by this test.
+    """
+    fixture = os.environ.get("MINIMAX_H3_NATIVE_FIXTURE", "")
+    if not fixture:
+        pytest.skip("set MINIMAX_H3_NATIVE_FIXTURE to the pinned native metadata/source snapshot")
+    root = tmp_path / "FL2VA"
+    for part in ("video_vae", "audio_vae"):
+        path = root / part
+        shutil.copytree(Path(fixture) / "FL2VA" / part, path)
+        config = json.loads((path / "config.json").read_text())
+        if part == "video_vae":
+            source = json.loads((path / "source/config.json").read_text())
+            source.update(
+                ch=32,
+                ch_mult=[1, 1],
+                space_down=[2, 1],
+                space_up=[1, 2],
+                time_down=[1, 1],
+                embed_dim=4,
+                z_channels=4,
+                num_res_blocks=1,
+            )
+            source["vit_decoder_kwargs"].update(heads=2, dim_head=16, num_layers=1)
+            (path / "source/config.json").write_text(json.dumps(source))
+            config.update(
+                latent_channels=4, latents_mean=[0.0] * 4, latents_std=[1.0] * 4, vae_clip_length=1, vae_token_drop=0
+            )
+        else:
+            (path / "config.yaml").write_text("model_config:\n  decoder_dim: 128\n  vae_latent_channels: 32\n")
+            metadata = json.loads((path / config["source_metadata_path"]).read_text())
+            metadata["metadata"]["kwargs"]["encoder_rates"] = [2]
+            (path / config["source_metadata_path"]).write_text(json.dumps(metadata))
+        (path / "config.json").write_text(json.dumps(config))
+        wrapper = get_class_from_dynamic_module(config["auto_map"]["AutoModel"], str(path))
+        namespace = importlib.import_module(wrapper.__module__)
+        if part == "video_vae":
+            model, _unused = namespace.AutoencoderKLLegacy.from_config(source, return_unused_kwargs=True)
+            weights_path = path / "source" / config["source_safetensors_path"]
+        else:
+            model = namespace.DacAudioVAE(
+                encoder_rates=[2],
+                decoder_rates=[5, 5, 2, 2, 2, 2, 2],
+                attn_proj=True,
+                decoder_type="bigvgan",
+                decoder_dim=128,
+                vae_latent_channels=32,
+                sample_rate=32000,
+            )
+            weights_path = path / config["source_safetensors_path"]
+        save_file(model.state_dict(), str(weights_path))
+    return root
+
+
+@pytest.mark.parametrize("mode", ["full", "decode", "encode"])
+@pytest.mark.parametrize("stage_dtype", [torch.float32, torch.bfloat16])
+def test_native_vae_structure_sources_and_written_bytes_match_legacy(native_checkpoint, mode, stage_dtype):
+    options = dict(
+        device=torch.device("cpu"), trust_remote_code=True, decode_only=mode == "decode", encode_only=mode == "encode"
+    )
+    with set_default_torch_dtype(stage_dtype):
+        legacy_video = MiniMaxH3VideoVAE(str(native_checkpoint / "video_vae"), **options)
+        legacy_audio = MiniMaxH3AudioVAE(str(native_checkpoint / "audio_vae"), **options)
+    owner = object()
+    set_process_weight_stack(WeightStack.UNIFIED, owner=owner)
+    try:
+        with StructureContext() as context:
+            pipeline = nn.Module()
+            with set_default_torch_dtype(stage_dtype):
+                pipeline.video_vae = MiniMaxH3VideoVAE(str(native_checkpoint / "video_vae"), **options)
+                pipeline.audio_vae = MiniMaxH3AudioVAE(str(native_checkpoint / "audio_vae"), **options)
+            pipeline.vae = pipeline.video_vae
+            declare_native_components(pipeline)
+            modules = _modules(pipeline)
+            sources, data_ids = _sources(modules, context.declarations)
+            _postcheck(modules, data_ids, StructureFacts())
+            catalog = build_catalog(pipeline, sources=sources)
+            catalog.require_complete()
+            assert all(parameter.is_meta for parameter in pipeline.parameters())
+            assert all(tensor.source is not None for entry in catalog.entries.values() for tensor in entry.tensors)
+            assert pipeline.video_vae.remote.model is pipeline.video_vae.model is pipeline.vae.model
+            assert pipeline.audio_vae.remote.model is pipeline.audio_vae.model
+            assert pipeline.video_vae._stager is pipeline.audio_vae._stager is None
+            declarations = tuple(context.declarations.values())
+            context.check_violations()
+            context.seal()
+            for declaration in declarations:
+                module = declaration.module
+                derived = [
+                    (child, name, value.clone())
+                    for child in module.modules()
+                    for name, value in child._buffers.items()
+                    if name in child._non_persistent_buffers_set
+                ]
+                module.to_empty(device="cpu")
+                for child, name, value in derived:
+                    child._buffers[name].copy_(value)
+                source = declaration.sources[0]
+                with (
+                    context.trap.trusted(),
+                    safe_open(str(Path(source.location) / source.files[0]), framework="pt") as sf,
+                ):
+                    keys = sorted(name for name in sf.keys() if name.startswith(tuple(p[:-1] for p in source.include)))
+                    stream = ((name.removeprefix(source.strip_prefix), sf.get_tensor(name)) for name in keys)
+                    declaration.writer(module, stream)
+            context.check_violations()
+            for actual, expected in ((pipeline.video_vae, legacy_video), (pipeline.audio_vae, legacy_audio)):
+                # PyTorch creates a fresh ParametrizedConv1d class for each instance.
+                assert [
+                    (name, type(child).__module__, type(child).__qualname__) for name, child in actual.named_modules()
+                ] == [
+                    (name, type(child).__module__, type(child).__qualname__) for name, child in expected.named_modules()
+                ]
+                assert actual.state_dict().keys() == expected.state_dict().keys()
+                for name, tensor in actual.state_dict().items():
+                    reference = expected.state_dict()[name]
+                    assert tensor.dtype == reference.dtype
+                    torch.testing.assert_close(tensor, reference, rtol=0, atol=0)
+            if mode != "encode":
+                audio = torch.linspace(-0.1, 0.1, 64).reshape(2, 32, 1)
+                torch.testing.assert_close(
+                    pipeline.audio_vae.decode_latent(audio), legacy_audio.decode_latent(audio), rtol=0, atol=0
+                )
+    finally:
+        clear_process_weight_stack(owner=owner)
+
+
+def test_native_decoder_pipeline_constructs_from_sources_without_eager_reads(native_checkpoint, unified):
+    from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3_decoder import MiniMaxH3DecoderPipeline
+
+    config = _config(
+        model=str(native_checkpoint.parent),
+        revision=None,
+        parallel_config=SimpleNamespace(),
+        quantization_config=None,
+        diffusion_offload_config=None,
+        trust_remote_code=True,
+        vae_stack_tiles=True,
+        enable_diffusion_pipeline_profiler=False,
+    )
+    with StructureContext() as context:
+        pipeline = MiniMaxH3DecoderPipeline(od_config=config)
+        modules = _modules(pipeline)
+        sources, data_ids = _sources(modules, context.declarations)
+        _postcheck(modules, data_ids, StructureFacts())
+        catalog = build_catalog(pipeline, sources=sources)
+        catalog.require_complete()
+        assert set(catalog.entries) == {"video_vae_decoder", "audio_vae"}
+        assert pipeline.weights_sources == []
+        assert pipeline.load_weights(iter(())) == set()
+        assert not hasattr(pipeline.video_vae.model, "encoder")
+        assert not hasattr(pipeline.audio_vae.model, "encoder")
+        context.check_violations()

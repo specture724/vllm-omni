@@ -227,6 +227,7 @@ from .time_request import (
     MINIMAX_H3_SHAPE_PLANNER,
     minimax_h3_time_shift_sigmas,
 )
+from .unified_build import declare_native_components, using_unified_weights, validate_native_profile
 from .vae import (
     MiniMaxH3AudioVAE,
     MiniMaxH3VideoVAE,
@@ -1236,9 +1237,12 @@ class MiniMaxH3Pipeline(
         od_config: OmniDiffusionConfig,
         prefix: str = "",
     ) -> None:
+        """Build native components with one selected weight owner."""
         del prefix
         super().__init__()
         self.od_config = od_config
+        self._unified_weights = using_unified_weights()
+        validate_native_profile(od_config)
         self.parallel_config = od_config.parallel_config
         if int(self.parallel_config.cfg_parallel_size) != 1:
             raise ValueError("MiniMax-H3 is CFG-distilled and has no negative branch; cfg_parallel_size must be 1")
@@ -1318,6 +1322,8 @@ class MiniMaxH3Pipeline(
         if not self.load_vae_encoder:
             self._PROFILER_TARGETS.remove("_encode_local_media")
         modular = is_minimax_h3_modular(str(od_config.model), od_config.revision)
+        if self._unified_weights and modular:
+            raise ValueError("native H3 unified does not support modular checkpoints")
         self.partition = _minimax_h3_partition_for_task(
             od_config.task_type,
             str(od_config.model),
@@ -1480,6 +1486,8 @@ class MiniMaxH3Pipeline(
 
             transformer_quant_config = fasth3_fp8_config(model_path / transformer_component)
         packed_dit = model_path / transformer_component / "nvfp4_weights.safetensors"
+        if self._unified_weights and packed_dit.is_file():
+            raise ValueError("native H3 unified does not support packed DiT checkpoints")
         if packed_dit.is_file():
             from vllm.distributed import get_tensor_model_parallel_rank
 
@@ -1639,7 +1647,11 @@ class MiniMaxH3Pipeline(
             self.text_encoder_group = None
             self.text_encoder = None
             self._encoder_modules = []
-        legacy_manual_components = od_config.diffusion_offload_config is None and offload_streams_blocks(od_config)
+        legacy_manual_components = (
+            not self._unified_weights
+            and od_config.diffusion_offload_config is None
+            and offload_streams_blocks(od_config)
+        )
         # Preserve the legacy MiniMax-H3 low-residency path. The compact API
         # deliberately limits explicit component selection to dit/text_encoder,
         # so VAEs stay resident for new configurations.
@@ -1728,6 +1740,7 @@ class MiniMaxH3Pipeline(
         if file_backed:
             self.prepare_file_backed_offload()
 
+        declare_native_components(self)
         self.setup_diffusion_pipeline_profiler(
             enable_diffusion_pipeline_profiler=(od_config.enable_diffusion_pipeline_profiler)
         )
@@ -1818,6 +1831,8 @@ class MiniMaxH3Pipeline(
         self,
         weights: Iterable[tuple[str, torch.Tensor]],
     ) -> set[str]:
+        """Keep native DiT/Qwen mappings and report only genuinely owned writes."""
+
         def source_prefix(item: tuple[str, torch.Tensor]) -> str:
             name, _ = item
             prefix = name.partition(".")[0] + "."
@@ -1860,7 +1875,9 @@ class MiniMaxH3Pipeline(
         # file-backed offload). The text encoder uses the shared component
         # loader so online quantization and offload processing follow the same
         # path as the DiT.
-        for component_name in ("video_vae", "audio_vae", "latent_upscaler"):
+        for component_name in (
+            () if getattr(self, "_unified_weights", False) else ("video_vae", "audio_vae", "latent_upscaler")
+        ):
             component = getattr(self, component_name, None)
             if component is None:
                 continue
@@ -2196,6 +2213,9 @@ class MiniMaxH3Pipeline(
         input_ids: torch.Tensor,
         vision_kwargs: dict[str, torch.Tensor],
     ) -> torch.Tensor:
+        """Enter the encoder root before any weight-dependent preparation."""
+        if getattr(self, "_unified_weights", False):
+            return self.text_encoder(input_ids, **vision_kwargs)
         if getattr(self, "_model_cpu_offload_modules", None):
             # Invoke nn.Module.__call__ so the generic model-level offloader
             # swaps the resident DiT and encoder.
@@ -2210,6 +2230,9 @@ class MiniMaxH3Pipeline(
         return self.text_encoder.encode_ids(input_ids, **vision_kwargs)
 
     def _uses_manual_component_offload(self, component: nn.Module) -> bool:
+        """Keep model-owned staging exclusive to legacy weight management."""
+        if getattr(self, "_unified_weights", False):
+            return False
         if getattr(self, "_file_backed_offload", False):
             return True
         od_config = getattr(self, "od_config", None)
@@ -2404,7 +2427,7 @@ class MiniMaxH3Pipeline(
         only after ``_prepare_minimax_h3_video_output`` has quantized it, so the
         early D2H copy carries ``uint8`` frames rather than the decoded floats.
         """
-        if not getattr(self, "_model_cpu_offload_modules", None):
+        if not getattr(self, "_unified_weights", False) and not getattr(self, "_model_cpu_offload_modules", None):
             return tensor
         if self._is_output_owner_rank():
             return tensor.cpu()
