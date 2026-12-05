@@ -152,6 +152,10 @@ Native DiT grouped QKV weights and row scales enter the existing parameter
 loader as separate Q/K/V descriptors. The loader selects TP rows and handles
 meta destinations before reading payloads. Serialized packed quantization
 tensors retain their existing reorder path.
+The unified native encoder constructs its plain FP32 vision rotary frequencies
+on the execution device to match legacy arithmetic. This placement applies only
+to the small derived table. Parameters remain meta during structure construction,
+and module dtype casts preserve the table's FP32 values.
 For a quantized unified Qwen encoder, the existing checkpoint mapper groups
 lazy source descriptors by destination layer before loading. Separate K/Q/V and
 gate/up keys therefore complete one layer before another layer allocates

@@ -35,7 +35,7 @@ import re
 from collections.abc import Iterable
 from contextlib import nullcontext
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn as nn
@@ -50,6 +50,9 @@ from vllm_omni.diffusion.offloader.module_residency import (
     BoundedAllocatorCache,
     PinnedModuleStager,
 )
+
+if TYPE_CHECKING:
+    from transformers import Qwen3VLVisionConfig
 
 MINIMAX_H3_QWEN3VL_SELECTED_LM_LAYER = 50
 MINIMAX_H3_QWEN3VL_HIDDEN_DIM = 5120
@@ -517,13 +520,18 @@ class MiniMaxH3Qwen3VLVisionPatchEmbed(nn.Module):
 
 
 class MiniMaxH3Qwen3VLVisionRotaryEmbedding(nn.Module):
-    def __init__(self, dim: int, theta: float = 10000.0) -> None:
+    """Keep vision inverse frequencies in FP32 outside module dtype casts."""
+
+    def __init__(self, dim: int, theta: float = 10000.0, *, device: torch.device | None = None) -> None:
+        """Build frequencies for ``dim`` and ``theta`` on the requested device.
+
+        Without an explicit device, preserve ambient construction placement,
+        falling back to CPU for meta construction.
+        """
         super().__init__()
         self.dim = dim
         self.theta = theta
-        # Plain attribute (not a registered buffer): the reference keeps this
-        # table in float32 and module-wide dtype casts must not touch it.
-        freq_device = "cpu" if torch.get_default_device().type == "meta" else None
+        freq_device = device or ("cpu" if torch.get_default_device().type == "meta" else None)
         self._inv_freq = 1.0 / (theta ** (torch.arange(0, dim, 2, dtype=torch.float, device=freq_device) / dim))
 
     def forward(self, seqlen: int) -> torch.Tensor:
@@ -647,7 +655,12 @@ class MiniMaxH3Qwen3VLVisionBlock(nn.Module):
 class MiniMaxH3Qwen3VLVisionModel(nn.Module):
     """Qwen3-VL vision tower (patch embed + blocks + merger + DeepStack)."""
 
-    def __init__(self, config: Any) -> None:
+    def __init__(self, config: Qwen3VLVisionConfig, *, rotary_device: torch.device | None = None) -> None:
+        """Build the upstream-configured tower and its FP32 rotary table.
+
+        ``rotary_device`` places only derived frequencies. Parameters retain
+        ambient construction placement, including unified meta construction.
+        """
         super().__init__()
         self.config = config
         self.spatial_merge_size = config.spatial_merge_size
@@ -659,7 +672,7 @@ class MiniMaxH3Qwen3VLVisionModel(nn.Module):
         self.num_grid_per_side = int(config.num_position_embeddings**0.5)
 
         head_dim = config.hidden_size // config.num_heads
-        self.rotary_pos_emb = MiniMaxH3Qwen3VLVisionRotaryEmbedding(head_dim // 2)
+        self.rotary_pos_emb = MiniMaxH3Qwen3VLVisionRotaryEmbedding(head_dim // 2, device=rotary_device)
 
         self.blocks = nn.ModuleList([MiniMaxH3Qwen3VLVisionBlock(config=config) for _ in range(config.depth)])
         self.merger = MiniMaxH3Qwen3VLVisionPatchMerger(config=config, use_postshuffle_norm=False)
@@ -1145,7 +1158,13 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         encoder_group: Any | None = None,
         quant_config: QuantizationConfig | None = None,
     ) -> None:
-        """Build the native vision and retained text layers from configuration."""
+        """Build layers from ``model_path`` for ``device`` when ``load_model`` is true.
+
+        ``encoder_group`` supplies TP coordinates and ``quant_config`` controls
+        text linears. Unified parameters remain meta while the small FP32 vision
+        rotary table uses the execution device. Unsupported checkpoint
+        quantization raises ``ValueError``.
+        """
         super().__init__()
         from .unified_build import using_unified_weights
 
@@ -1200,7 +1219,9 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
             self.quant_config = quant_config
         _validate_encoder_quant_config(quant_config)
         dtype = torch.bfloat16
-        self.vision = MiniMaxH3Qwen3VLVisionModel(config.vision_config)
+        self.vision = MiniMaxH3Qwen3VLVisionModel(
+            config.vision_config, rotary_device=device if self._unified_weights else None
+        )
         self.vision.to(dtype=dtype)
         self.text_model = MiniMaxH3Qwen3VLTextModel(
             encoder_group,

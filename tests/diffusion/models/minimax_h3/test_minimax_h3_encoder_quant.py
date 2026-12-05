@@ -120,7 +120,7 @@ def _build_encoder(monkeypatch: pytest.MonkeyPatch) -> MiniMaxH3Qwen3VLEncoder:
         "from_pretrained",
         classmethod(lambda cls, *args, **kwargs: config),
     )
-    monkeypatch.setattr(encoder_module, "MiniMaxH3Qwen3VLVisionModel", lambda cfg: nn.Identity())
+    monkeypatch.setattr(encoder_module, "MiniMaxH3Qwen3VLVisionModel", lambda cfg, *, rotary_device=None: nn.Identity())
     return MiniMaxH3Qwen3VLEncoder(
         "unused",
         device=torch.device("cpu"),
