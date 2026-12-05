@@ -252,7 +252,10 @@ capacity. Missing identity or capability disables sharing with reasons.
 Capacity is the minimum limited-ancestor headroom plus reclaimable active and
 inactive file pages, preferring v1 memory on hybrid systems and falling back to
 MemAvailable when no finite level is readable. Mount roots bound discovery and
-ancestor traversal. `host/test_record.py` covers these contracts on CPU.
+ancestor traversal. Discovery skips unsafe candidate roots and roots outside the
+process path so a later visible mount can identify the exact cgroup directory.
+Process paths and mountpoints still reject parent traversal. No visible mount
+disables sharing with a reason. `host/test_record.py` covers these contracts on CPU.
 The factory holds no system resources. The basic H3 profile validates a configured
 deployment identity or proposes a replica-local ID. `host/layout.py` packs local
 host tensors by component and dtype with canonical name ordering. Aliases share

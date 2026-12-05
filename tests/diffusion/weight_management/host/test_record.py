@@ -131,6 +131,42 @@ def test_mount_root_equality_and_outside_path(host):
     assert any("memory_cgroup" in reason and "visible" in reason for reason in record.unreadable)
 
 
+@pytest.mark.parametrize("root", ["/..", "/../../../../../..", "relative", "/tenant2"])
+def test_unusable_mount_root_does_not_hide_later_exact_cgroup(host, root):
+    manager, _, proc, _, leaf = host
+    mountinfo = proc / "self/mountinfo"
+    valid = mountinfo.read_text()
+    write(mountinfo, f"31 20 0:31 {root} /unusable rw - cgroup2 cgroup rw\n" + valid)
+    record = manager.local_record()
+    assert record.local_key is not None
+    assert record.local_key.memory_cgroup == (leaf.stat().st_dev, leaf.stat().st_ino)
+    assert record.available_bytes == 250
+    assert record.memory_source == f"cgroup-v2:{leaf}"
+
+
+def test_only_unsafe_mount_roots_disable_identity_with_reason(host):
+    manager, _, proc, _, _ = host
+    write(
+        proc / "self/mountinfo",
+        "31 20 0:31 /.. /unusable rw - cgroup2 cgroup rw\n"
+        "32 20 0:31 /../../../../../.. /also-unusable rw - cgroup2 cgroup rw\n",
+    )
+    record = manager.local_record()
+    assert record.local_key is None
+    assert record.available_bytes == 4096
+    assert record.memory_source == "meminfo"
+    assert any("memory_cgroup" in reason and "visible" in reason for reason in record.unreadable)
+
+
+def test_unsafe_process_path_is_rejected_despite_valid_mount(host):
+    manager, _, proc, _, _ = host
+    write(proc / "self/cgroup", "0::/tenant/../tenant/job\n")
+    record = manager.local_record()
+    assert record.local_key is None
+    assert record.available_bytes == 4096
+    assert any("invalid absolute cgroup path" in reason for reason in record.unreadable)
+
+
 def test_equal_cgroup_paths_with_different_inodes_are_not_identity(host):
     manager, _, _, _, leaf = host
     first = manager.local_record().local_key

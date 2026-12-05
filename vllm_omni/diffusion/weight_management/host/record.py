@@ -98,7 +98,10 @@ def _memory_cgroup(api: SysApi) -> _MemoryCgroup:
             version == 1 and (mount[0] != "cgroup" or "memory" not in mount[2].split(","))
         ):
             continue
-        root = _absolute(_unescape(fields[3]))
+        try:
+            root = _absolute(_unescape(fields[3]))
+        except ValueError:
+            continue
         mountpoint = Path(_absolute(_unescape(fields[4])))
         if process.is_relative_to(root):
             return _MemoryCgroup(version, mountpoint / process.relative_to(root), mountpoint)
