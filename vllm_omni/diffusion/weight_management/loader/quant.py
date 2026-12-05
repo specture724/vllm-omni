@@ -71,8 +71,8 @@ def _per_tensor_fp8(layer: nn.Module) -> QuantizationSpec:
         QuantOutputSpec("weight", (padded_k, padded_n), current_platform.fp8_dtype(), (1, padded_k)),
         QuantOutputSpec("weight_scale", (1,), torch.float32, (1,)),
     ]
-    if layer.bias is not None:
-        bias = layer.bias
+    bias = layer._parameters.get("bias")
+    if bias is not None:
         outputs.append(QuantOutputSpec("bias", tuple(bias.shape), bias.dtype, tuple(bias.stride())))
     collective = layer.tp_size > 1 and (
         layer.input_size != layer.input_size_per_partition or layer.output_size != layer.output_size_per_partition

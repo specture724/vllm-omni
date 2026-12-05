@@ -239,3 +239,24 @@ def test_native_meta_consumer_processes_without_payload_reads(tmp_path, monkeypa
     finally:
         loader.close()
         clear_process_weight_stack(owner=owner)
+
+
+def test_native_h3_qkv_without_bias_declares_fp8_outputs(native_config):
+    """H3 omits the bias slot instead of registering an empty parameter."""
+    from vllm.distributed import get_tp_group
+
+    from vllm_omni.diffusion.models.minimax_h3.encoder import MiniMaxH3Qwen3VLQKVParallelLinear
+    from vllm_omni.diffusion.weight_management.loader.quant import quant_output_specs
+    from vllm_omni.quantization.factory import build_quant_config
+
+    with set_current_vllm_config(native_config), set_default_torch_dtype(torch.bfloat16):
+        layer = MiniMaxH3Qwen3VLQKVParallelLinear(
+            get_tp_group(), 32, 2, 1, 16, torch.bfloat16, quant_config=build_quant_config("fp8")
+        )
+        assert not hasattr(layer, "bias")
+        spec = quant_output_specs(layer)
+    assert spec.inputs == ("weight",)
+    assert [(output.name, output.shape, output.stride) for output in spec.outputs] == [
+        ("weight", (32, 64), (1, 32)),
+        ("weight_scale", (1,), (1,)),
+    ]
