@@ -254,13 +254,38 @@ inactive file pages, preferring v1 memory on hybrid systems and falling back to
 MemAvailable when no finite level is readable. Mount roots bound discovery and
 ancestor traversal. `host/test_record.py` covers these contracts on CPU.
 The factory holds no system resources. The basic H3 profile validates a configured
-deployment identity or proposes a replica-local ID, and packs canonical host
-tensors by component and dtype into deterministic private layouts. Aliases share
-one extent; strides and storage spans are preserved. Layout fingerprints carry
-the `/private` suffix. Group confirmation is required before allocation. Capacity
-terms include the largest host tensor and two 256 MiB staging buffers when host
-Units exist. Shared mappings and distributed shards are deferred; this profile
-keeps all host allocations process-private.
+deployment identity or proposes a replica-local ID. `host/layout.py` packs local
+host tensors by component and dtype with canonical name ordering. Aliases share
+one extent. Strides and storage spans are preserved in tensor records and fixed
+JSON headers. BF16, F16, and F32 contiguous files have safetensors headers.
+Unsupported safetensors dtypes retain private layout metadata and report the
+fallback reason.
+
+Local layout eligibility requires nonempty local content, final local shapes,
+supported safetensors dtypes, and no finalization replacements in the expected
+manifest. Eligible fingerprints contain 32 hexadecimal characters. Ineligible
+local layouts append `/private`; layouts without local files use an empty
+fingerprint. The fingerprint describes physical local layout and excludes runtime
+capacity, local observations, and producer assignments. Eligibility alone does
+not allocate shared storage. The current manager still selects private storage.
+
+`flatten_shard_unit()` is the shared pure host and Offloader partition rule.
+It sorts dtype groups and canonical names, preserves storage extents, and rounds
+each rank's segment to an element boundary. Its records contain no backend
+alignment. Host shard layouts place each Unit/dtype group on separate pages using
+`max(4096, mmap.PAGESIZE)`. Offloader device alignment remains a separate concern.
+Component reservations preserve Unit plan order and retain canonical tensor and
+alias metadata. A component can have both local use Units and sharded streaming
+Units. Thin components reject replacements anywhere in that component's expected
+entries. `bind_groups()` checks actual process-group size and local rank
+against the estimates before marking the layout bound.
+
+Capacity terms include pages covering each rank's shard intervals, the largest
+padded thin Unit plus the two largest tensors across thin Units, and complete
+full-then-trim reservations. Staging reserves two 256 MiB buffers when host Units
+exist. The transient bound includes the largest host tensor. These are layout and admission
+contracts. Shared mappings, shard allocation, and replacement relayout remain
+separate storage work; this profile keeps actual host allocations process-private.
 
 The direct-worker ID path validates 32 lowercase hexadecimal characters before
 topology exchange. `StageRuntime` generates one ID per runtime lifetime and

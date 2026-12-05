@@ -1,26 +1,31 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Deterministic private host layouts and picklable capacity demand."""
+"""Deterministic local and sharded host layouts without storage allocation."""
 
 from __future__ import annotations
 
 import hashlib
 import json
+import logging
+import mmap
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Protocol
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING, Literal, Protocol
 
 import torch
 
-from ..errors import LifecycleError, PreflightError
+from ..errors import GroupConfirmationError, LifecycleError, PreflightError
 
 if TYPE_CHECKING:
     from ..interfaces import AllGatherGroups
     from ..loader import ExpectedManifest
 
+logger = logging.getLogger(__name__)
+_PAGE_SIZE = max(4096, mmap.PAGESIZE)
+
 
 class HostUnitRequest(Protocol):
-    """Canonical local tensor partition supplied by the Offloader."""
+    """Canonical host tensor partition supplied by the Offloader."""
 
     @property
     def unit_id(self) -> str:
@@ -33,7 +38,7 @@ class HostUnitRequest(Protocol):
         ...
 
     @property
-    def backend(self) -> str:
+    def backend(self) -> Literal["local", "sharded"]:
         """Return the requested local or sharded backend."""
         ...
 
@@ -52,7 +57,7 @@ class HostRequest(Protocol):
         ...
 
     @property
-    def sharded(self) -> Mapping[str, object]:
+    def sharded(self) -> Mapping[str, ShardedComponentRequest]:
         """Return any host-sharded component requests."""
         ...
 
@@ -72,6 +77,111 @@ class HostRequest(Protocol):
         ...
 
 
+class ShardedComponentRequest(Protocol):
+    """Estimated AllGather coordinates and cold path supplied by planning."""
+
+    @property
+    def component(self) -> str:
+        """Return the owning component."""
+        ...
+
+    @property
+    def group_size(self) -> int:
+        """Return the estimated number of group members."""
+        ...
+
+    @property
+    def group_index(self) -> int:
+        """Return this rank's estimated position in the group."""
+        ...
+
+    @property
+    def cold_start(self) -> Literal["thin", "full_then_trim"]:
+        """Return the requested materialization path."""
+        ...
+
+
+class ShardTensor(Protocol):
+    """Metadata required by both host and device shard flattening."""
+
+    @property
+    def name(self) -> str:
+        """Return the canonical tensor name."""
+        ...
+
+    @property
+    def dtype(self) -> torch.dtype:
+        """Return the final storage dtype."""
+        ...
+
+    @property
+    def nbytes(self) -> int:
+        """Return the storage extent, including strided gaps."""
+        ...
+
+
+@dataclass(frozen=True)
+class ShardTensorLayout:
+    """One tensor's byte extent relative to its flattened dtype group."""
+
+    name: str
+    dtype: torch.dtype
+    nbytes: int
+    offset: int
+
+
+@dataclass(frozen=True)
+class ShardGroupLayout:
+    """One dtype group's element-rounded partition, without backend alignment."""
+
+    dtype: torch.dtype
+    tensors: tuple[ShardTensorLayout, ...]
+    elements: int
+    segment_elements: int
+    segment_bytes: int
+    padded_bytes: int
+
+
+@dataclass(frozen=True)
+class ShardUnitLayout:
+    """Canonical dtype groups and total padded bytes of a repeated-block Unit."""
+
+    groups: tuple[ShardGroupLayout, ...]
+    nbytes: int
+
+
+@dataclass(frozen=True)
+class ShardGroupPlacement:
+    """A flattened group's page-aligned placement and rank-owned byte interval."""
+
+    layout: ShardGroupLayout
+    offset: int
+    owned_offset: int
+    owned_bytes: int
+
+
+@dataclass(frozen=True)
+class ShardUnitPlacement:
+    """One planned Unit's flattened layout and host reservation placements."""
+
+    unit_id: str
+    layout: ShardUnitLayout
+    groups: tuple[ShardGroupPlacement, ...]
+
+
+@dataclass(frozen=True)
+class ShardComponentLayout:
+    """One component's anonymous shard reservation and estimated coordinates."""
+
+    component: str
+    group_size: int
+    group_index: int
+    cold_start: Literal["thin", "full_then_trim"]
+    units: tuple[ShardUnitPlacement, ...]
+    tensors: tuple[TensorLayout, ...]
+    size: int
+
+
 @dataclass(frozen=True)
 class HostDemand:
     """Per-rank committed and transient bytes exchanged before allocation."""
@@ -85,7 +195,7 @@ class HostDemand:
 
 @dataclass(frozen=True)
 class TensorLayout:
-    """One canonical tensor extent relative to its private mapping."""
+    """One canonical tensor extent relative to its component mapping."""
 
     name: str
     component: str
@@ -100,7 +210,7 @@ class TensorLayout:
 
 @dataclass(frozen=True)
 class LocalFileLayout:
-    """A component/dtype mapping with a fixed safetensors-compatible header."""
+    """A component/dtype mapping with a fixed JSON header and exact extents."""
 
     key: str
     header: bytes
@@ -110,25 +220,64 @@ class LocalFileLayout:
 
 @dataclass(frozen=True)
 class HostLayout:
-    """Pure layout snapshot, confirmed once before private allocation."""
+    """Pure layout snapshot, confirmed once before storage allocation."""
 
     plan_fingerprint: str
     local_files: tuple[LocalFileLayout, ...]
     staging_bytes: int
     transient_bytes: int
     shareable: bool = False
-    not_shareable_reason: str = "basic profile uses private host storage"
-    sharded: tuple[()] = ()
+    not_shareable_reason: str | None = "no local content"
+    sharded: tuple[ShardComponentLayout, ...] = ()
     _bound: bool = field(default=False, init=False, repr=False)
 
     def demand(self) -> HostDemand:
         """Return picklable capacity terms without reading machine state."""
-        return HostDemand(sum(file.size for file in self.local_files), 0, 0, self.staging_bytes, self.transient_bytes)
+        shard_bytes = sum(
+            _round_page(group.owned_offset + group.owned_bytes) - group.owned_offset // _PAGE_SIZE * _PAGE_SIZE
+            for component in self.sharded
+            for unit in component.units
+            for group in unit.groups
+            if group.owned_bytes
+        )
+        thin_units = [unit for component in self.sharded if component.cold_start == "thin" for unit in component.units]
+        largest_unit = max((unit.layout.nbytes for unit in thin_units), default=0)
+        largest_tensors = sorted(
+            (tensor.nbytes for unit in thin_units for group in unit.layout.groups for tensor in group.tensors),
+            reverse=True,
+        )[:2]
+        cold_extra = (
+            largest_unit
+            + sum(largest_tensors)
+            + sum(component.size for component in self.sharded if component.cold_start == "full_then_trim")
+        )
+        return HostDemand(
+            sum(file.size for file in self.local_files),
+            shard_bytes,
+            cold_extra,
+            self.staging_bytes,
+            self.transient_bytes,
+        )
 
     def bind_groups(self, groups: AllGatherGroups) -> None:
-        """Confirm a private layout once; no collective groups are required."""
+        """Validate actual group metadata against every estimated shard coordinate."""
         if self._bound:
             raise LifecycleError("host layout groups already bound")
+        for component in self.sharded:
+            local = [group for group in groups.get(component.component, ()) if group.group is not None]
+            if len(local) != 1 or local[0].component != component.component:
+                raise GroupConfirmationError(
+                    f"{component.component}: expected one local shard group", component=component.component
+                )
+            actual_size = torch.distributed.get_world_size(local[0].group)
+            actual_index = torch.distributed.get_rank(local[0].group)
+            if (actual_size, actual_index) != (component.group_size, component.group_index):
+                raise GroupConfirmationError(
+                    f"{component.component}: estimated shard coordinates "
+                    f"N={component.group_size}, r={component.group_index}; "
+                    f"actual N={actual_size}, r={actual_index}",
+                    component=component.component,
+                )
         object.__setattr__(self, "_bound", True)
 
 
@@ -153,10 +302,46 @@ def _json(value: object) -> bytes:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
 
 
+def _round_page(size: int) -> int:
+    """Round a byte count to the backend's host page boundary."""
+    return (size + _PAGE_SIZE - 1) // _PAGE_SIZE * _PAGE_SIZE
+
+
+def flatten_shard_unit(tensors: Sequence[ShardTensor], group_size: int) -> ShardUnitLayout:
+    """Pack canonical dtype groups and element-rounded shards without alignment."""
+    if group_size < 1:
+        raise PreflightError("shard group size must be positive")
+    grouped: dict[torch.dtype, list[ShardTensor]] = {}
+    names: set[str] = set()
+    for tensor in tensors:
+        if tensor.name in names:
+            raise PreflightError("duplicate shard tensor", where=tensor.name)
+        names.add(tensor.name)
+        if tensor.nbytes < 0 or tensor.nbytes % tensor.dtype.itemsize:
+            raise PreflightError("invalid shard storage extent", where=tensor.name)
+        grouped.setdefault(tensor.dtype, []).append(tensor)
+    groups = []
+    for dtype, members in sorted(grouped.items(), key=lambda item: str(item[0])):
+        cursor = 0
+        packed = []
+        for tensor in sorted(members, key=lambda tensor: tensor.name):
+            packed.append(ShardTensorLayout(tensor.name, dtype, tensor.nbytes, cursor))
+            cursor += tensor.nbytes
+        elements = cursor // dtype.itemsize
+        segment_elements = (elements + group_size - 1) // group_size
+        segment_bytes = segment_elements * dtype.itemsize
+        groups.append(
+            ShardGroupLayout(
+                dtype, tuple(packed), elements, segment_elements, segment_bytes, group_size * segment_bytes
+            )
+        )
+    return ShardUnitLayout(tuple(groups), sum(group.padded_bytes for group in groups))
+
+
 def build_layout(request: HostRequest, expected: ExpectedManifest) -> HostLayout:
-    """Validate local requests and pack exact extents; reject unsupported shards."""
-    if request.sharded or any(unit.backend != "local" for unit in request.units):
-        raise PreflightError("basic host profile supports only rank-local Units")
+    """Validate host requests and fix local headers, shard reservations and demand."""
+    if request.staging_bytes < 0 or request.transient_bytes < 0:
+        raise PreflightError("host demand cannot be negative")
     entries = {entry.name: entry for entry in expected.entries}
     if len(entries) != len(expected.entries):
         raise PreflightError("duplicate expected manifest tensor")
@@ -167,8 +352,18 @@ def build_layout(request: HostRequest, expected: ExpectedManifest) -> HostLayout
                 raise PreflightError("duplicate manifest alias", where=alias)
             aliases.add(alias)
     grouped: dict[str, list[TensorLayout]] = {}
+    shard_units: dict[str, list[tuple[str, tuple[TensorLayout, ...]]]] = {}
+    unit_ids: set[str] = set()
     selected: set[str] = set()
     for unit in request.units:
+        if unit.unit_id in unit_ids:
+            raise PreflightError("duplicate host Unit", where=unit.unit_id)
+        unit_ids.add(unit.unit_id)
+        if unit.backend not in ("local", "sharded"):
+            raise PreflightError("unknown host backend", where=unit.unit_id)
+        if unit.backend == "sharded" and unit.component not in request.sharded:
+            raise PreflightError("inconsistent sharded component request", component=unit.component)
+        unit_tensors = []
         for name in unit.tensors:
             if name in selected or name not in entries:
                 raise PreflightError("missing or multiply requested host tensor", where=name)
@@ -176,27 +371,29 @@ def build_layout(request: HostRequest, expected: ExpectedManifest) -> HostLayout
             entry = entries[name]
             if entry.component != unit.component:
                 raise PreflightError("host Unit component mismatch", where=name)
-            if entry.replaced_at_finalize:
-                raise PreflightError("basic private profile requires final tensor shapes and dtypes", where=name)
             if len(entry.shape) != len(entry.stride) or any(x < 0 for x in (*entry.shape, *entry.stride)):
                 raise PreflightError("invalid host shape/stride", where=name)
             span = 0 if 0 in entry.shape else (1 + sum((s - 1) * d for s, d in zip(entry.shape, entry.stride)))
-            if entry.dtype not in _DTYPES or entry.nbytes != span * entry.dtype.itemsize:
-                raise PreflightError("invalid host dtype or storage extent", where=name)
+            if entry.nbytes != span * entry.dtype.itemsize:
+                raise PreflightError("invalid host storage extent", where=name)
             key = f"{entry.component}/{str(entry.dtype).removeprefix('torch.')}"
-            grouped.setdefault(key, []).append(
-                TensorLayout(
-                    entry.name,
-                    entry.component,
-                    entry.shape,
-                    entry.dtype,
-                    entry.stride,
-                    entry.nbytes,
-                    entry.aliases,
-                    0,
-                    entry.replaced_at_finalize,
-                )
+            tensor = TensorLayout(
+                entry.name,
+                entry.component,
+                entry.shape,
+                entry.dtype,
+                entry.stride,
+                entry.nbytes,
+                entry.aliases,
+                0,
+                entry.replaced_at_finalize,
             )
+            if unit.backend == "local":
+                grouped.setdefault(key, []).append(tensor)
+            else:
+                unit_tensors.append(tensor)
+        if unit.backend == "sharded":
+            shard_units.setdefault(unit.component, []).append((unit.unit_id, tuple(unit_tensors)))
     files = []
     fingerprint = []
     for key, tensors in sorted(grouped.items()):
@@ -205,7 +402,7 @@ def build_layout(request: HostRequest, expected: ExpectedManifest) -> HostLayout
         header: dict[str, object] = {}
         for tensor in tensors:
             header[tensor.name] = {
-                "dtype": _DTYPES[tensor.dtype],
+                "dtype": _DTYPES.get(tensor.dtype, str(tensor.dtype).removeprefix("torch.")),
                 "shape": tensor.shape,
                 "data_offsets": (cursor, cursor + tensor.nbytes),
             }
@@ -220,28 +417,79 @@ def build_layout(request: HostRequest, expected: ExpectedManifest) -> HostLayout
             "strides": _json({t.name: t.stride for t in tensors}).decode(),
         }
         raw = _json(header)
-        raw += b" " * (-len(raw) % 8)
+        raw += b" " * (-(8 + len(raw)) % max(8, tensors[0].dtype.itemsize))
         data_start = 8 + len(raw)
         packed = []
         cursor = data_start
         for tensor in tensors:
-            packed.append(
-                TensorLayout(
-                    tensor.name,
-                    tensor.component,
-                    tensor.shape,
-                    tensor.dtype,
-                    tensor.stride,
-                    tensor.nbytes,
-                    tensor.aliases,
-                    cursor,
-                    tensor.replaced_at_finalize,
-                )
-            )
+            packed.append(replace(tensor, offset=cursor))
             cursor += tensor.nbytes
         files.append(LocalFileLayout(key, raw, tuple(packed), cursor))
-        fingerprint.append((key, raw.decode(), [(t.name, t.offset, t.nbytes) for t in packed]))
-    digest = hashlib.blake2b(_json(fingerprint), digest_size=16).hexdigest() + "/private" if files else ""
-    staging = max(request.staging_bytes, 512 * 1024**2) if files else 0
-    transient = max(request.transient_bytes, max((t.nbytes for f in files for t in f.tensors), default=0))
-    return HostLayout(digest, tuple(files), staging, transient)
+        fingerprint.append(
+            (
+                key,
+                len(raw),
+                cursor - data_start,
+                [(t.name, t.shape, str(t.dtype), t.stride, t.offset, t.nbytes, t.aliases) for t in packed],
+            )
+        )
+    shards = []
+    for component, spec in sorted(request.sharded.items()):
+        if (
+            component not in shard_units
+            or spec.component != component
+            or spec.group_size < 1
+            or not 0 <= spec.group_index < spec.group_size
+            or spec.cold_start not in ("thin", "full_then_trim")
+        ):
+            raise PreflightError("invalid sharded component request", component=component)
+        if spec.cold_start == "thin" and any(
+            entry.replaced_at_finalize for entry in expected.entries if entry.component == component
+        ):
+            raise PreflightError("thin shards cannot contain finalization replacements", component=component)
+        cursor = 0
+        placed_units = []
+        placed_tensors: list[TensorLayout] = []
+        for unit_id, members in shard_units[component]:
+            flat = flatten_shard_unit(members, spec.group_size)
+            tensor_map = {tensor.name: tensor for tensor in members}
+            placed_groups = []
+            for group in flat.groups:
+                placed_groups.append(
+                    ShardGroupPlacement(
+                        group, cursor, cursor + spec.group_index * group.segment_bytes, group.segment_bytes
+                    )
+                )
+                placed_tensors.extend(
+                    replace(tensor_map[tensor.name], offset=cursor + tensor.offset) for tensor in group.tensors
+                )
+                cursor += _round_page(group.padded_bytes)
+            placed_units.append(ShardUnitPlacement(unit_id, flat, tuple(placed_groups)))
+        shards.append(
+            ShardComponentLayout(
+                component,
+                spec.group_size,
+                spec.group_index,
+                spec.cold_start,
+                tuple(placed_units),
+                tuple(sorted(placed_tensors, key=lambda tensor: tensor.name)),
+                cursor,
+            )
+        )
+    reason = None
+    if not files:
+        reason = "no local content"
+    elif not request.shapes_final:
+        reason = "local shapes are not final"
+    elif any(entry.replaced_at_finalize for entry in expected.entries):
+        reason = "manifest contains finalization replacement entries"
+    elif any(tensor.dtype not in _DTYPES for file in files for tensor in file.tensors):
+        reason = "local dtype has no safetensors mapping"
+    if files and reason is not None:
+        logger.warning("Local host layout uses private storage: %s", reason)
+    digest = hashlib.blake2b(_json(fingerprint), digest_size=16).hexdigest() if files else ""
+    if files and reason is not None:
+        digest += "/private"
+    staging = max(request.staging_bytes, 512 * 1024**2) if request.units else 0
+    transient = max(request.transient_bytes, max((entries[name].nbytes for name in selected), default=0))
+    return HostLayout(digest, tuple(files), staging, transient, reason is None, reason, tuple(shards))
