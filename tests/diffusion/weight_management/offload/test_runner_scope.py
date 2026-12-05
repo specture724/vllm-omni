@@ -10,7 +10,6 @@ import torch
 
 from tests.diffusion import test_diffusion_model_runner as runner_cases
 from tests.diffusion.weight_management.offload import test_module_runtime as runtime_cases
-from vllm_omni.diffusion.weight_management.errors import RuntimeFault
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 module_runtime = runtime_cases.module_runtime
@@ -112,20 +111,62 @@ def test_preparation_failure_preserves_error_and_releases_allocation_scope(modul
         case.model.dit(torch.ones(1, 2))
 
 
-def test_unified_runner_requires_a_committed_runtime(monkeypatch):
-    """A missing handle cannot silently enter the legacy execution path."""
-    runner = runner_cases._make_runner(None, "none")
-    runner.od_config.weight_backend = "unified"
-    runner.weight_stack = None
-    monkeypatch.setattr(runner, "_prepare_request_for_forward", lambda *args, **kwargs: None)
-    monkeypatch.setattr(runner, "_refresh_cache_for_requests", lambda *args, **kwargs: None)
+@pytest.mark.parametrize("use_hsdp", [False, True])
+@pytest.mark.parametrize("mode", ["request", "step"])
+def test_dummy_load_preserves_public_execution_and_grad_mode(monkeypatch, mode, use_hsdp):
+    """Dummy unified loads retain legacy outputs and grad modes without a runtime."""
     monkeypatch.setattr(runner_cases.model_runner_module, "set_forward_context", lambda **kwargs: nullcontext())
-    with pytest.raises(RuntimeFault, match="runtime"):
-        runner._execute_request_list(
-            [runner_cases._make_request()],
-            od_config=runner.od_config,
-            allow_single_output=True,
-            require_request_batch_support=False,
-            record_name="scope_missing",
-            record_output_peak_memory=False,
-        )
+    platform = runner_cases.model_runner_module.current_omni_platform
+    monkeypatch.setattr(platform, "reset_peak_memory_stats", lambda: None)
+    monkeypatch.setattr(platform, "max_memory_reserved", lambda: 0)
+    monkeypatch.setattr(platform, "max_memory_allocated", lambda: 0)
+    results = []
+    observations = []
+    for stack in ("legacy", "unified"):
+        runner = runner_cases._make_runner(None, "none")
+        runner.od_config.weight_backend = stack
+        runner.od_config.parallel_config.use_hsdp = use_hsdp
+        runner.weight_stack = None
+        runner.load_model(load_format="dummy")
+        assert runner.weight_stack is None
+        observed = []
+
+        def prepare(request, **kwargs):
+            """Record the public request preparation's gradient context."""
+            request.kv_recv_ms = 0.0
+            observed.append((torch.is_grad_enabled(), torch.is_inference_mode_enabled()))
+
+        monkeypatch.setattr(runner, "_prepare_request_for_forward", prepare)
+        monkeypatch.setattr(runner, "_refresh_cache_for_requests", lambda *args, **kwargs: None)
+        req = runner_cases._make_request()
+        if mode == "request":
+            results.append(runner.execute_model(req).output)
+        else:
+            runner.pipeline = runner_cases._FinalOnlyStepPipeline()
+            runner.od_config.step_execution = True
+            req.sampling_params.num_inference_steps = 1
+            original_prepare = runner.pipeline.prepare_encode
+
+            def prepare_encode(state):
+                """Record the real step pipeline's preparation context."""
+                observed.append((torch.is_grad_enabled(), torch.is_inference_mode_enabled()))
+                return original_prepare(state)
+
+            monkeypatch.setattr(runner.pipeline, "prepare_encode", prepare_encode)
+            scheduler_output = runner_cases.DiffusionSchedulerOutput(
+                step_id=0,
+                finished_req_ids=set(),
+                scheduled_new_reqs=[runner_cases.NewRequestData(request_id=req.request_id, req=req)],
+                scheduled_cached_reqs=runner_cases.CachedRequestData.make_empty(),
+                num_running_reqs=1,
+                num_waiting_reqs=0,
+            )
+            output = runner.execute_stepwise(scheduler_output).get_request_output(req.request_id)
+            assert output.finished and output.result is not None
+            results.append(output.result.output)
+        observations.append(observed)
+    assert observations == [[(False, not use_hsdp)]] * 2
+    if mode == "request":
+        assert results == ["ok", "ok"]
+    else:
+        assert all(torch.equal(result, torch.ones(1, 1)) for result in results)

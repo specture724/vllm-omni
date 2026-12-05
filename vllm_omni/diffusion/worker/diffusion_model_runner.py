@@ -1142,16 +1142,13 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             AttentionScheduleTrace() if summary_enabled and (attention_schedule or sigma_schedule) else None
         )
 
-        from vllm_omni.diffusion.weight_management.errors import RuntimeFault
         from vllm_omni.diffusion.weight_management.startup import is_unified
 
         execution_context: AbstractContextManager[None] = nullcontext()
         grad_context: AbstractContextManager[None]
-        if is_unified(self.od_config):
-            handle = getattr(self, "weight_stack", None)
-            runtime = handle.runtime if handle is not None else None
-            if runtime is None:
-                raise RuntimeFault("unified execution requires a committed runtime")
+        handle = getattr(self, "weight_stack", None) if is_unified(self.od_config) else None
+        runtime = handle.runtime if handle is not None else None
+        if runtime is not None:
             execution_context = runtime.execution()
             grad_context = runtime.grad_mode()
         else:
@@ -1965,16 +1962,13 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
     ) -> BatchRunnerOutput:
         """Run the denoise step after metadata admission and row installation."""
 
-        from vllm_omni.diffusion.weight_management.errors import RuntimeFault
         from vllm_omni.diffusion.weight_management.startup import is_unified
 
         execution_context: AbstractContextManager[None] = nullcontext()
         grad_context: AbstractContextManager[None]
-        if is_unified(self.od_config):
-            handle = getattr(self, "weight_stack", None)
-            runtime = handle.runtime if handle is not None else None
-            if runtime is None:
-                raise RuntimeFault("unified execution requires a committed runtime")
+        handle = getattr(self, "weight_stack", None) if is_unified(self.od_config) else None
+        runtime = handle.runtime if handle is not None else None
+        if runtime is not None:
             execution_context = runtime.execution()
             grad_context = runtime.grad_mode()
         else:
