@@ -246,14 +246,14 @@ class NativeWriter:
                     self._parameters.append((original, replacement))
                     bound = original
                 else:
-                    bound = target
+                    bound = target.detach()
                     seen = set()
                     for name in (entry.name, *entry.aliases):
                         owner, key = _parent(self.model, name)
                         if (id(owner), key) not in seen:
                             seen.add((id(owner), key))
                             self._buffers.append((owner, key, owner._buffers[key]))
-                            owner._buffers[key] = target
+                            owner._buffers[key] = bound
                 provenance: Literal["self", "shared", "out_of_range"] = "self"
                 if host and target.is_meta:
                     provenance = "out_of_range" if entry.name in self.preflight.sharded_names else "shared"

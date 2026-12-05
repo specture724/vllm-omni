@@ -3,6 +3,7 @@
 """Real native streams bind final storage and prove complete destination writes."""
 
 import fcntl
+import gc
 import mmap
 import os
 import warnings
@@ -348,6 +349,27 @@ def test_close_after_write_restores_unfinalized_bindings(native):
     assert parameter.is_meta and model.part.weight is model.part.alias is parameter
     assert model.part.scale is buffer and model.part.cache.is_meta
     assert not storage.sealed
+
+
+@pytest.mark.parametrize("view", [False, True], ids=["leaf", "view"])
+def test_host_buffer_placeholder_rebinding_releases_mapping(native, view):
+    """A live finalized buffer must not retain a mapped view after becoming empty."""
+    loader, model, _, storage, transaction, weights = native()
+    with mmap.mmap(-1, mmap.PAGESIZE) as mapping:
+        target = torch.frombuffer(memoryview(mapping), dtype=torch.float32, count=2)
+        storage.views["part.scale"] = target.as_strided((2,), (1,)) if view else target
+        del target
+        loader.write(model, storage, transaction)
+        final = loader.finalize(model, storage)
+        loader.close()
+        buffer = model.part.scale
+        assert torch.equal(buffer, weights["scale"]) and buffer.stride() == (1,)
+        buffer.data = torch.empty(0, dtype=buffer.dtype)
+        storage.views.clear()
+        del final
+        gc.collect()
+        mapping.close()
+        assert mapping.closed and model.part.scale is buffer and buffer.numel() == 0
 
 
 @pytest.mark.parametrize("pipeline", [False, True])

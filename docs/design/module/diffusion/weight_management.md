@@ -214,6 +214,8 @@ native H3 inference or CPU offload.
 storage in the weights pool when the target is `None`. Parameters retain
 identity, subclass, grad flags, loader attributes, and ties through tensor
 swaps. Registered buffers and their aliases bind to the same final view.
+Buffers use detached views so later placeholder rebinding releases host storage
+without retaining the backing view's base tensor.
 Wrong target layouts, invalid host devices, and overlapping canonical storage
 ranges fail before writing. Shape/dtype/stride-correct meta host targets retain
 observed write coverage without reading lazy payloads. Fixed overlays and general
