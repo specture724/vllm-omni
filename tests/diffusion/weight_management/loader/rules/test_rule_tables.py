@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Checked-in HF tables reproduce actual pretrained bytes through UnifiedLoader."""
 
 import json
 from pathlib import Path

@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Real Loader rule execution, exact lazy source selections, and final write coverage."""
 
 import weakref
 from dataclasses import FrozenInstanceError, replace
