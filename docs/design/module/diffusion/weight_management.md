@@ -253,8 +253,17 @@ Capacity is the minimum limited-ancestor headroom plus reclaimable active and
 inactive file pages, preferring v1 memory on hybrid systems and falling back to
 MemAvailable when no finite level is readable. Mount roots bound discovery and
 ancestor traversal. `host/test_record.py` covers these contracts on CPU.
-The manager holds no system resources; deployment identity, layout, election,
-storage and admission arrive in later units.
+The factory holds no system resources. The basic H3 profile validates a configured
+deployment identity or proposes a replica-local ID, and packs canonical host
+tensors by component and dtype into deterministic private layouts. Aliases share
+one extent; strides and storage spans are preserved. Layout fingerprints carry
+the `/private` suffix. Group confirmation is required before allocation. Capacity
+terms include the largest host tensor and two 256 MiB staging buffers when host
+Units exist. Shared mappings, distributed shards and deployment propagation are
+deferred; this profile keeps all host allocations process-private.
+
+The direct-worker ID path validates 32 lowercase hexadecimal characters before
+topology exchange; StageRuntime ID propagation remains deferred.
 
 ## Unified resident Offloader
 
@@ -325,8 +334,3 @@ Nonempty Units still fail explicitly at preparation until module transfers and
 runtime hooks land. Discovery, layer/group partitioning, rings, AllGather,
 structured events and compilation remain outside this slice.
 
-## Direct-worker deployment identity
-
-The basic private profile accepts a configured 32-character lowercase hexadecimal
-deployment ID, or proposes a random replica-local ID for topology confirmation.
-StageRuntime propagation and cross-worker sharing remain deferred.
