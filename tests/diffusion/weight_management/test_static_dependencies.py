@@ -71,7 +71,7 @@ def _is_type_checking_guard(node: ast.If) -> bool:
     )
 
 
-def _runtime_imports(tree: ast.AST, qual: str = "") -> list[tuple[str, str]]:
+def _runtime_imports(tree: ast.AST, qual: str = "", *, include_members: bool = False) -> list[tuple[str, str]]:
     """Return (qualname, imported_module) pairs outside ``if TYPE_CHECKING:``."""
     out: list[tuple[str, str]] = []
 
@@ -93,8 +93,12 @@ def _runtime_imports(tree: ast.AST, qual: str = "") -> list[tuple[str, str]]:
         elif isinstance(node, ast.ImportFrom):
             prefix = "." * node.level + (node.module or "")
             out.append((where, prefix))
-            if node.module is None:
-                out.extend((where, prefix + alias.name) for alias in node.names if alias.name != "*")
+            if include_members or node.module is None:
+                out.extend(
+                    (where, prefix + ("" if prefix.endswith(".") else ".") + alias.name)
+                    for alias in node.names
+                    if alias.name != "*"
+                )
         for child in ast.iter_child_nodes(node):
             _visit(child, scope)
 
@@ -142,7 +146,7 @@ def _check_t1_file(path: Path) -> list[str]:
     rel = path.relative_to(WM_ROOT).as_posix()
     tree = ast.parse(path.read_text(encoding="utf-8"))
     violations: list[str] = []
-    for scope, mod in _runtime_imports(tree):
+    for scope, mod in _runtime_imports(tree, include_members=rel.startswith("host/")):
         if mod.startswith("."):
             package = ".".join(("vllm_omni.diffusion.weight_management", *path.relative_to(WM_ROOT).parent.parts))
             mod = importlib.util.resolve_name(mod, package)
@@ -163,6 +167,14 @@ def _check_t1_file(path: Path) -> list[str]:
             for concrete in (
                 "vllm_omni.diffusion.weight_management.host",
                 "vllm_omni.diffusion.weight_management.offload",
+            ):
+                if mod == concrete or mod.startswith(concrete + "."):
+                    violations.append(f"{rel}:{scope} imports concrete implementation {mod}")
+        if rel.startswith("host/"):
+            for concrete in (
+                "vllm_omni.diffusion.weight_management.loader",
+                "vllm_omni.diffusion.weight_management.offload",
+                "vllm_omni.diffusion.model_loader",
             ):
                 if mod == concrete or mod.startswith(concrete + "."):
                     violations.append(f"{rel}:{scope} imports concrete implementation {mod}")
@@ -434,3 +446,45 @@ def test_synthetic_violations_are_detected(tmp_path):
     (bad_sites / "BAD_99.py").write_text('ROW = "NO_SUCH_ROW"\nPR = "99"\nSITES = ()\n', encoding="utf-8")
     with pytest.raises(AssertionError, match="unknown ROW"):
         _load_site_files(bad_sites)
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "import vllm_omni.diffusion.weight_management.loader",
+        "from vllm_omni.diffusion.weight_management.offload import plan",
+        "from vllm_omni.diffusion import model_loader",
+        "from .. import loader",
+        "from ..offload import plan",
+        "from ... import model_loader",
+    ],
+)
+def test_t1_host_rejects_concrete_dependencies(tmp_path, monkeypatch, statement):
+    monkeypatch.setattr(sys.modules[__name__], "WM_ROOT", tmp_path)
+    path = tmp_path / "host" / "bad.py"
+    path.parent.mkdir()
+    path.write_text(statement + "\n", encoding="utf-8")
+    assert _check_t1_file(path), statement
+    path.write_text("from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    " + statement + "\n", encoding="utf-8")
+    assert _check_t1_file(path) == []
+
+
+def test_host_runtime_module_graph_isolation(tmp_path):
+    out = tmp_path / "host-loaded.json"
+    code = """
+import json, sys
+import vllm_omni
+baseline = set(sys.modules)
+from vllm_omni.diffusion.weight_management import host
+forbidden = (
+    "vllm_omni.diffusion.weight_management.loader",
+    "vllm_omni.diffusion.weight_management.offload",
+    "vllm_omni.diffusion.model_loader",
+)
+loaded = sorted(m for m in set(sys.modules) - baseline if any(m == p or m.startswith(p + ".") for p in forbidden))
+with open(sys.argv[1], "w", encoding="utf-8") as fh:
+    json.dump(loaded, fh)
+"""
+    res = subprocess.run([sys.executable, "-c", code, str(out)], capture_output=True, text=True, timeout=180)
+    assert res.returncode == 0, res.stderr
+    assert json.loads(out.read_text(encoding="utf-8")) == []

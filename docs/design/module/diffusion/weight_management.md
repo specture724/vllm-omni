@@ -158,3 +158,16 @@ The tracked resource manifest records provenance. A frozen baseline identifies
 pre-existing registry names with unresolved construction. Registry additions
 must supply checkpoint-free resources and construct successfully. The baseline
 hash prevents adding a new unsupported name through an artifact refresh.
+
+## Local host observations
+
+`host/` owns the Linux factory and frozen, picklable local records (RFC #9876,
+03-1). Every `local_record()` call rereads boot, namespace and memory-cgroup
+identities, probes memfd sealing with a locally closed descriptor, and samples
+capacity. Missing identity or capability disables sharing with reasons.
+Capacity is the minimum limited-ancestor headroom plus reclaimable active and
+inactive file pages, preferring v1 memory on hybrid systems and falling back to
+MemAvailable when no finite level is readable. Mount roots bound discovery and
+ancestor traversal. `host/test_record.py` covers these contracts on CPU.
+The manager holds no system resources; deployment identity, layout, election,
+storage and admission arrive in later units.
