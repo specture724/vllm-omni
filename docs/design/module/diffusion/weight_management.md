@@ -758,7 +758,8 @@ No policy creates no Units, rings or registration limit.
 Module selection creates one use Unit. Layer selection partitions positive
 repeated blocks, initial per-role resident groups, or declaration-named groups
 in registration order. Blocks containing only resident data follow the policy's
-missing-block error or skip behavior. Non-DiT child remainders use local transfers. DiT
+missing-block error or skip behavior. Named-group remainders stay permanent.
+Without named groups, non-DiT child remainders use local transfers. DiT
 remainders, root-direct tensors and data stay permanent. Canonical ties merge
 Units; block/outside ties and movable cross-component aliases fail. Container
 modules never become Units, and wrapper subtrees remain atomic.

@@ -141,6 +141,26 @@ def test_named_groups_use_registration_order_and_replace_blocks():
     assert all(unit.kind is UnitKind.GROUP for unit in actual.units.values())
 
 
+@pytest.mark.parametrize("role", ["text_encoder", "image_encoder", "vae"])
+def test_named_group_remainder_stays_resident_without_host_ranges(role):
+    model = inputs(
+        ComponentDecl("encoder", role, "encoder", unit_groups={"chosen": ("blocks.0",)}),
+        ComponentDecl("dit", "dit", "dit"),
+    )
+    actual, catalog = plan(model, policy(encoder={"mode": "layer", "units": "chosen"}))
+    assert tuple(actual.units) == ("encoder/group/encoder.blocks.0",)
+    unit = actual.units["encoder/group/encoder.blocks.0"]
+    assert unit.kind is UnitKind.GROUP and unit.trigger is Trigger.RING
+    assert unit.tensors == ("encoder.blocks.0.weight",)
+    assert actual.placement("encoder.blocks.0.weight").residency == "host"
+    resident = ("encoder.root_weight", "encoder.blocks.1.weight", "encoder.blocks.2.weight", "encoder.tail.weight")
+    assert actual.components["encoder"].resident_tensors == resident
+    assert all(actual.placement(name).residency == "device" for name in resident)
+    host = build_layout(actual.host_request(), expected_manifest(catalog))
+    assert tuple(tensor.name for file in host.local_files for tensor in file.tensors) == ("encoder.blocks.0.weight",)
+    assert not host.sharded
+
+
 @pytest.mark.parametrize(
     "groups,match",
     [

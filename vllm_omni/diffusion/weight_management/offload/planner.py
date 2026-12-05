@@ -231,8 +231,9 @@ def _partition(
 ) -> list[Unit]:
     """Partition owned final tensors, merging ties and rejecting block/outside splits.
 
-    Named groups replace automatic blocks. Per-role initial blocks consume a shared
-    declaration-ordered count; only positive non-data extents enter transfer Units.
+    Named groups replace automatic blocks and leave their remainder resident.
+    Per-role initial blocks consume a shared declaration-ordered count; only
+    positive non-data extents enter transfer Units.
     """
     eligible = {tensor.name for tensor in graph.entry.tensors if tensor.kind != "data"}
     if choice.setting.mode is Mode.MODULE:
@@ -322,7 +323,7 @@ def _partition(
                 order,
             )
         )
-    if choice.role != "dit":
+    if choice.role != "dit" and not grouped:
         root_direct = set().union(*(graph.members.get(root, set()) for root in graph.roots))
         remainder_eligible = eligible - root_direct
         for root in graph.roots:
