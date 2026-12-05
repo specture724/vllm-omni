@@ -3,7 +3,7 @@
 """UnifiedLoader owns structure construction and its retained read-trap lifetime.
 
 Native/custom constructors feed typed postcheck facts into catalog assembly.
-Checkpoint preflight, writes, and finalization belong to subsequent Loader tasks.
+Native safetensors preflight retains lazy streams for the subsequent writer.
 """
 
 from __future__ import annotations
@@ -37,6 +37,8 @@ from vllm_omni.diffusion.weight_management.loader.catalog import (
     build_catalog,
 )
 from vllm_omni.diffusion.weight_management.loader.context import StructureContext, swap_meta_parameter
+from vllm_omni.diffusion.weight_management.loader.manifest import expected_manifest
+from vllm_omni.diffusion.weight_management.loader.reader import NativeReader, Preflight
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.weight_management.offload import PlacementPlan
@@ -201,6 +203,8 @@ class UnifiedLoader:
         self.ctx = ctx
         self.context: StructureContext | None = None
         self._closed = False
+        self._preflight: Preflight | None = None
+        self._catalog: ComponentCatalog | None = None
 
     def _construct(self) -> nn.Module:
         """Invoke existing native/custom constructors without device or sleep pools."""
@@ -289,6 +293,7 @@ class UnifiedLoader:
                 write_transient=facts.write_transient,
             )
             context.seal()
+            self._catalog = catalog
             return model, catalog
         except BaseException as exc:
             context.__exit__(type(exc), exc, exc.__traceback__)
@@ -301,9 +306,26 @@ class UnifiedLoader:
                 ) from exc
             raise
 
-    def preflight(self, catalog: ComponentCatalog, plan: PlacementPlan) -> NoReturn:
-        """Reject unavailable source preflight until RFC02-4 supplies the reader."""
-        self._unavailable("preflight")
+    def preflight(self, catalog: ComponentCatalog, plan: PlacementPlan) -> Preflight:
+        """Resolve native sources using headers only and retain the lazy reader."""
+        if self._closed or self.context is None or self.context.phase != "SEALED":
+            raise LifecycleError("Loader preflight requires a live sealed structure")
+        if self._preflight is not None or catalog is not self._catalog:
+            raise LifecycleError("Loader preflight requires its own catalog and runs only once")
+        self.context.check_violations()
+        from vllm_omni.diffusion.weight_management.components import pipeline_of
+
+        reader = NativeReader(self.ctx, self.context.trap)
+        try:
+            model = pipeline_of(catalog)
+            manifest = expected_manifest(catalog)
+            identities = reader.prepare(model, catalog, self.context.declarations, _modules(model), manifest)
+            self.context.check_violations()
+            self._preflight = Preflight(manifest, identities, reader)
+            return self._preflight
+        except BaseException:
+            reader.close()
+            raise
 
     def write(self, model: nn.Module, storage: HostStorage, transaction: LoadTransaction) -> NoReturn:
         """Reject unavailable writing until RFC02-5 supplies materialization."""
@@ -326,5 +348,7 @@ class UnifiedLoader:
     def close(self) -> None:
         """Idempotently close the context without destroying pipeline catalog queries."""
         self._closed = True
+        if self._preflight is not None:
+            self._preflight.reader_state.close()
         if self.context is not None:
             self.context.close()

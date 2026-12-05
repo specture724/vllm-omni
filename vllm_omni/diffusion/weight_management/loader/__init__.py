@@ -7,9 +7,22 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from vllm_omni.diffusion.weight_management.interfaces import StartupContext
+from vllm_omni.diffusion.weight_management.loader.manifest import ExpectedManifest, ManifestEntry
+
+__all__ = ["ExpectedManifest", "ManifestEntry", "Preflight", "create_loader"]
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.weight_management.loader.loader import UnifiedLoader
+    from vllm_omni.diffusion.weight_management.loader.reader import Preflight
+
+
+def __getattr__(name: str) -> type[Preflight]:
+    """Expose reader metadata without cycling through model-facing construction."""
+    if name == "Preflight":
+        from vllm_omni.diffusion.weight_management.loader.reader import Preflight
+
+        return Preflight
+    raise AttributeError(name)
 
 
 def create_loader(ctx: StartupContext) -> UnifiedLoader:

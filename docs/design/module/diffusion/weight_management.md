@@ -142,8 +142,8 @@ during CONSTRUCT. Legacy prefetch retry behavior remains unchanged.
 
 The structure factory does not imply a complete loading implementation.
 Unavailable rule, quantization, adapter, and overlay producers fail explicitly.
-Checkpoint preflight, writing, and finalization also fail explicitly until their
-own tasks supply those stages. No successful placeholder manifest is returned.
+Writing and finalization fail explicitly until their own tasks supply those
+stages. No successful placeholder final manifest is returned.
 
 The five Loader test seams cover context, traps, model-facing APIs, HF entry,
 and registry construction. The support matrix records actual construction,
@@ -158,6 +158,45 @@ The tracked resource manifest records provenance. A frozen baseline identifies
 pre-existing registry names with unresolved construction. Registry additions
 must supply checkpoint-free resources and construct successfully. The baseline
 hash prevents adding a new unsupported name through an artifact refresh.
+
+## Native safetensors preflight
+
+`loader/reader.py` resolves ordered `WeightSource`, `BufferSource`, and existing
+native pipeline sources using the project's checkpoint resolver. The initial
+profile accepts safetensors; torch checkpoints, quantized formats, and rule
+conversion producers remain separate work. Explicit file selections are each
+resolved, while unqualified directories use the existing index resolution.
+Header preflight checks file extent, tensor metadata, duplicate keys, filters,
+and strip/add prefixes without reading tensor payloads. Ordinary declared state
+dictionaries require destination coverage. Native custom writers retain their
+packed-name mappings and ignored keys; final write tracking must verify their
+destination coverage.
+
+`ManifestEntry` and `ExpectedManifest` follow RFC #9875 section 10.2. Their
+canonical entries preserve component, kind, final shape/dtype/stride, aliases,
+and finalization replacement facts. `nbytes` is the strided storage extent,
+including gaps, rather than only the element count. Dynamic slots are excluded.
+Host layout consumers use these entries and `digest(names)` directly.
+
+`Preflight` exposes `expected_manifest` and component `content_identities`, plus
+Loader-owned `reader_state`. Identities include declarative mappings, selected
+file names/sizes/header digests, and final catalog metadata. Resolved cache
+paths and process-specific file stamps are excluded. Local payload bytes are
+not hashed; local checkpoint immutability remains a startup assumption. The
+reader rejects a changed file stamp before materialization.
+
+`NativeReader.iter_tensors(binding, pipeline=False)` yields module-relative
+names; `pipeline=True` yields the native pipeline's prefixed stream. Lazy tensor
+views and dtype conversions retain metadata only. Meta-target copies read no
+payload. Other operations read individual tensors through the existing trusted
+scope, which ends before control returns to model code. The initial profile
+materializes a whole selected source tensor for a real operation; range-based
+slice reads and concurrent prefetch are deferred. Every read closes its file
+handle, and Loader close invalidates retained lazy tensors.
+
+`loader/test_reader.py` and `loader/test_manifest.py` use generated real
+safetensors files to verify these contracts. Passing preflight does not imply a
+working writer, native H3 inference, or CPU offload.
 
 ## Local host observations
 

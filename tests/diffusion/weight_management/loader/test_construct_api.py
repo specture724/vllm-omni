@@ -12,7 +12,7 @@ from torch import nn
 from tests.diffusion.weight_management.fakes import make_startup_context
 from vllm_omni.diffusion.model_loader.construct import BufferSource, WeightSource, build_component, declare_weights
 from vllm_omni.diffusion.weight_management.components import ComponentDecl, TransientNeed, declare_components
-from vllm_omni.diffusion.weight_management.errors import ConstructionError, LifecycleError, StackUnavailableError
+from vllm_omni.diffusion.weight_management.errors import ConstructionError, LifecycleError
 from vllm_omni.diffusion.weight_management.interfaces import WeightStack
 from vllm_omni.diffusion.weight_management.loader import create_loader
 from vllm_omni.diffusion.weight_management.loader.catalog import ComponentFacts
@@ -213,7 +213,7 @@ def test_custom_loader_builds_real_structure_and_keeps_traps_until_close():
         assert catalog.entries["data"].tensors[0].kind == "data"
         with pytest.raises(ConstructionError, match="checkpoint read"):
             torch.load("must-not-be-opened.pt")
-        with pytest.raises(StackUnavailableError, match="preflight"):
+        with pytest.raises(ConstructionError, match="checkpoint read"):
             loader.preflight(catalog, None)
         assert context.memory_pools.events == []
     finally:

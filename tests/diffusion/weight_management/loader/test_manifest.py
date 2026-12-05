@@ -1,0 +1,77 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""Expected manifests preserve final catalog layout and deterministic identity."""
+
+from dataclasses import replace
+
+import pytest
+import torch
+from torch import nn
+
+from vllm_omni.diffusion.weight_management.components import ComponentDecl, declare_components
+from vllm_omni.diffusion.weight_management.errors import PreflightError
+from vllm_omni.diffusion.weight_management.loader import ExpectedManifest, ManifestEntry
+from vllm_omni.diffusion.weight_management.loader.catalog import build_catalog
+from vllm_omni.diffusion.weight_management.loader.manifest import expected_manifest
+
+pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
+
+
+def test_projection_covers_strided_storage_scalar_empty_and_aliases():
+    model = nn.Module()
+    model.part = nn.Module()
+    model.part.weight = nn.Parameter(torch.empty_strided((2, 3), (5, 1), device="meta"))
+    model.part.tied = model.part.weight
+    model.part.scalar = nn.Parameter(torch.empty((), device="meta", dtype=torch.float64))
+    model.part.empty = nn.Parameter(torch.empty((0, 3), device="meta"))
+    model.part.register_buffer("persistent", torch.ones(2, dtype=torch.int64))
+    model.part.register_buffer("dynamic", torch.empty(2, device="meta"), persistent=False)
+    declare_components(model, (ComponentDecl("dit", "dit", "part"),))
+    catalog = build_catalog(model)
+    manifest = expected_manifest(catalog)
+    entries = {entry.name: entry for entry in manifest.entries}
+    assert tuple(entries) == tuple(sorted(entries))
+    assert entries["part.weight"].nbytes == 8 * 4
+    assert entries["part.weight"].stride == (5, 1)
+    assert entries["part.weight"].aliases == ("part.tied",)
+    assert entries["part.scalar"].nbytes == 8
+    assert entries["part.empty"].nbytes == 0
+    assert entries["part.persistent"].kind == "buffer"
+    assert "part.dynamic" not in entries
+    assert manifest.component("dit") == manifest.entries
+    assert manifest.component("absent") == ()
+
+
+def test_manifest_digest_is_order_independent_and_selects_exact_names():
+    first = ManifestEntry("a", "dit", "parameter", (2,), torch.float32, (1,), 8, (), False)
+    second = replace(first, name="b", component="vae")
+    manifest = ExpectedManifest(1, (first, second))
+    assert manifest.digest() == ExpectedManifest(1, (second, first)).digest()
+    assert manifest.digest(("b", "a", "a")) == manifest.digest()
+    assert manifest.digest(("a",)) == ExpectedManifest(1, (first,)).digest()
+    assert manifest.digest(()) == ExpectedManifest(1, ()).digest()
+    with pytest.raises(PreflightError, match="unknown"):
+        manifest.digest(("missing",))
+    for field, value in {
+        "name": "changed",
+        "component": "vae",
+        "kind": "buffer",
+        "shape": (1, 2),
+        "dtype": torch.float16,
+        "stride": (2,),
+        "nbytes": 16,
+        "aliases": ("alias",),
+        "replaced_at_finalize": True,
+    }.items():
+        assert manifest.digest() != ExpectedManifest(1, (replace(first, **{field: value}), second)).digest()
+    assert manifest.digest() != replace(manifest, version=2).digest()
+
+
+def test_nonfinal_catalog_shapes_cannot_produce_allocation_manifest():
+    model = nn.Module()
+    model.part = nn.Linear(2, 2, device="meta")
+    declare_components(model, (ComponentDecl("dit", "dit", "part"),))
+    catalog = build_catalog(model)
+    catalog.entries["dit"].shapes_final = False
+    with pytest.raises(PreflightError, match="final tensor shapes"):
+        expected_manifest(catalog)
