@@ -34,6 +34,8 @@ def configuration(value: object) -> object:
         return {str(key): configuration(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
         return [configuration(item) for item in value]
+    if isinstance(value, (set, frozenset)):
+        return sorted((configuration(item) for item in value), key=lambda item: json.dumps(item, sort_keys=True))
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         return {field.name: configuration(getattr(value, field.name)) for field in dataclasses.fields(value)}
     if isinstance(value, torch.Tensor):
