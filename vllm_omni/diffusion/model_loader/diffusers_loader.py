@@ -836,6 +836,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                 dit_uses_allgather = dit_distributed_offload and resolved_offload.uses_allgather(DIT_COMPONENT)
                 tensor_parallel_size = int(self.parallel_config.tensor_parallel_size)
                 use_hsdp = bool(self.parallel_config.use_hsdp)
+                # Terminal OmniDiffusionConfig resolves these optional inputs before loading.
                 data_parallel_size = int(cast(int, self.parallel_config.data_parallel_size))
                 sequence_parallel_size = int(cast(int, self.parallel_config.sequence_parallel_size))
                 dlo_group_size = data_parallel_size if data_parallel_size > 1 else sequence_parallel_size
@@ -1731,7 +1732,8 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         return model
 
     @staticmethod
-    def _validate_pre_sharded_hsdp_bindings(load_plan: _PreShardedHSDPLoadPlan) -> None:
+    def _validate_pre_sharded_hsdp_bindings(load_plan: _PreShardedHSDPLoadPlan | HostWeightPlan) -> None:
+        """Reject transforms and files unsupported by the existing DCP consumer."""
         unsupported = [name for name, binding in load_plan.bindings.items() if binding.transform is not None]
         if unsupported:
             raise ValueError(
@@ -1949,29 +1951,36 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         discovered_modules: PipelineModules,
         hsdp_config: HSDPInferenceConfig,
         target_device: torch.device,
+        *,
+        checkpoint_plan: HostWeightPlan | None = None,
     ) -> _PreShardedHSDPLoadPlan:
+        """Prepare existing shard groups from legacy sources or a validated Reader plan."""
         outer_dit_names, outer_dits = discovered_modules.outermost_dits()
         if not outer_dits:
             raise ValueError("No DiT modules discovered for HSDP sharding")
 
-        sources = self._get_weight_sources(model)
-        plan_result = build_checkpoint_binding_plan(
-            model,
-            dit_modules=tuple(zip(outer_dit_names, outer_dits)),
-            sources=sources,
-            model_path=str(self.od_config.model) or None,
-            tensor_parallel_size=int(self.parallel_config.tensor_parallel_size),
-            online_quantization=False,
-        )
-        if plan_result.plan is None:
-            raise ValueError(f"Pre-sharded HSDP checkpoint loading is incompatible: {plan_result.fallback_reason}")
-        plan = plan_result.plan
-        unsupported_sources = [source.prefix for source in sources if source.prefix not in plan.planned_source_prefixes]
-        if unsupported_sources:
-            raise ValueError(
-                "Pre-sharded HSDP checkpoint loading requires dedicated DiT sources; "
-                f"unsupported source prefixes: {unsupported_sources}"
+        plan = checkpoint_plan
+        if plan is None:
+            sources = self._get_weight_sources(model)
+            plan_result = build_checkpoint_binding_plan(
+                model,
+                dit_modules=tuple(zip(outer_dit_names, outer_dits)),
+                sources=sources,
+                model_path=str(self.od_config.model) or None,
+                tensor_parallel_size=int(self.parallel_config.tensor_parallel_size),
+                online_quantization=False,
             )
+            if plan_result.plan is None:
+                raise ValueError(f"Pre-sharded HSDP checkpoint loading is incompatible: {plan_result.fallback_reason}")
+            plan = plan_result.plan
+            unsupported_sources = [
+                source.prefix for source in sources if source.prefix not in plan.planned_source_prefixes
+            ]
+            if unsupported_sources:
+                raise ValueError(
+                    "Pre-sharded HSDP checkpoint loading requires dedicated DiT sources; "
+                    f"unsupported source prefixes: {unsupported_sources}"
+                )
 
         roots: list[_HSDPLoadRoot] = []
         groups: list[_HSDPModuleLoadGroup] = []

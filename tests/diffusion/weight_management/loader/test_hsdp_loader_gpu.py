@@ -250,7 +250,7 @@ def worker(rank, root, strategy, quantized):
         destroy_distributed_environment()
 
 
-@pytest.mark.parametrize("strategy,quantized", [("full", False), ("full", True)])
+@pytest.mark.parametrize("strategy,quantized", [("full", False), ("full", True), ("pre_sharded", False)])
 def test_two_rank_native_hsdp_values_forward_and_sleep(tmp_path, strategy, quantized):
     """Prove real shards, forwards and CuMem-backed sleep on two allocated devices."""
     if not current_omni_platform.is_cuda() or current_omni_platform.get_device_count() < 2:

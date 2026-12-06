@@ -7,7 +7,7 @@ from __future__ import annotations
 import glob
 import json
 import os
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -438,8 +438,13 @@ def build_checkpoint_binding_plan(
     use_pipeline_key_remap: bool = True,
     has_distilled_lora: bool = False,
     encoder_modules: Sequence[tuple[str, nn.Module]] = (),
+    selected_sources: Mapping[str, tuple[str, str]] | None = None,
 ) -> HostWeightPlanResult:
-    """Build a complete binding plan for the pre-sharded HSDP consumer."""
+    """Build validated HSDP bindings, optionally from Reader-selected canonical metadata.
+
+    Selected metadata maps runtime names to raw keys/files. It retains Reader
+    filtering and source winners without rescanning their entire directories.
+    """
     if tensor_parallel_size != 1:
         return HostWeightPlanResult(None, f"TP={tensor_parallel_size} requires the ordinary loader")
     if online_quantization:
@@ -461,18 +466,33 @@ def build_checkpoint_binding_plan(
     component_modules = tuple(dit_modules) + tuple(encoder_modules)
 
     try:
-        component_remaps = _component_remaps(encoder_modules)
-        planned_source_prefixes = _planned_source_prefixes(sources, component_modules)
-        planned_sources = tuple(
-            source for source in sources if getattr(source, "prefix", "") in planned_source_prefixes
-        )
-        model_to_ckpt = _build_source_map(
-            sources=planned_sources,
-            model_path=model_path,
-            remap_fn=remap_fn,
-            component_remaps=component_remaps,
-        )
+        if selected_sources is None:
+            component_remaps = _component_remaps(encoder_modules)
+            planned_source_prefixes = _planned_source_prefixes(sources, component_modules)
+            planned_sources = tuple(
+                source for source in sources if getattr(source, "prefix", "") in planned_source_prefixes
+            )
+            model_to_ckpt = _build_source_map(
+                sources=planned_sources,
+                model_path=model_path,
+                remap_fn=remap_fn,
+                component_remaps=component_remaps,
+            )
+        else:
+            planned_source_prefixes = frozenset(f"{name}." for name, _ in component_modules)
+            model_to_ckpt = dict(selected_sources)
         required = _collect_required_component_tensors(component_modules)
+        if selected_sources is not None:
+            for dit_name, dit in component_modules:
+                for name, buffer in dit.named_buffers():
+                    full_name = f"{dit_name}.{name}"
+                    if full_name in model_to_ckpt:
+                        required.setdefault(full_name, buffer)
+            required = {
+                name: tensor
+                for name, tensor in required.items()
+                if name in model_to_ckpt or isinstance(tensor, nn.Parameter) or tensor.is_meta
+            }
         if not required:
             raise _PlanIncompatibleError("no component parameters or persistent buffers were discovered")
 

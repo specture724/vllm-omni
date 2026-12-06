@@ -574,7 +574,7 @@ class UnifiedOffloader:
                 )
                 + catalog.write_transient.adapter_delta_bytes,
             ),
-            all(entry.shapes_final for entry in catalog.entries.values()),
+            all(entry.shapes_final for entry in catalog.entries.values() if not entry.hsdp_managed),
         )
         registration = tuple(u.unit_id for u in units.values() if u.trigger is Trigger.RING)
         registration += tuple(u.unit_id for u in units.values() if u.kind is UnitKind.RESIDENT_LAYERS)

@@ -375,6 +375,23 @@ class NativeWriter:
                 if not isinstance(original, torch.Tensor):
                     raise WriteError("canonical destination is not a tensor", where=entry.name)
                 preserve_buffer = managed and not isinstance(original, nn.Parameter) and not original.is_meta
+                if managed and self.hsdp is not None and self.hsdp.presharded:
+                    slots = set()
+                    for name in (entry.name, *entry.aliases):
+                        owner, key = _parent(self.model, name)
+                        if _resolve(self.model, name) is not original:
+                            raise WriteError("declared HSDP alias no longer shares object identity", where=name)
+                        if (id(owner), key) not in slots:
+                            slots.add((id(owner), key))
+                            if isinstance(original, nn.Parameter):
+                                self._parameter_slots.append((owner, key, original))
+                            else:
+                                self._buffers.append((owner, key, original))
+                    if isinstance(original, nn.Parameter):
+                        self._parameters.append(
+                            (original, _parameter_like(original, torch.empty_like(original, device="meta")))
+                        )
+                    continue
                 if target is None:
                     target = (
                         original
@@ -418,6 +435,35 @@ class NativeWriter:
                 self.bindings[entry.name] = _Binding(entry, bound, host, _storage(bound), provenance)
                 if host and math.prod(entry.shape) == 0:
                     storage.note_written(entry.name)
+        self._verify_storage_ranges()
+
+    def _bind_hsdp_shards(self) -> None:
+        """Track physical DCP destinations while retaining actual logical module objects."""
+        assert self.model is not None and self.hsdp is not None
+        for entry in self.preflight.expected_manifest.entries:
+            if entry.component not in self.hsdp.components:
+                continue
+            tensor = _resolve(self.model, entry.name)
+            if not isinstance(tensor, torch.Tensor):
+                raise WriteError("HSDP destination is not a tensor", where=entry.name)
+            local = tensor.to_local() if isinstance(tensor, DTensor) else tensor
+            span = (
+                0
+                if 0 in local.shape
+                else 1 + sum((size - 1) * stride for size, stride in zip(local.shape, local.stride()))
+            )
+            physical = replace(
+                entry,
+                shape=tuple(local.shape),
+                dtype=local.dtype,
+                stride=tuple(local.stride()),
+                nbytes=span * local.element_size(),
+            )
+            binding = _Binding(physical, tensor, False, _storage(tensor), "self")
+            if entry.name in self.hsdp.initialized_buffers and entry.name not in self.hsdp.checkpoint_names:
+                binding.written = binding.elements
+                binding.regions = [(0, binding.elements)]
+            self.bindings[entry.name] = binding
         self._verify_storage_ranges()
 
     def _bind_quant_output(self, entry: ManifestEntry, transaction: LoadTransaction) -> None:
@@ -649,12 +695,19 @@ class NativeWriter:
             raise LifecycleError("native writer can write only once")
         self._storage = storage
         try:
+            if self.hsdp is not None and self.hsdp.presharded:
+                self.hsdp.check_sources()
             self._bind(transaction, storage)
+            if self.hsdp is not None and self.hsdp.presharded:
+                self.hsdp.materialize_presharded(self.model, self.preflight.reader_state)
+                self._bind_hsdp_shards()
             coverage = dict(self.bindings)
             tracker = self._tracker = _WriteCoverage(coverage, storage, sharded_names=self.preflight.sharded_names)
             self._wrap_quant_loaders(tracker, coverage)
             self._validate_quant_producers()
             with torch.no_grad(), tracker:
+                if self.hsdp is not None and self.hsdp.presharded:
+                    self.hsdp.read_presharded(self.model, self.preflight.reader_state)
                 for declaration in self.declarations.values():
                     streams = [
                         stream
@@ -664,6 +717,17 @@ class NativeWriter:
                     if not streams:
                         continue
                     binding = streams[0].binding
+                    if (
+                        self.hsdp is not None
+                        and self.hsdp.presharded
+                        and all(
+                            self.hsdp.owns_checkpoint(f"{binding}.{header.name}" if binding else header.name)
+                            for stream in streams
+                            for file in stream.files
+                            for header in file.tensors
+                        )
+                    ):
+                        continue
                     for stream in streams:
                         if isinstance(stream.source, BufferSource):
                             target = declaration.module.get_buffer(stream.source.buffer)
@@ -698,11 +762,23 @@ class NativeWriter:
                     if result is not None:
                         for _name in result:
                             pass
-                if any(stream.pipeline for stream in self.preflight.reader_state.streams):
+                if any(
+                    stream.pipeline
+                    and any(
+                        self.hsdp is None or not self.hsdp.owns_checkpoint(header.name)
+                        for file in stream.files
+                        for header in file.tensors
+                    )
+                    for stream in self.preflight.reader_state.streams
+                ):
                     load = getattr(self.model, "load_weights", None)
                     if not callable(load):
                         raise WriteError("native pipeline sources require pipeline.load_weights")
-                    result = load(self.preflight.reader_state.iter_tensors(pipeline=True))
+                    result = load(
+                        (name, tensor)
+                        for name, tensor in self.preflight.reader_state.iter_tensors(pipeline=True)
+                        if self.hsdp is None or not self.hsdp.owns_checkpoint(name)
+                    )
                     if result is not None:
                         for _name in result:
                             pass
@@ -717,6 +793,18 @@ class NativeWriter:
                 if preserved.written == 0:
                     preserved.written = preserved.elements
             tracker.verify(complete=False)
+            if self.hsdp is not None and self.hsdp.presharded:
+                missing_dcp = [
+                    name
+                    for name in self.hsdp.checkpoint_names
+                    if self.bindings[name].written != self.bindings[name].elements
+                ]
+                if missing_dcp:
+                    raise WriteError("incomplete DCP tensor writes: " + ", ".join(sorted(missing_dcp)))
+                self._refresh_hsdp()
+                for state in self.bindings.values():
+                    if state.entry.component in self.hsdp.components:
+                        state.written = state.elements
             initializers = self._initializers()
             missing = [
                 name
@@ -753,6 +841,12 @@ class NativeWriter:
         """Transform final values while keeping shared/meta targets free of payload reads."""
         reader = self.preflight.reader_state
         tensors = reader.iter_tensors(binding)
+        if self.hsdp is not None and self.hsdp.presharded:
+            tensors = (
+                (name, tensor)
+                for name, tensor in tensors
+                if not self.hsdp.owns_checkpoint(f"{binding}.{name}" if binding else name)
+            )
         if declaration.rules is None:
             yield from tensors
             return
@@ -932,7 +1026,18 @@ class NativeWriter:
                 else:
                     owner._buffers[key] = tensor
             binding.tensor = tensor
-            binding.entry = replace(entry, shape=tuple(tensor.shape), dtype=tensor.dtype, stride=tuple(tensor.stride()))
+            span = (
+                0
+                if 0 in tensor.shape
+                else 1 + sum((size - 1) * stride for size, stride in zip(tensor.shape, tensor.stride()))
+            )
+            binding.entry = replace(
+                entry,
+                shape=tuple(tensor.shape),
+                dtype=tensor.dtype,
+                stride=tuple(tensor.stride()),
+                nbytes=span * tensor.element_size(),
+            )
             binding.storage = _storage(tensor)
 
     def _refresh_replacements(self) -> None:

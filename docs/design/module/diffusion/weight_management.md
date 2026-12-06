@@ -557,6 +557,36 @@ local shard storage. No legacy post-load hooks or `to_empty` calls are added.
 writers, retained buffers, aliases, placement exclusions, and failure rollback.
 CPU checks do not establish two-GPU forwarding or native sleep-pool behavior.
 
+Known FP8 FSDP layout replacements are recorded from the authoritative method
+types and declared quant output layouts before planning. Final shape/stride
+changes therefore reach the normal commit verifier as declared replacements.
+HSDP finality does not affect HWM shape eligibility because HSDP owns those
+weights independently.
+
+Pre-sharded HSDP passes Reader-selected canonical names, raw keys and resolved
+files into the existing checkpoint binding planner. The planner retains its
+custom-loader policy and runtime shape/dtype checks. It preserves real buffers
+absent from the selected checkpoint and includes explicitly sourced data buffers.
+File filters, prefixes, aliases and later-source winners remain Reader-owned.
+Non-safetensors DCP sources, format adapters and unsupported transformations fail
+before allocation. Legacy source planning keeps its default behavior.
+
+The Loader reuses existing HSDP preparation, meta group/root sharding, and DCP
+rank-slice reading. A child-first, meta-only `Module._apply` materializer retains
+real constructor buffers and updates FSDP's internal local storage. Permanently
+replicated ignored parameters and local shards allocate inside `weights()`.
+Swap-on-conversion is restored on success and failure. DCP reads run synchronously
+in the trusted Reader scope under the same physical write tracker; missing or
+duplicate slices fail. Loader checks source stamps before materialization and
+DCP access, skips legacy meta/post-load hooks, and excludes DCP-owned names from
+native streams. P28 still rejects pre-sharded LoRA and quantization.
+
+`test_hsdp_finality.py` runs the actual layout helper and transaction commit with
+a CPU-only registered metadata driver. `test_hsdp_presharded.py` checks real DCP
+values and FSDP internal storage, initialized/source-backed buffers, exact write
+coverage, source immutability and P28 rejection. These metadata tests do not
+establish FP8 kernel execution or two-GPU pre-sharded performance.
+
 `loader/test_writer.py` uses generated safetensors, real host views sharing a
 storage arena, and actual native-style packed loaders to verify values,
 intermediate dtype rounding, subclass/alias preservation, missing fused bytes,

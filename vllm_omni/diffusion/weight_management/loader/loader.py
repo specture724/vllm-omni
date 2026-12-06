@@ -274,6 +274,7 @@ class UnifiedLoader:
                 set_default_torch_dtype(getattr(self.ctx.od_config, "dtype", torch.get_default_dtype())),
             ):
                 model = self._construct()
+            self._hsdp = HSDPPlan(model, self.ctx)
             from vllm_omni.platforms import current_omni_platform
 
             current_omni_platform.empty_cache()
@@ -311,8 +312,8 @@ class UnifiedLoader:
             )
             self._finalization = FinalizationPlan(model, self.ctx)
             self._finalization.record(catalog)
-            self._hsdp = HSDPPlan(model, self.ctx)
-            self._hsdp.record(model, catalog)
+            assert self._hsdp is not None
+            self._hsdp.record(model, catalog, quantization)
             if self._registry_settings_pending:
                 from vllm_omni.diffusion.registry import _configure_model
 
@@ -376,6 +377,8 @@ class UnifiedLoader:
                 ),
                 bounded=bool(plan is not None and plan.units),
             )
+            assert self._hsdp is not None
+            self._hsdp.prepare_sources(model, reader)
             from vllm_omni.diffusion.weight_management.loader.manifest import metadata_digest
 
             identities = {
@@ -461,6 +464,8 @@ class UnifiedLoader:
                 self.context.close()
             self._quantization = None
             self._adapters = None
+            self._hsdp = None
+            self._finalization = None
             if self._overlay is not None:
                 self._overlay.restore_wrappers()
             self._overlay = None
