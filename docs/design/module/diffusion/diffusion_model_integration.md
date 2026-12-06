@@ -162,15 +162,22 @@ gate/up keys therefore complete one layer before another layer allocates
 preweights. The cache contains descriptors, not checkpoint payloads. Legacy
 encoder consumption order remains unchanged.
 
-With unified text-encoder TP1, every DiT rank constructs the full encoder
-metadata and declares its native source with singleton weight coordinate zero.
-Component declarations use the constructed encoder's weight group. The pipeline
-retains its original execution group and rank gate, so only rank zero encodes
-and broadcasts. Equivalent SP ranks can therefore plan identical host layouts
-and source identities for cooperative loading. Legacy construction keeps its
-parameter-free stubs outside the execution group. Text-encoder TP greater than
-one retains its original sharded profile and requires separate shared-loading
-integration.
+Unified native H3 Video constructs and invokes the native encoder on every
+rank using the generic tiled text-encoder TP groups. Source declarations retain
+the actual encoder shard coordinates. Rank zero alone tokenizes and processes
+media; real token and vision tensors reach every participant before the generic
+prompt-cache wrapper. Tensor-bearing input records coherently bypass that cache
+on every rank, including repeated text-only passes. Rank zero remains the
+conditioning output producer. External conditioning skips encoder work together.
+Legacy and H3-Image retain their first-group-only construction and execution.
+AllGather still rejects singleton identity groups and inconsistent estimated
+shard layouts; this integration introduces no topology exceptions.
+
+Unified disables the platform-inferred AdaLN host-staging default. Explicit
+unified policy owns placement, while explicit legacy AdaLN staging is rejected.
+The upscaler wrapper also leaves placement to the Offloader in unified mode.
+Its optional checkpoint remains rejected until a metadata-only constructor and
+native source/writer are declared; the legacy eager state reader remains intact.
 
 Native H3 Video and H3-Image accept the strict boolean
 `additional_config.text_encoder_cudnn_sdp`, which defaults to `true`.
@@ -229,7 +236,11 @@ The CPU fixture tests in
 `tests/diffusion/models/minimax_h3/test_minimax_h3_unified.py` accept an explicit
 metadata/source snapshot through `MINIMAX_H3_NATIVE_FIXTURE` and generate small
 native safetensors locally; they do not download model payloads or establish
-full-model GPU offload parity.
+full-model GPU offload parity. The small native encoder cases in
+`test_minimax_h3_encoder_participation.py` use real Gloo groups and ordered
+AllGather transactions to check loaded bytes, outputs, repeated text/vision
+passes, cache bypass, and sleep/wake. CPU stream substitutes do not establish
+CUDA ordering, native checkpoint parity, or performance.
 
 ## HunyuanImage3 AR KV token identity
 

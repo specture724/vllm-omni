@@ -328,11 +328,8 @@ def test_encoder_weight_structure_preserves_execution_ownership(
         Mock(return_value=SimpleNamespace(image_processor=SimpleNamespace(merge_size=1))),
     )
 
-    def broadcast_error(error):
-        if error is not None:
-            raise error
-
-    monkeypatch.setattr(h3, "_broadcast_rank0_exception", broadcast_error)
+    monkeypatch.setattr(h3, "_broadcast_rank0_result", lambda result, error: result)
+    monkeypatch.setattr(h3, "_publish_any_rank_exception", lambda error: None)
     monkeypatch.setattr(h3, "_broadcast_tensor", lambda value, **k: value)
     ids, tags = torch.tensor([1]), torch.tensor([0])
     monkeypatch.setattr(h3, "build_minimax_h3_presentation", lambda *a, **k: (ids, tags))
@@ -352,10 +349,15 @@ def test_encoder_weight_structure_preserves_execution_ownership(
     try:
         for rank in (0, 1) if tp_size == 1 else (0, 1, 2):
             monkeypatch.setattr(h3, "_dit_rank_world", lambda: (None, rank, 4))
+            monkeypatch.setattr(h3, "_dit_cpu_rank_world", lambda: (None, rank, 4))
             execution_group = h3._SingleRankEncoderGroup(rank)
             if tp_size > 1:
                 execution_group = SimpleNamespace(world_size=tp_size, rank_in_group=rank if rank < tp_size else -1)
             monkeypatch.setattr(h3.MiniMaxH3Pipeline, "_build_text_encoder_group", lambda *a: execution_group)
+            if stack == "unified":
+                execution_group = SimpleNamespace(world_size=tp_size, rank_in_group=rank % tp_size)
+                monkeypatch.setattr(h3.dist, "is_initialized", lambda: True)
+                monkeypatch.setattr(h3, "get_text_encoder_tp_group", lambda *args: execution_group)
             with StructureContext() if stack == "unified" else nullcontext() as context:
                 if expected_cudnn_sdp is None:
                     with pytest.raises(ValueError, match="text_encoder_cudnn_sdp must be a bool"):
@@ -364,7 +366,7 @@ def test_encoder_weight_structure_preserves_execution_ownership(
                 pipeline = h3.MiniMaxH3Pipeline(od_config=config)
                 assert pipeline.text_encoder.cudnn_sdp is expected_cudnn_sdp
                 assert pipeline.text_encoder_group is execution_group
-                assert pipeline.text_encoder.is_loaded == ((stack == "unified" and tp_size == 1) or rank < tp_size)
+                assert pipeline.text_encoder.is_loaded == (stack == "unified" or rank < tp_size)
                 assert (
                     any(s.prefix == "text_encoder." for s in pipeline.weights_sources)
                     == pipeline.text_encoder.is_loaded
@@ -383,7 +385,7 @@ def test_encoder_weight_structure_preserves_execution_ownership(
                     video_timestamps=[],
                 )
                 pipeline.encode_prompt(prepared if rank == 0 else None)
-                assert encode.call_count == int(rank < tp_size)
+                assert encode.call_count == int(stack == "unified" or rank < tp_size)
                 if context is None:
                     continue
                 modules = _modules(pipeline)
@@ -395,7 +397,7 @@ def test_encoder_weight_structure_preserves_execution_ownership(
                     context.check_violations()
                     continue
                 group = catalog.entries["text_encoder"].decl.shard_group
-                assert (group.size, group.rank) == (tp_size, 0 if tp_size == 1 else rank)
+                assert (group.size, group.rank) == (tp_size, rank % tp_size)
                 manifest = expected_manifest(catalog)
                 ctx = replace(make_startup_context(), od_config=config)
                 reader = NativeReader(ctx, context.trap)
@@ -409,6 +411,15 @@ def test_encoder_weight_structure_preserves_execution_ownership(
                 reader.close()
         if stack == "unified" and tp_size == 1:
             assert signatures[0] == signatures[1]
+            monkeypatch.setattr(
+                h3, "get_text_encoder_tp_group", Mock(side_effect=AssertionError("absent encoder group"))
+            )
+            without_encoder = replace(config, model_loaded={"text_encoder": False})
+            with StructureContext() as absent_context:
+                pipeline = h3.MiniMaxH3Pipeline(od_config=without_encoder)
+                assert pipeline.text_encoder is None and pipeline.text_encoder_group is None
+                assert not any(source.prefix == "text_encoder." for source in pipeline.weights_sources)
+                absent_context.check_violations()
     finally:
         clear_process_weight_stack(owner=owner)
 

@@ -1139,8 +1139,8 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
 
     ``encoder_group`` is a ``GroupCoordinator`` over the encoder tensor-parallel
     ranks. Legacy ranks outside that group construct a parameter-free stub.
-    Unified TP1 constructs replicated weight structure on every DiT rank;
-    the pipeline's execution group still controls which ranks encode.
+    Unified constructs and runs every actual tiled encoder TP replica; weight
+    assembly uses each replica's real shard coordinates.
     """
 
     quant_config: QuantizationConfig | None = None

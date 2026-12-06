@@ -43,7 +43,7 @@ from vllm_omni.diffusion.cache.prompt_embed_cache import PromptEmbedCache
 from vllm_omni.diffusion.cache.teacache.hook import TeaCacheHook
 from vllm_omni.diffusion.cancellation import check_request_cancellation
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
-from vllm_omni.diffusion.distributed.parallel_state import get_world_group, init_world_group
+from vllm_omni.diffusion.distributed.parallel_state import get_text_encoder_tp_group, get_world_group, init_world_group
 from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.forward_context import (
     DenoiseProgressMixin,
@@ -1621,18 +1621,18 @@ class MiniMaxH3Pipeline(
                     f"got {text_encoder_tp_size}"
                 )
             self.text_encoder_tp_size = text_encoder_tp_size
-            self.text_encoder_group = self._build_text_encoder_group(text_encoder_tp_size)
-            replicate_encoder_weights = self._unified_weights and text_encoder_tp_size == 1
-            load_encoder_weights = rank < text_encoder_tp_size or replicate_encoder_weights
-            encoder_weight_group = (
-                _SingleRankEncoderGroup(rank=0) if replicate_encoder_weights else self.text_encoder_group
+            self.text_encoder_group = (
+                get_text_encoder_tp_group(text_encoder_tp_size)
+                if self._unified_weights and dist.is_initialized()
+                else self._build_text_encoder_group(text_encoder_tp_size)
             )
+            load_encoder_weights = self._unified_weights or rank < text_encoder_tp_size
             with torch.device("meta") if file_backed else nullcontext():
                 self.text_encoder = MiniMaxH3Qwen3VLEncoder(
                     os.path.join(encoder_model_path, "text_encoder"),
                     device=self.device,
                     load_model=load_encoder_weights,
-                    encoder_group=encoder_weight_group,
+                    encoder_group=self.text_encoder_group,
                     quant_config=self._record_component_quantization(
                         "text_encoder", _resolve_minimax_h3_text_encoder_quant_config(od_config.quantization_config)
                     ),
@@ -2177,10 +2177,12 @@ class MiniMaxH3Pipeline(
         ids: torch.Tensor | None,
         vision_kwargs: dict[str, torch.Tensor],
     ) -> torch.Tensor:
-        """Fan out encode inputs from encoder rank 0 to the encoder TP ranks.
+        """Fan inputs to every unified rank or the legacy encoder TP group.
 
-        Mutates ``vision_kwargs`` in place so every encoder rank ends up with
-        the same vision tensors, and returns the broadcast ``input_ids``.
+        Rank zero supplies ``ids`` and optional image/video tensors in
+        ``vision_kwargs``. Update that mapping in place on every participant
+        and return the shared IDs. A missing rank-zero ID tensor raises
+        ``ValueError`` through the selected broadcast helper.
         """
         keys = ("pixel_values", "image_grid_thw", "pixel_values_videos", "video_grid_thw")
         key_dtypes = {
@@ -2191,6 +2193,18 @@ class MiniMaxH3Pipeline(
         }
         group = self.text_encoder_group
         device = self.device
+        if getattr(self, "_unified_weights", False):
+            _, rank, _ = _dit_rank_world()
+            mask = _broadcast_tensor(
+                torch.tensor([key in vision_kwargs for key in keys], dtype=torch.long) if rank == 0 else None,
+                dtype=torch.long,
+                device=device,
+            )
+            ids = _broadcast_tensor(ids, dtype=torch.long, device=device)
+            for index, key in enumerate(keys):
+                if mask[index].item():
+                    vision_kwargs[key] = _broadcast_tensor(vision_kwargs.get(key), dtype=key_dtypes[key], device=device)
+            return ids
         if group.world_size == 1:
             if ids is None:
                 raise ValueError("encoder rank 0 must produce input ids")
@@ -3502,6 +3516,7 @@ class MiniMaxH3Pipeline(
 
     def encode_prompt(self, prepared: PreparedEncoderInputs | None) -> tuple[torch.Tensor, torch.Tensor]:
         _, rank, _ = _dit_cpu_rank_world()
+        unified = getattr(self, "_unified_weights", False)
         cache = self._prompt_embed_cache
         if cache is not None and not cache.enabled:
             cache = None
@@ -3515,7 +3530,7 @@ class MiniMaxH3Pipeline(
                 if prepared is None:
                     raise ValueError("rank 0 must prepare MiniMax H3 text inputs")
                 if cache is not None:
-                    if self._text_encoder_uses_distributed_layerwise_offload():
+                    if unified or self._text_encoder_uses_distributed_layerwise_offload():
                         cache.record_bypass()
                     else:
                         cache_key = self._prompt_embed_cache_key(prepared)
@@ -3554,7 +3569,7 @@ class MiniMaxH3Pipeline(
         hit = _broadcast_rank0_result(cached is not None, error)
         if not hit:
             encode_error = None
-            if rank < self.text_encoder_tp_size:
+            if unified or rank < self.text_encoder_tp_size:
                 # The encoder inputs and the encoder forward are rank-local work
                 # that the other DiT ranks wait for through the broadcasts below.
                 # An operator failure here (an Ascend tiling error, an OOM, a
@@ -3591,7 +3606,7 @@ class MiniMaxH3Pipeline(
             # the encoder: it is a collective, and the ranks that skipped the
             # encoder are exactly the ones that would otherwise wait in the
             # broadcast below for a rank that failed.
-            if self.text_encoder_tp_size > 1:
+            if unified or self.text_encoder_tp_size > 1:
                 # More than one rank runs the encoder, so the failure can come
                 # from any of them and the rank-0-only broadcast would drop the
                 # failure of a non-zero encoder rank.

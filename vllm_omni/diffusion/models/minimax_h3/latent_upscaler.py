@@ -33,6 +33,8 @@ import torch.nn.functional as F
 from safetensors import safe_open
 from vllm.logger import init_logger
 
+from .unified_build import using_unified_weights
+
 logger = init_logger(__name__)
 
 # H3's video VAE downsamples 16x spatially, so one latent cell is a 16px tile.
@@ -307,7 +309,9 @@ class MiniMaxH3LatentUpscaler(nn.Module):
         chunk_overlap: int | None = None,
         resident: bool = False,
     ) -> None:
+        """Validate normalization and leave unified placement to the Offloader."""
         super().__init__()
+        self._unified_weights = using_unified_weights()
         if chunk_frames < 0:
             raise MiniMaxH3LatentUpscalerError(f"latent upscale chunk_frames must be >= 0, got {chunk_frames}")
         # Plain tuples rather than buffers: this module manages its own device
@@ -326,7 +330,8 @@ class MiniMaxH3LatentUpscaler(nn.Module):
         self.chunk_frames = chunk_frames
         self.chunk_overlap = resizer.temporal_kernel if chunk_overlap is None else chunk_overlap
         self.resident = resident
-        self.resizer.to(device if resident else torch.device("cpu"))
+        if not self._unified_weights:
+            self.resizer.to(device if resident else torch.device("cpu"))
 
     def load_to_device(self) -> None:
         self.resizer.to(self.device)
@@ -351,11 +356,11 @@ class MiniMaxH3LatentUpscaler(nn.Module):
         work = latent.to(device=self.device, dtype=self.dtype)
         mean, std = self._norm_tensors(work.device, work.dtype)
         try:
-            if not self.resident:
+            if not self._unified_weights and not self.resident:
                 self.resizer.to(self.device)
             upscaled = self._run((work - mean) / std, target.scale, size) * std + mean
         finally:
-            if not self.resident:
+            if not self._unified_weights and not self.resident:
                 self.resizer.to(torch.device("cpu"))
         return upscaled.to(dtype=source_dtype)
 

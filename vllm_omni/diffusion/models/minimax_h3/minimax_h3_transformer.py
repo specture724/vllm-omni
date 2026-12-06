@@ -62,6 +62,7 @@ from .minimax_h3_blocks import (
     _ring_sequence_parallel_is_active,
 )
 from .reference_isolation import reference_isolation_enabled
+from .unified_build import using_unified_weights
 from .vdnh3 import VDNConfig
 
 if TYPE_CHECKING:
@@ -909,6 +910,7 @@ class MiniMaxH3DiTModel(nn.Module):
         diffusers_weights: bool | None = None,
         attention_cls: type[MiniMaxH3Attention] = MiniMaxH3Attention,
     ) -> None:
+        """Build native DiT metadata with explicit unified AdaLN placement."""
         super().__init__()
         tf_config = od_config.tf_model_config
         config_mapping = tf_config.to_dict() if hasattr(tf_config, "to_dict") else dict(tf_config)
@@ -955,7 +957,8 @@ class MiniMaxH3DiTModel(nn.Module):
         # Other pipelines/platforms keep resident weights unless opted in.
         # Use the worker's current device, not logical device zero.
         default_offload_adaln = (
-            cache_active
+            not using_unified_weights()
+            and cache_active
             and quant_config is None
             and not conflicting_offload
             and (
