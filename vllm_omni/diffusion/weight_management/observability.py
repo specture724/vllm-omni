@@ -29,6 +29,7 @@ _slots: dict[str, int] = {}
 
 
 def _reset_after_fork() -> None:
+    """Reset locks and allocation credits inherited by a forked child."""
     global _pid, _lock, _host, _registered, _staging, _slots
     _pid = os.getpid()
     _lock = Lock()
@@ -42,16 +43,26 @@ if hasattr(os, "register_at_fork"):
 
 
 class HostMappingIdentity(Protocol):
+    """Address identity used to remove a tracked host mapping."""
+
     @property
-    def address(self) -> int: ...
+    def address(self) -> int:
+        """Return the mapping's starting virtual address."""
+        ...
 
 
 class HostMappingRecord(HostMappingIdentity, Protocol):
-    @property
-    def length(self) -> int: ...
+    """Host mapping extent and backing kind used for memory reporting."""
 
     @property
-    def kind(self) -> str: ...
+    def length(self) -> int:
+        """Return the mapped extent in bytes."""
+        ...
+
+    @property
+    def kind(self) -> str:
+        """Return the backing kind used to group host-memory credits."""
+        ...
 
 
 def bind_context(stage_id: int, rank: int, world_size: int) -> None:
@@ -62,6 +73,7 @@ def bind_context(stage_id: int, rank: int, world_size: int) -> None:
 
 
 def _value(value: object) -> str:
+    """Serialize a field as one unambiguous token in a structured event."""
     if isinstance(value, (tuple, list)):
         value = ",".join(str(item) for item in value)
     if isinstance(value, str):
@@ -83,6 +95,7 @@ def format_event(event: str, **fields: object) -> str:
 
 
 def log_event(logger: logging.Logger, event: str, *, level: int = logging.INFO, **fields: object) -> None:
+    """Emit one weight-stack event through the shared structured formatter."""
     logger.log(level, "%s", format_event(event, **fields))
 
 
@@ -95,6 +108,7 @@ def record_host_mapping(mapping: HostMappingRecord) -> None:
 
 
 def forget_host_mapping(mapping: HostMappingIdentity) -> None:
+    """Remove the mapping's credit when its address is no longer owned."""
     with _lock:
         _host.pop(mapping.address, None)
 
@@ -111,6 +125,8 @@ def record_device_resources(*, registered: int = 0, staging: int = 0, slots: Map
 
 @dataclass(frozen=True)
 class WeightStackMemoryReport:
+    """Per-rank memory observations and weight-storage credits."""
+
     rank: int
     boot_id: str
     machine: str
@@ -121,6 +137,7 @@ class WeightStackMemoryReport:
     device_slot_bytes: Mapping[str, int]
 
     def to_dict(self) -> dict[str, object]:
+        """Return the report's fields for RPC transport and aggregation."""
         return asdict(self)
 
 
@@ -177,6 +194,7 @@ class MemoryReportCollector:
     """Throttle worker RPCs and publish only changed snapshots."""
 
     def __init__(self) -> None:
+        """Start with no cached report or pending collection."""
         self._next_collection = float("-inf")
         self._previous: list[dict[str, object]] | None = None
         self._warned = False
@@ -184,6 +202,7 @@ class MemoryReportCollector:
 
     @property
     def due(self) -> bool:
+        """Return whether another RPC may start after the collection cooldown."""
         return not self._collecting and time.monotonic() >= self._next_collection
 
     async def collect(
@@ -192,6 +211,7 @@ class MemoryReportCollector:
         executor: Executor | None,
         logger: logging.Logger,
     ) -> list[dict[str, object]] | None:
+        """Return changed reports at most every 30s; drain in-flight RPCs on cancellation."""
         import asyncio
 
         now = time.monotonic()

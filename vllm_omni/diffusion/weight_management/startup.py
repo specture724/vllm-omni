@@ -91,6 +91,7 @@ def require_healthy_weight_process() -> None:
 
 
 def parse_weight_stack(value: object) -> WeightStack:
+    """Validate the implementation selector, retaining legacy as the default."""
     if value is None:
         return WeightStack.LEGACY
     if isinstance(value, str):
@@ -105,6 +106,7 @@ def parse_weight_stack(value: object) -> WeightStack:
 
 
 def is_unified(config: object) -> bool:
+    """Check whether a config explicitly selects the unified implementation."""
     value = getattr(config, "weight_backend", None)
     return isinstance(value, str) and parse_weight_stack(value) is WeightStack.UNIFIED
 
@@ -136,6 +138,7 @@ _process_lock = Lock()
 
 
 def _prune_dead_owners() -> None:
+    """Discard selectors belonging to owners that have been collected."""
     for owner_id in [k for k, (ref, _, _) in _process_owners.items() if ref is not None and ref() is None]:
         _process_owners.pop(owner_id, None)
 
@@ -165,11 +168,13 @@ def set_process_weight_stack(value: WeightStack, *, owner: object) -> bool:
 
 
 def clear_process_weight_stack(*, owner: object) -> None:
+    """Remove the process selector registered by this owner."""
     with _process_lock:
         _process_owners.pop(id(owner), None)
 
 
 def process_weight_stack() -> WeightStack:
+    """Return the live process selector, defaulting to legacy without owners."""
     with _process_lock:
         _prune_dead_owners()
         return next((value for _, _, value in _process_owners.values()), WeightStack.LEGACY)
@@ -190,6 +195,8 @@ class ResourceKind(enum.IntEnum):
 
 @dataclass
 class _LedgerEntry:
+    """One retained resource and its kind-specific close callback."""
+
     handle: object
     kind: ResourceKind
     close: Callable[[], None]
@@ -214,6 +221,7 @@ class ResourceLedger:
     """
 
     def __init__(self) -> None:
+        """Create a mutable ledger that has not transferred ownership."""
         self._entries: list[_LedgerEntry] = []
         self._closed = False
         self._transferred = False
@@ -314,6 +322,7 @@ class ResourceLedger:
         ) from first_error
 
     def _check_mutable(self, action: str) -> None:
+        """Reject mutations after resource ownership closes or transfers."""
         if self._closed:
             raise LifecycleError(
                 f"cannot {action} resources after the ledger is closed",
@@ -362,6 +371,7 @@ class FaultPlan:
     """Test-only fault injection table parsed from ``VLLM_OMNI_WEIGHT_STACK_FAULTS``."""
 
     def __init__(self, entries: Mapping[str, tuple[tuple[int | None, str], ...]]) -> None:
+        """Snapshot validated fault rules by startup phase."""
         self._entries = {point: tuple(rules) for point, rules in entries.items()}
 
     @classmethod
@@ -392,6 +402,7 @@ class FaultPlan:
 
     @classmethod
     def from_environ(cls, env: Mapping[str, str] | None = None) -> FaultPlan | None:
+        """Parse the optional fault plan from the selected environment."""
         raw = (os.environ if env is None else env).get(FAULT_ENV_VAR)
         if raw is None:
             return None
@@ -399,6 +410,7 @@ class FaultPlan:
         return cls.parse(raw)
 
     def hit(self, point: str, rank: int = 0) -> None:
+        """Raise or hang when the current rank matches an injected fault rule."""
         for target_rank, action in self._entries.get(point, ()):
             if target_rank is None or target_rank == rank:
                 if action == "hang":
@@ -409,7 +421,9 @@ class FaultPlan:
 class StackFactory(Protocol):
     """Creates Loader, HostWeightManager, and Offloader for one unified startup."""
 
-    def create(self, ctx: StartupContext) -> tuple[Loader, HostWeightManager, Offloader]: ...
+    def create(self, ctx: StartupContext) -> tuple[Loader, HostWeightManager, Offloader]:
+        """Construct the Loader, host manager and Offloader for one startup."""
+        ...
 
 
 class EntryPointFactory:
@@ -420,6 +434,7 @@ class EntryPointFactory:
     OFFLOADER = "vllm_omni.diffusion.weight_management.offload:create_offloader"
 
     def create(self, ctx: StartupContext) -> tuple[Loader, HostWeightManager, Offloader]:
+        """Resolve every required implementation before constructing the stack."""
         specs = (self.LOADER, self.HOST, self.OFFLOADER)
         resolved: list[Callable[[StartupContext], Any]] = []
         missing: list[str] = []
@@ -665,17 +680,8 @@ class _Startup:
             raise cancellation
 
     def construct_modules(self) -> None:
-        """Load the concrete stack only after selecting the unified backend."""
-        try:
-            create_loader = import_module(".loader", __package__).create_loader
-            create_host_weight_manager = import_module(".host", __package__).create_host_weight_manager
-            create_offloader = import_module(".offload", __package__).create_offloader
-        except (ImportError, AttributeError) as exc:
-            raise StackUnavailableError(str(exc), fix="use --weight-backend legacy") from exc
-
-        self.loader = create_loader(self.ctx)
-        self.hwm = create_host_weight_manager(self.ctx)
-        self.offloader = create_offloader(self.ctx)
+        """Construct all three stack implementations through the configured factory."""
+        self.loader, self.hwm, self.offloader = self.factory.create(self.ctx)
 
     def build_structure(self) -> None:
         """Build a complete model catalog before planning any storage."""
@@ -684,6 +690,7 @@ class _Startup:
         self.enter(LoadState.STRUCTURE_READY)
 
     def confirm_topology(self) -> None:
+        """Confirm replica topology and choose one shared startup identity."""
         from vllm_omni.diffusion.weight_management.group import Point0Payload, assemble_topology
 
         gathered = self.round(
@@ -701,6 +708,7 @@ class _Startup:
             raise _attach_context(exc, self.ctx) from exc.__cause__
 
     def plan(self) -> None:
+        """Resolve offload placement from the complete catalog and confirmed topology."""
         assert self.offloader is not None and self.topology is not None
         self.plan_ = self.offloader.plan(self.catalog, self.topology, self.ctx.policy)
         self.enter(LoadState.PLANNED)
@@ -766,6 +774,7 @@ class _Startup:
         self.local("admit", lambda: self._admit(records))
 
     def _bind_and_elect(self, groups: Any, all_fps: tuple[RankFingerprints, ...]) -> None:
+        """Bind confirmed groups and elect producers for the finalized sharing plan."""
         assert self.hwm is not None and self.topology is not None
         self.layout.bind_groups(groups)
         self.plan_.bind_groups(groups)
@@ -774,6 +783,7 @@ class _Startup:
         self.owner = self.election
 
     def _admit(self, records: tuple[Any, ...]) -> None:
+        """Admit the confirmed host layout before allocating its storage."""
         from vllm_omni.diffusion.weight_management.interfaces import Elections
 
         assert self.hwm is not None and self.topology is not None
@@ -782,30 +792,36 @@ class _Startup:
         self.enter(LoadState.ADMITTED)
 
     def allocate(self) -> None:
+        """Allocate admitted host storage and make it the current cleanup owner."""
         assert self.hwm is not None and self.elections is not None
         self.storage = self.hwm.allocate(self.layout, self.share_plan, self.elections)
         self.owner = self.storage
 
     def prepare(self) -> None:
+        """Prepare device materialization and transfer cleanup ownership to it."""
         assert self.offloader is not None and self.model is not None and self.storage is not None
         self.transaction = self.offloader.prepare_materialization(self.model, self.plan_, self.storage)
         self.owner = self.transaction
 
     def confirm_ready(self) -> None:
+        """Confirm that every rank is ready before connecting any writer."""
         self.round("point2_ready")
         self.enter(LoadState.TRANSACTION_READY)
 
     def connect_writer(self) -> None:
+        """Connect the admitted storage to its local writing endpoint."""
         assert self.storage is not None
         self.storage.connect_writer()
 
     def write(self) -> None:
+        """Write model weights through the connected storage and transaction."""
         assert self.loader is not None and self.model is not None
         assert self.storage is not None and self.transaction is not None
         self.loader.write(self.model, self.storage, self.transaction)
         self.enter(LoadState.WEIGHTS_READY)
 
     def finalize(self) -> None:
+        """Finalize the manifest and close the Loader before commit."""
         assert self.loader is not None and self.model is not None and self.storage is not None
         self.final_manifest = self.loader.finalize(self.model, self.storage)
         loader = self.loader
@@ -814,12 +830,14 @@ class _Startup:
         self.enter(LoadState.FINALIZED)
 
     def commit(self) -> None:
+        """Commit materialization and transfer resource ownership to the runtime."""
         assert self.transaction is not None
         self.runtime = self.transaction.commit(self.final_manifest)
         self.owner = self.runtime
         self.enter(LoadState.COMMITTED)
 
     def confirm_commit(self) -> None:
+        """Confirm that every rank committed or exchange its retained error."""
         self.round("point3_commit")
 
     def compile_setup(self) -> None:

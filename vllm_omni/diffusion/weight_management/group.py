@@ -62,6 +62,7 @@ class RoundMessage:
         pending: WeightStackError | None,
         payload: object | None,
     ) -> RoundMessage:
+        """Encode a pending failure without advertising a successful payload."""
         if pending is not None:
             return cls(point=point, rank=rank, ok=False, error=pending.summary(), payload=None)
         return cls(point=point, rank=rank, ok=True, error=None, payload=payload)
@@ -97,6 +98,7 @@ class GroupConfirmation:
         cpu_group: ProcessGroup | None = None,
         timeout_seconds: float | None = None,
     ) -> None:
+        """Bind replica Gloo coordinates and a positive confirmation timeout."""
         seconds = DEFAULT_CONFIRMATION_TIMEOUT_SECONDS if timeout_seconds is None else float(timeout_seconds)
         if seconds <= 0:
             raise ConfigError(f"dist_timeout must be positive, got {timeout_seconds!r}")
@@ -110,6 +112,7 @@ class GroupConfirmation:
 
     @classmethod
     def from_config(cls, config: object) -> GroupConfirmation:
+        """Resolve the replica Gloo group and configured timeout."""
         timeout = getattr(config, "dist_timeout", None)
         if not dist.is_initialized():
             return cls(world_size=1, timeout_seconds=timeout)
@@ -146,6 +149,7 @@ class GroupConfirmation:
         confirmed = False
 
         def _run() -> None:
+            """Run both collectives and retain failures for the calling thread."""
             nonlocal confirmed
             try:
                 dist.monitored_barrier(group=self.cpu_group, timeout=self.timeout, wait_all_ranks=True)
@@ -224,9 +228,11 @@ def read_rank_coordinates() -> RankCoordinates:
     from vllm_omni.diffusion.distributed import parallel_state as diff_ps
 
     def _coord(group: object) -> ParallelCoordinate:
+        """Read the size and local rank of one initialized parallel group."""
         return ParallelCoordinate(size=group.world_size, rank=group.rank_in_group)  # type: ignore[attr-defined]
 
     def _opt(getter: Callable[[], object]) -> ParallelCoordinate | None:
+        """Return no coordinate when an optional parallel group is uninitialized."""
         try:
             return _coord(getter())
         except AssertionError:
@@ -302,6 +308,7 @@ def check_unmatched_policy_keys(
 
 
 def _plan_groups(fingerprints: Sequence[RankFingerprints]) -> list[tuple[str, tuple[int, ...]]]:
+    """Group matching component identities in deterministic collective order."""
     groups: list[tuple[str, tuple[int, ...]]] = []
     components = sorted({name for fp in fingerprints for name in fp.collective})
     for comp in components:
