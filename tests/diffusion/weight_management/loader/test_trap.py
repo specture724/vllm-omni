@@ -334,7 +334,8 @@ def test_late_bound_factory_aliases_restore_original_function(tmp_path, monkeypa
     (tmp_path / "late_factory.py").write_text(
         "from transformers import BertModel, PreTrainedModel\n"
         "reader = BertModel.from_pretrained\n"
-        "class LateModel(PreTrainedModel):\n"
+        "class FactoryMeta(type): pass\n"
+        "class LateModel(PreTrainedModel, metaclass=FactoryMeta):\n"
         "    @classmethod\n"
         "    def from_pretrained(cls, *args, **kwargs):\n"
         "        return cls.__name__\n"
@@ -487,4 +488,32 @@ def test_close_continues_after_restore_failure_and_allows_retry(monkeypatch, act
         assert module.read is original
     finally:
         module.fail = False
+        reader_trap.close()
+
+
+@pytest.mark.parametrize("scan", ["_scan_aliases", "_patch_classes"])
+def test_passive_scans_do_not_resolve_opaque_globals(scan):
+    from transformers import BertModel
+
+    assert BertModel is not None
+    resolved = []
+
+    class Deferred:
+        def __getattribute__(self, name):
+            if name == "__class__":
+                resolved.append(name)
+                raise AssertionError("passive scan resolved an optional dependency")
+            return super().__getattribute__(name)
+
+        def __getattr__(self, name):
+            resolved.append(name)
+            raise AssertionError("passive scan inspected an opaque global")
+
+    facade = ModuleType("opaque_optional_dependency")
+    setattr(facade, "deferred", Deferred())
+    reader_trap = ReadTrap(lambda: "construct", lambda: True)
+    try:
+        getattr(reader_trap, scan)(facade)
+        assert resolved == []
+    finally:
         reader_trap.close()

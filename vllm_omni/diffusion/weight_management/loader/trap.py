@@ -167,14 +167,14 @@ class ReadTrap:
         for module_name, class_name, method_name in _CLASSES:
             module = sys.modules.get(module_name)
             root = vars(module).get(class_name) if module is not None else None
-            if not isinstance(root, type):
+            if root is None or not issubclass(type(root), type):
                 continue
             candidates = [root]
             if imported is not None:
                 candidates.extend(
                     value
                     for value in tuple(vars(imported).values())
-                    if isinstance(value, type) and issubclass(value, root)
+                    if issubclass(type(value), type) and issubclass(value, root)
                 )
             seen: set[type] = set()
             while candidates:
@@ -198,14 +198,14 @@ class ReadTrap:
                     self._patch(cls, method_name, classmethod(match[1]))
 
     def _scan_aliases(self, module: ModuleType) -> None:
-        """Guard function and bound-method aliases, recording their unproxied restoration."""
+        """Guard concrete reader aliases and record original bindings without resolving lazy globals."""
         if module.__name__.partition(".")[0] in ("torch", "safetensors"):
             return
         for name, value in tuple(vars(module).items()):
             match = self._functions.get(id(value))
             if match is not None and (value is match[0] or value is match[1]):
                 self._patch(module, name, match[1], restore=match[0])
-            elif isinstance(value, MethodType) and id(value.__func__) in self._functions:
+            elif type(value) is MethodType and id(value.__func__) in self._functions:
                 original, guarded = self._functions[id(value.__func__)]
                 restore = value if value.__func__ is original else MethodType(original, value.__self__)
                 self._patch(module, name, MethodType(guarded, value.__self__), restore=restore)
