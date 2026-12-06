@@ -544,6 +544,8 @@ class OrchestratorBase:
             pool.collect_stage_metrics = collect_stage_metrics
         self._prom_metrics = prom_metrics
         self._stage_replica_waiting: dict[tuple[int, int], int] = {}
+        self._stage_replica_weight_memory: dict[tuple[int, int], list[dict]] = {}
+        self._weight_memory_machines: set[str] = set()
         self._orch_monitor = create_orch_monitor(
             enabled=enable_orch_monitor,
             replica_sampler=self._sample_replica_metrics,
@@ -1475,6 +1477,9 @@ class OrchestratorBase:
         """
         output_metrics = getattr(diffusion_output, "metrics", None)
         if isinstance(output_metrics, dict):
+            reports = output_metrics.pop(metric_defs.DIFFUSION_WEIGHT_STACK_MEMORY_KEY, None)
+            if reports is not None:
+                self._update_stage_replica_weight_memory(stage_id, replica_id, reports)
             n_waiting = output_metrics.pop(metric_defs.DIFFUSION_SCHEDULER_WAITING_KEY, None)
             if n_waiting is not None:
                 self._update_stage_replica_waiting(stage_id, replica_id, int(n_waiting))
@@ -2076,6 +2081,33 @@ class OrchestratorBase:
             trace_error=resolved_error_type or "stage_error",
         )
 
+    def _update_stage_replica_weight_memory(self, stage_id: int, replica_id: int, reports: list[dict]) -> None:
+        """Replace rank snapshots and recompute deployment machine PSS."""
+        key = stage_id, replica_id
+        previous = self._stage_replica_weight_memory.pop(key, [])
+        if self._prom_metrics is not None:
+            for report in previous:
+                self._prom_metrics.remove_weight_stack_memory(stage_id, replica_id, report["rank"])
+            for report in reports:
+                self._prom_metrics.set_weight_stack_memory(stage_id, replica_id, report)
+        if reports:
+            self._stage_replica_weight_memory[key] = reports
+        by_boot: dict[str, tuple[str, int]] = {}
+        for replica_reports in self._stage_replica_weight_memory.values():
+            for report in replica_reports:
+                if report["pss_bytes"] is not None:
+                    machine, total = by_boot.get(report["boot_id"], (report["machine"], 0))
+                    by_boot[report["boot_id"]] = machine, total + report["pss_bytes"]
+        machines: dict[str, int] = {}
+        for machine, total in by_boot.values():
+            machines[machine] = machines.get(machine, 0) + total
+        if self._prom_metrics is not None:
+            for machine in self._weight_memory_machines - machines.keys():
+                self._prom_metrics.set_weight_stack_machine_pss(machine, None)
+            for machine, total in machines.items():
+                self._prom_metrics.set_weight_stack_machine_pss(machine, total)
+        self._weight_memory_machines = set(machines)
+
     def _update_stage_replica_waiting(self, stage_id: int, replica_id: int, n_waiting: int) -> None:
         """Update one replica snapshot and expose the stage-wide total."""
         self._stage_replica_waiting[(stage_id, replica_id)] = max(int(n_waiting), 0)
@@ -2089,6 +2121,7 @@ class OrchestratorBase:
         self._sync_engines_waiting_counter()
 
     def _remove_stage_replica_metrics(self, stage_id: int, replica_id: int) -> None:
+        self._update_stage_replica_weight_memory(stage_id, replica_id, [])
         self._remove_stage_replica_waiting(stage_id, replica_id)
         engine_idx = self._stage_replica_to_engine_idx.get((stage_id, replica_id))
         if self._stat_logger is not None and engine_idx is not None:
@@ -2143,6 +2176,7 @@ class OrchestratorBase:
         left, every request routed through it must fail since none can be served.
         """
         if self.weight_sharing is not None:
+            self._update_stage_replica_weight_memory(stage_id, replica_id, [])
             self.weight_sharing.fail(f"stage {stage_id}, replica {replica_id}: {error}")
             raise RuntimeError("shared-weight stage failed; terminating the sharing group") from error
         pool = self.stage_pools[stage_id]

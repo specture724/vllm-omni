@@ -343,3 +343,22 @@ async def test_playback_feedback_bypasses_a_waiting_worker_rpc(client, mock_engi
     finally:
         release.set()
         await interaction
+
+
+def test_inline_preserves_integer_stage_keyed_kv_sender_metadata(client, mock_engine):
+    async def run():
+        captured = []
+        sender_info = {7: {"host": "127.0.0.1", "port": 5000}}
+
+        async def step_streaming(request):
+            captured.append(request)
+            yield [OmniRequestOutput.from_diffusion(request_id=request.request_id, images=[])]
+
+        mock_engine.step_streaming = step_streaming
+        await client.add_request_async(
+            "kv-metadata", "prompt", OmniDiffusionSamplingParams(), kv_sender_info=sender_info
+        )
+        await client._tasks["kv-metadata"]
+        assert captured[0].kv_sender_info is sender_info
+
+    asyncio.run(run())

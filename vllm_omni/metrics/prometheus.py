@@ -148,6 +148,28 @@ def _duplex_metric_families() -> tuple[Gauge, Counter]:
         return _duplex_families
 
 
+_weight_memory_families = {
+    "pss_bytes": Gauge(
+        defs.DIFFUSION_WORKER_PSS_BYTES, "Worker proportional set size in bytes.", defs.DIFFUSION_MEMORY_LABELS
+    ),
+    "host_bytes": Gauge(
+        defs.DIFFUSION_HOST_STORAGE_BYTES,
+        "Mapped host bytes; shared mappings are not apportioned.",
+        (*defs.DIFFUSION_MEMORY_LABELS, "kind"),
+    ),
+    "registered_bytes": Gauge(
+        defs.DIFFUSION_HOST_REGISTERED_BYTES, "Aligned merged host registration bytes.", defs.DIFFUSION_MEMORY_LABELS
+    ),
+    "staging_bytes": Gauge(defs.DIFFUSION_STAGING_BYTES, "Fixed host staging bytes.", defs.DIFFUSION_MEMORY_LABELS),
+    "device_slot_bytes": Gauge(
+        defs.DIFFUSION_DEVICE_SLOT_BYTES, "Fixed device slot bytes.", (*defs.DIFFUSION_MEMORY_LABELS, "slot")
+    ),
+}
+_machine_pss_family = Gauge(
+    defs.DIFFUSION_MACHINE_PSS_BYTES, "Deployment diffusion-worker PSS summed per machine.", ("model_name", "machine")
+)
+
+
 class OmniPrometheusMetrics:
     """Label-bound wrapper around the raw Prometheus metrics.
 
@@ -167,6 +189,45 @@ class OmniPrometheusMetrics:
         self._num_inference_steps = _num_inference_steps_family.labels(model_name=model_name)
         self._image_count = _image_count_family.labels(model_name=model_name)
         self._image_pixels = _image_pixels_family.labels(model_name=model_name)
+
+    def set_weight_stack_memory(self, stage: int, replica: int, report: dict) -> None:
+        if not self._log_stats:
+            return
+        labels = dict(model_name=self._model_name, stage=str(stage), replica=str(replica), rank=str(report["rank"]))
+        for field in ("pss_bytes", "registered_bytes", "staging_bytes"):
+            family = _weight_memory_families[field]
+            value = report.get(field)
+            if value is not None:
+                family.labels(**labels).set(value)
+            elif field == "pss_bytes":
+                family.remove(*labels.values())
+        for field, label, allowed in (
+            ("host_bytes", "kind", defs.DIFFUSION_HOST_KINDS),
+            ("device_slot_bytes", "slot", defs.DIFFUSION_DEVICE_SLOTS),
+        ):
+            for kind in allowed:
+                _weight_memory_families[field].labels(**labels, **{label: kind}).set(report[field].get(kind, 0))
+
+    def remove_weight_stack_memory(self, stage: int, replica: int, rank: int) -> None:
+        if not self._log_stats:
+            return
+        labels = (self._model_name, str(stage), str(replica), str(rank))
+        for field in ("pss_bytes", "registered_bytes", "staging_bytes"):
+            _weight_memory_families[field].remove(*labels)
+        for field, allowed in (
+            ("host_bytes", defs.DIFFUSION_HOST_KINDS),
+            ("device_slot_bytes", defs.DIFFUSION_DEVICE_SLOTS),
+        ):
+            for kind in allowed:
+                _weight_memory_families[field].remove(*labels, kind)
+
+    def set_weight_stack_machine_pss(self, machine: str, value: int | None) -> None:
+        if not self._log_stats:
+            return
+        if value is None:
+            _machine_pss_family.remove(self._model_name, machine)
+        else:
+            _machine_pss_family.labels(model_name=self._model_name, machine=machine).set(value)
 
     def set_running(self, n: int) -> None:
         if not self._log_stats:

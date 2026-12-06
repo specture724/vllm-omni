@@ -127,7 +127,10 @@ def test_resident_role_count_spans_components_and_service_sums():
     assert actual.placement("encoder.root_weight").residency == "device"
     assert actual.device_demand.service_use_bytes == 512
     assert actual.registration_order[:2] == ("a/block/a.blocks.1", "encoder/block/encoder.blocks.1")
-    assert any(event.event == "resident_layers_cover_all_blocks" for event in actual.describe())
+    assert any(
+        event.event == "unit_resident" and event.fields["reason"] == "resident_layers_cover_all_blocks"
+        for event in actual.describe()
+    )
     with pytest.raises(TypeError):
         actual.describe()[0].fields["changed"] = True
 

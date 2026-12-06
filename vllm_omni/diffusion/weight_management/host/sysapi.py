@@ -90,6 +90,13 @@ class HostMapping:
         view = memoryview(self._buffer).cast("B")
         return view.toreadonly() if self._read_only else view
 
+    @property
+    def address(self) -> int:
+        """Expose the mapping identity without retaining its buffer."""
+        self._require_live()
+        assert self._buffer is not None
+        return ctypes.addressof(self._buffer)
+
     def __len__(self) -> int:
         """Return the usable byte extent of a live mapping."""
         self._require_live()
@@ -107,6 +114,10 @@ class HostMapping:
         """Drop mapping ownership and reject live exporters during writable quiescence."""
         if self._buffer is None:
             return
+        from ..observability import forget_host_mapping
+
+        if self._pid == os.getpid():
+            forget_host_mapping(self)
         exported = weakref.ref(self._buffer)
         self._buffer = None
         if exported() is not None:

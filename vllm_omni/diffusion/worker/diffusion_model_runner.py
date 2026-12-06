@@ -478,6 +478,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         custom_pipeline_name: str | None = None,
     ) -> None:
         """Load through the unified startup transaction using frozen policy inputs."""
+        from vllm_omni.diffusion.weight_management import observability
         from vllm_omni.diffusion.weight_management.errors import LifecycleError
         from vllm_omni.diffusion.weight_management.interfaces import StartupContext
         from vllm_omni.diffusion.weight_management.startup import run_unified_startup
@@ -522,6 +523,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
 
         from vllm_omni.diffusion.weight_management.policy import startup_policy
 
+        observability.bind_context(getattr(self.od_config, "stage_id", 0), rank, world_size)
         policy = startup_policy(self.od_config, log=(rank == 0))
 
         ctx = StartupContext(
@@ -560,6 +562,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                 )
 
             self._install_runtime_services(enable_pec, pec_size)
+            observability.log_startup_summary(handle)
             handle.mark_in_service()
         except BaseException:
             self.close_weight_stack()

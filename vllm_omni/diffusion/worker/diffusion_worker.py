@@ -113,6 +113,7 @@ if TYPE_CHECKING:
     from vllm.distributed.weight_transfer.base import WeightTransferEngine
 
     from vllm_omni.diffusion.mixfusion.scheduling import MixFusionCapability
+    from vllm_omni.diffusion.weight_management.observability import WeightStackMemoryReport
     from vllm_omni.distributed.weight_sharing.worker_registry import ConsumerWorkerRegistry
 
 logger = init_logger(__name__)
@@ -1759,13 +1760,25 @@ class DiffusionWorker:
                     pass
             return OmniACK(task_id=task_id, status="ERROR", error_msg=str(e))
 
-    def _sleep_allocator(self, tag: str) -> Any:
-        if not getattr(self.od_config, "enable_sleep_mode", False):
+    def weight_stack_memory_report(self) -> WeightStackMemoryReport | None:
+        """Read unified accounting only after startup has entered service."""
+        from vllm_omni.diffusion.weight_management.interfaces import LoadState
+        from vllm_omni.diffusion.weight_management.observability import memory_report
+
+        runner = getattr(self, "model_runner", None)
+        handle = getattr(runner, "weight_stack", None)
+        if not is_unified(self.od_config) or handle is None or handle.state is not LoadState.IN_SERVICE:
             return None
-        current_omni_platform.synchronize()
-        gc.collect()
-        allocator = _get_mem_allocator_instance()
-        if tag == "weights":
+        return memory_report()
+
+    def _build_unified_memory_pools(self) -> Any:
+        """Build unified weights/weight_slots sleep pools with a single occupancy check."""
+        is_sleep_enabled = getattr(self.od_config, "enable_sleep_mode", False)
+        allocator: Any = None
+        if is_sleep_enabled:
+            current_omni_platform.synchronize()
+            gc.collect()
+            allocator = _get_mem_allocator_instance()
             assert allocator.get_current_usage() == 0, "Sleep mode can only be used for one instance per process."
             self._owns_sleep_pool = True
         return allocator

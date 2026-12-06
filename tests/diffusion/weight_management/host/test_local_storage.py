@@ -134,6 +134,9 @@ def test_adjacent_extents_merge_without_crossing_mapping():
 
 
 def test_partial_allocation_releases_mappings_with_exception_traceback_retained(monkeypatch):
+    from vllm_omni.diffusion.weight_management.observability import memory_report
+
+    before = memory_report().host_bytes["private"]
     import vllm_omni.diffusion.weight_management.host.local_storage as module
 
     original = module.HostMapping
@@ -153,3 +156,4 @@ def test_partial_allocation_releases_mappings_with_exception_traceback_retained(
         PrivateHostStorage(plan)
     assert captured.value.__cause__.args == ("injected allocation failure",)
     assert created and created[0]() is None
+    assert memory_report().host_bytes["private"] == before

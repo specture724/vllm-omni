@@ -180,6 +180,9 @@ def test_unique_merged_byte_limit_and_shared_page_membership(registration_case, 
     assert runtime._transfer._registered_units == frozenset(case.plan.units)
     assert [call[2] for call in case.calls if call[0] == "register"] == [PAGE]
     assert f"registered_bytes={PAGE}" in caplog.text
+    from vllm_omni.diffusion.weight_management.observability import memory_report
+
+    assert memory_report().registered_bytes == PAGE
     runtime.close()
 
 

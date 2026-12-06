@@ -4,6 +4,7 @@
 
 import fcntl
 import gc
+import mmap
 import multiprocessing
 import os
 import secrets
@@ -148,6 +149,9 @@ def mapping_evidence(storage):
 
 
 def test_scoped_singleton_uses_memfd_and_rebinds_live_objects_to_sealed_readonly_storage():
+    from vllm_omni.diffusion.weight_management.observability import memory_report
+
+    before = memory_report().host_bytes["shared"]
     deployment = secrets.token_hex(16)
     manager, expected, layout, record = manager_inputs(0, 1, deployment)
     topology = Topology(deployment, True, 0, 1, (record,), ())
@@ -159,12 +163,15 @@ def test_scoped_singleton_uses_memfd_and_rebinds_live_objects_to_sealed_readonly
         elections = Elections(election, (election.record(),))
         manager.admit(topology, sharing, elections, layout)
         storage = manager.allocate(layout, sharing, elections)
+        mapped_bytes = mmap.PAGESIZE
+        assert memory_report().host_bytes["shared"] == before + mapped_bytes
         election.close()
         storage.connect_writer()
         tensors, owned = targets(storage)
         identities = {name: id(tensor) for name, tensor in tensors.items()}
         write(storage, tensors)
         storage.seal(final_manifest(expected, tensors, owned))
+        assert memory_report().host_bytes["shared"] == before + mapped_bytes
         assert_values(tensors)
         assert identities == {name: id(tensor) for name, tensor in tensors.items()}
         inode = mapping_evidence(storage)
@@ -172,6 +179,7 @@ def test_scoped_singleton_uses_memfd_and_rebinds_live_objects_to_sealed_readonly
         with pytest.raises(LifecycleError):
             storage.view(ENTRIES[0].name)
         storage.close()
+        assert memory_report().host_bytes["shared"] == before
         assert_values(tensors)
     finally:
         if storage is not None:

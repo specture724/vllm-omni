@@ -213,11 +213,15 @@ def commit_registration(
             handle.close()
     registered_bytes = sum(handle.interval.length for handle in handles if handle.active)
     for unit_id in plan.registration_order:
-        logger.info(
-            "unit-transfer unit=%s path=%s reason=%s",
-            unit_id,
-            "registered" if unit_id in direct else "staging",
-            reasons.get(unit_id, ""),
+        from vllm_omni.diffusion.weight_management.observability import log_event
+
+        log_event(
+            logger,
+            "unit_transfer",
+            unit=unit_id,
+            path="registered" if unit_id in direct else "staging",
+            reason=reasons.get(unit_id, ""),
+            bytes=plan.units[unit_id].nbytes,
         )
     logger.info("host-registration registered_bytes=%s", registered_bytes)
     return RegistrationResult(frozenset(direct), registered_bytes)

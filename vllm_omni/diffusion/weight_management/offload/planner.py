@@ -311,7 +311,16 @@ def _partition(
         names = set().union(*(graph.tensors(identity) & eligible for identity in targets[:resident]))
         result.append(_make_unit(graph, UnitKind.RESIDENT_LAYERS, targets[:resident], names, transport))
         if resident == len(targets):
-            events.append(PlanEvent("resident_layers_cover_all_blocks", {"component": choice.name}))
+            events.append(
+                PlanEvent(
+                    "unit_resident",
+                    {
+                        "component": choice.name,
+                        "unit": result[-1].unit_id,
+                        "reason": "resident_layers_cover_all_blocks",
+                    },
+                )
+            )
     for order, identity in enumerate(targets[resident:]):
         result.append(
             _make_unit(
@@ -520,6 +529,13 @@ class UnifiedOffloader:
                         {
                             "component": name,
                             "role": entry.decl.role,
+                            "key": selected[name].key if name in selected else "none",
+                            "mode": selected[name].setting.mode.value if name in selected else "none",
+                            "transfer": selected[name].setting.weight_transfer.value if name in selected else "none",
+                            "units": len(component_units),
+                            "unit_kinds": tuple(dict.fromkeys(units[u].kind.value for u in component_units)),
+                            "trigger": tuple(dict.fromkeys(units[u].trigger.value for u in component_units)),
+                            "cold_path": estimate.cold_start if estimate else "none",
                             "backend": backend,
                             "cold_start": estimate.cold_start if estimate else "none",
                             "fully_resident": components[name].fully_resident,
@@ -586,7 +602,9 @@ class UnifiedOffloader:
             _events=tuple(events),
         )
         for event in result.describe():
-            logger.info("%s %s", event.event, " ".join(f"{key}={value}" for key, value in event.fields.items()))
+            from vllm_omni.diffusion.weight_management.observability import log_event
+
+            log_event(logger, event.event, level=logging.INFO, **event.fields)
         return result
 
     def prepare_materialization(

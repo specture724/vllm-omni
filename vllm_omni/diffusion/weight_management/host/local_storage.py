@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Literal
 import torch
 
 from ..errors import AllocationError, FinalizeError, LifecycleError, WriteError
+from ..observability import record_host_mapping
 from .layout import HostLayout, LocalFileLayout, TensorLayout
 from .sysapi import HostMapping
 
@@ -158,6 +159,7 @@ def mapping_views(
         address = base.data_ptr()
         length = (len(mapping) + mmap.PAGESIZE - 1) // mmap.PAGESIZE * mmap.PAGESIZE
         identity = Mapping(f"{kind}:{file.key}", address, length, kind)
+        record_host_mapping(identity)
         views = {}
         ranges = {}
         for tensor in file.tensors:

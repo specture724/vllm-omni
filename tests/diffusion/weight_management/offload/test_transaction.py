@@ -98,7 +98,11 @@ def test_zeroed_overlay_slots_bind_once_and_survive_runtime_close(resident):
     slot = r.catalog.bound_overlay_slots["slot"]
     assert torch.count_nonzero(slot) == 0 and slot.device == r.ctx.device
     assert r.catalog.entries["body"].fully_resident is True
+    from vllm_omni.diffusion.weight_management.observability import memory_report
+
+    assert memory_report().device_slot_bytes["overlay"] == 24
     runtime.close()
+    assert all(value == 0 for value in memory_report().device_slot_bytes.values())
     runtime.close()
     assert r.storage.close_count == 1 and r.catalog.bound_overlay_slots["slot"] is slot
 

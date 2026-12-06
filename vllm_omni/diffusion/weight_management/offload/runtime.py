@@ -287,3 +287,6 @@ class UnifiedOffloadRuntime:
                 self._transfer = None
                 self._rings.clear()
                 self._depths.clear()
+                from vllm_omni.diffusion.weight_management.observability import record_device_resources
+
+                record_device_resources()

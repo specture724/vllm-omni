@@ -188,6 +188,22 @@ class UnitTransfer:
         self._ledger.register(self, ResourceKind.INFLIGHT, self.drain)
         self._ledger.register(self._units, ResourceKind.PLACEHOLDER, self._clear)
 
+    def memory_resources(self) -> tuple[int, dict[str, int]]:
+        """Return fixed allocation sizes without entering execution or synchronizing."""
+
+        def size(tensor: torch.Tensor | None) -> int:
+            return 0 if tensor is None else tensor.numel() * tensor.element_size()
+
+        return sum(size(stage.buffer) for stage in self._staging), {
+            "ring_rank_local": size(self._rings[Transport.RANK_LOCAL].buffer)
+            if Transport.RANK_LOCAL in self._rings
+            else 0,
+            "ring_allgather": size(self._rings[Transport.ALLGATHER].buffer)
+            if Transport.ALLGATHER in self._rings
+            else 0,
+            "shard": sum(size(slot.buffer) for slot in self.shard_slots),
+        }
+
     def prepare_fixed(self) -> None:
         """Acquire present Transport rings, shard slots and order receives in slots()."""
         ctx, plan = self._ctx, self._plan

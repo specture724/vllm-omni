@@ -112,15 +112,6 @@ class Election:
         self.share_set = share_set
         self._resources: ElectionResources | None = resources if resources is not None else ElectionResources()
         self._closed = False
-        if share_set is not None:
-            logger.info(
-                "host_share rank=%s role=%s writer_pid=%s socket=%s reason=%s",
-                record.rank,
-                record.outcome,
-                record.writer_pid,
-                share_set.socket_name.replace(b"\0", b"@").decode(),
-                record.reason,
-            )
 
     def cohort_record(self) -> tuple[CohortClaim, ...]:
         """Return only this rank's kernel-authenticated component anchor claims."""

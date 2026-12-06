@@ -280,6 +280,7 @@ class UnifiedLoadTransaction:
         self._plan = plan
         self._owned = owned
         self._slots = slots
+        self._registered_bytes = 0
         self._ledger = ledger
         self._state = _State.OPEN
         self._storage: HostStorage | None = storage
@@ -415,6 +416,7 @@ class UnifiedLoadTransaction:
             current_omni_platform,
             self._before_register,
         )
+        self._registered_bytes = result.registered_bytes
         registered_units = result.registered_units
         if registered_units != frozenset(self._plan.units):
             self._transfer.ensure_staging()
@@ -455,13 +457,16 @@ class UnifiedLoadTransaction:
                     tensor for entry in final_manifest.entries for tensor in final_manifest.live(entry.name)
                 )
                 self._transfer.track_device_tensors(self._slots.values())
+            overlay_bytes = sum(t.numel() * t.element_size() for t in self._slots.values())
             for name, tensor in tuple(self._slots.items()):
                 self._plan._catalog.bind_overlay_slot(name, tensor)
                 self._ledger.hand_over(tensor)
                 del self._slots[name]
             for name, placement in self._plan.components.items():
                 self._plan._catalog.set_fully_resident(name, placement.fully_resident)
-                logger.info("fully-resident component=%s value=%s", name, placement.fully_resident)
+                from vllm_omni.diffusion.weight_management.observability import log_event
+
+                log_event(logger, "fully_resident", component=name, value=placement.fully_resident)
             for component, path, module in self._owned:
                 if self._ctx.faults is not None:
                     self._ctx.faults.hit("offload_commit_hooks", self._ctx.rank)
@@ -478,6 +483,11 @@ class UnifiedLoadTransaction:
                 install_hooks(pipeline_of(self._plan._catalog), self._plan, runtime, self._ledger, self._ctx)
             self._owned = ()
             runtime._ledger = self._ledger.transfer()
+            from vllm_omni.diffusion.weight_management.observability import record_device_resources
+
+            staging, slots = (0, {}) if self._transfer is None else self._transfer.memory_resources()
+            slots["overlay"] = overlay_bytes
+            record_device_resources(registered=self._registered_bytes, staging=staging, slots=slots)
             self._state = _State.COMMITTED
             self._storage = None
             self._transfer = None

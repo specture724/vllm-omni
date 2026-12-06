@@ -116,6 +116,52 @@ from the ordinary process-local registry. See
 [post-warmup memory](#generation-stage-post-warmup-memory-2) for measurement
 scope and the separate Prometheus multiprocess storage limitation.
 
+#### Path 6: Diffusion weight stack memory
+
+Unified workers record host mappings and committed device resources. A worker
+report snapshots those records and reads `/proc/self/smaps_rollup` once. The
+report does not execute the model, synchronize devices, or initiate collectives.
+Legacy workers and workers with incomplete startup return no report.
+
+The stage process collects after initialization and at most once every 30
+seconds through the existing thread-pool collective RPC path. The inline client
+uses the same cadence. Changed snapshots travel as metrics-only outputs under
+`weight_stack_memory`. The orchestrator consumes that key before request routing.
+A collection failure produces one warning and service continues.
+
+All six families are Gauges. Their setters do nothing when log stats are disabled.
+Worker labels are `model_name`, `stage`, `replica`, and `rank`. Ranks are bounded
+by the replica world size. Machine labels are `model_name` and `machine`, where
+`machine` is the hostname.
+
+| Metric suffix after `vllm_omni:` | Labels beyond worker labels | Meaning |
+| --- | --- | --- |
+| `diffusion_worker_pss_bytes` | None | Proportional set size from `smaps_rollup`'s `Pss`. An unavailable reading omits this series. |
+| `diffusion_machine_pss_bytes` | Uses machine labels instead | Latest worker PSS grouped by boot ID and summed for this deployment on each hostname. |
+| `diffusion_host_storage_bytes` | `kind`: `private`, `shared`, `shard` | Full mapping lengths owned by HostStorage. Shared mappings are not apportioned. Shard values include virtual reservation bytes without resident physical pages. |
+| `diffusion_host_registered_bytes` | None | Bytes after registration intervals are aligned and merged. |
+| `diffusion_staging_bytes` | None | Fixed host staging allocation bytes. |
+| `diffusion_device_slot_bytes` | `slot`: `ring_rank_local`, `ring_allgather`, `shard`, `overlay` | Fixed device allocation bytes. |
+
+These memory categories overlap and must not be added together. Summing shared
+host mapping lengths across workers duplicates shared storage. Machine PSS
+apportions shared pages among mapping processes. It measures diffusion workers
+in this deployment, rather than every process on the host.
+
+Mapping records contain metadata, without retaining a tensor, buffer, or storage
+owner. Storage close removes the record even when an exported tensor keeps the
+mapping alive. Removing a record does not imply a physical unmap. PSS continues
+to reflect the remaining resident pages. Sealing replaces writable records with
+readonly records, and shard relayout replaces the old reservation record.
+Runtime close clears fixed device counters. Removing a replica removes its
+worker series and recomputes machine totals from the remaining latest reports.
+
+Removal applies to the process-local registry. When
+`PROMETHEUS_MULTIPROC_DIR` is active, the Prometheus client retains removed Gauge
+labels in its files. Machine totals update while replicas remain, but removing
+the last replica does not delete the previous machine sample from those files.
+The same storage limitation affects the generation-stage memory families.
+
 ### Shared State Between Threads
 
 The Orchestrator runs in a background thread. The API server (OmniBase) runs in the asyncio event loop thread. `OmniRequestCounter` bridges them — a plain Python object with an `int` field. The Orchestrator increments/decrements it; the entrypoint reads it for gauge updates. No lock is needed because the counter is advisory (a stale read by one Prometheus scrape interval is acceptable). It is created by `AsyncOmniEngine.__init__()` and passed to the Orchestrator at construction time.

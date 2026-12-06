@@ -8,6 +8,7 @@ import logging
 from typing import TYPE_CHECKING
 
 from ..errors import HostCapacityError
+from ..observability import log_event
 from .election import ElectionRecord
 from .share import SharePlan, resolve_roles
 
@@ -63,12 +64,41 @@ def admit(topology: Topology, share_plan: SharePlan, elections: tuple[ElectionRe
             f"shared_local={shared_local}, private_local={private_local}, shard={shard}, "
             f"cold_extra={cold_extra}, staging={staging}, transient={transient}, external_remaining={remaining}"
         )
+        fields = dict(
+            machine=machine,
+            hostnames=hostnames,
+            ranks=members,
+            demand=demand,
+            shared_local=shared_local,
+            private_local=private_local,
+            shard=shard,
+            cold_extra=cold_extra,
+            staging=staging,
+            transient=transient,
+            external_remaining=remaining,
+        )
         if not observations:
-            logger.warning("host_admission %s; capacity unavailable, skipping admission", breakdown)
+            log_event(
+                logger,
+                "host_admission",
+                level=logging.WARNING,
+                **fields,
+                available_bytes=None,
+                memory_source="unavailable",
+                reason="capacity unavailable, skipping admission",
+            )
             continue
         observed, source = min(observations, key=lambda item: item[0])
         available = observed - remaining
-        logger.info("host_admission %s, available=%s, observed=%s, source=%s", breakdown, available, observed, source)
+        log_event(
+            logger,
+            "host_admission",
+            level=logging.INFO,
+            **fields,
+            available_bytes=available,
+            memory_source=source,
+            observed=observed,
+        )
         if demand > available:
             raise HostCapacityError(
                 f"host capacity exceeded: {breakdown}, available={available}, observed={observed}, source={source}",

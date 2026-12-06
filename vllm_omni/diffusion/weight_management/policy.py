@@ -909,15 +909,19 @@ def startup_policy(config: object, *, log: bool) -> OffloadPolicy | None:
     if not log:
         return resolved
     if resolved is not None:
-        logger.info(
-            "policy kind=%s preset=%s legacy_fields=%s canonical=%s pin_cpu_memory=%s registration_limit_bytes=%d",
-            resolved.origin.kind,
-            resolved.origin.preset,
-            resolved.origin.legacy_fields,
-            resolved.origin.canonical,
-            resolved.host.pin_cpu_memory,
-            resolved.host.registration_limit_bytes,
+        from vllm_omni.diffusion.weight_management.observability import log_event
+
+        log_event(
+            logger,
+            "policy",
+            kind=resolved.origin.kind,
+            preset=resolved.origin.preset,
+            legacy_fields=resolved.origin.legacy_fields,
+            canonical=resolved.origin.canonical,
+            pin_cpu_memory=resolved.host.pin_cpu_memory,
+            registration_limit_bytes=resolved.host.registration_limit_bytes,
         )
+
     old_flags = (
         any(
             _value(config, name, False)
@@ -931,24 +935,25 @@ def startup_policy(config: object, *, log: bool) -> OffloadPolicy | None:
     if count and (
         not _value(config, "enable_distributed_layerwise_offload", False) or model not in LEGACY_RESIDENT_DIT_MODELS
     ):
-        logger.warning(
-            "legacy_resident_ignored model=%s resident_layers=%s; resident_layers=%s was requested, but this model "
-            "declares no matching resident_dit_paths; all blocks will be streamed.",
-            model,
-            count,
-            count,
-        )
+        from vllm_omni.diffusion.weight_management.observability import log_event
+
+        log_event(logger, "legacy_resident_ignored", level=logging.WARNING, model=model, resident_layers=count)
+
     if resolved is not None and resolved.origin.kind == "legacy" and model in LEGACY_VAE_LIFECYCLE_MODELS:
         suggested = _canonical(
             resolved.selectors + (Selector("vae", "role", ComponentSetting(Mode.MODULE), "error", "error"),)
         )
-        logger.warning(
-            "legacy_vae_hint model=%s recipe=%s; the legacy pipeline moves DiT or resident layers around VAE use; "
-            "select vae with a custom policy: %s",
-            model,
-            LEGACY_VAE_LIFECYCLE_MODELS[model],
-            suggested,
+        from vllm_omni.diffusion.weight_management.observability import log_event
+
+        log_event(
+            logger,
+            "legacy_vae_hint",
+            level=logging.WARNING,
+            model=model,
+            recipe=LEGACY_VAE_LIFECYCLE_MODELS[model],
+            suggested=suggested,
         )
+
     return resolved
 
 

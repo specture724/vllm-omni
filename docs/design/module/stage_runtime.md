@@ -224,3 +224,9 @@ before the upstream engine constructor creates its scheduler and cache
 managers. The default hook is a no-op. The NPU implementation installs its
 Mamba allocator signature compatibility here, so Ascend imports and patches
 remain in the NPU platform and are not applied to other platforms.
+
+Unified diffusion stages collect weight-stack memory snapshots through the
+existing thread pool after initialization and at most once per 30 seconds.
+Stage and inline clients publish changed snapshots as metrics-only outputs.
+Collection failures warn once and leave request service running. Legacy stages
+keep their existing output paths. See [memory metrics](../metrics.md#path-6-weight-backend-memory).

@@ -167,6 +167,10 @@ def _check_t1_file(path: Path) -> list[str]:
             ):
                 if mod == concrete or mod.startswith(concrete + "."):
                     violations.append(f"{rel}:{scope} imports concrete implementation {mod}")
+        if rel == "observability.py" and (
+            mod.split(".")[0] not in sys.stdlib_module_names and mod != "vllm_omni.diffusion.weight_management.errors"
+        ):
+            violations.append(f"{rel}:{scope} imports non-stdlib {mod}")
         if rel.startswith("loader/"):
             for concrete in (
                 "vllm_omni.diffusion.weight_management.host",

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import gc
+import logging
 import os
 import struct
 from dataclasses import dataclass
@@ -13,6 +14,7 @@ from typing import TYPE_CHECKING, cast
 import torch
 
 from ..errors import AllocationError, FinalizeError, LifecycleError, WriteError
+from ..observability import log_event
 from . import forksafe
 from .election import ElectionRecord, ElectionResources
 from .layout import HostLayout, LocalFileLayout
@@ -122,6 +124,21 @@ class CompositeHostStorage:
                     views, ranges = mapping_views(file, owned.writable, "shared", names=self._owned)
                     self._views.update(views)
                     self._ranges.update(ranges)
+            for component in sorted({tensor.component for file in layout.local_files for tensor in file.tensors}):
+                log_event(
+                    logging.getLogger(__name__),
+                    "host_share",
+                    component=component,
+                    shared=self._role not in ("none", "private"),
+                    reason=elections[ctx.rank].reason,
+                    role="writer"
+                    if self._role in ("coordinator", "producer")
+                    else "waiter"
+                    if self._role == "waiter"
+                    else "private",
+                    writer_pid=None if self._writer is None else self._writer.writer_pid,
+                    socket=None if self._set is None else self._set.socket_name.replace(b"\0", b"@").decode(),
+                )
         except BaseException as error:
             views.clear()
             self.close()

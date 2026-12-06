@@ -1243,3 +1243,17 @@ keys across ranks and reports L01 before allocation. D20 and D22 register the
 late-enrichment and projection migration checks. Legacy offloading, its default,
 and pinning precedence retain existing behavior. Accepting a policy does not
 remove explicit unsupported producer or AllGather runtime gates.
+
+## Startup diagnostics and memory records
+
+`observability.py` uses the standard library without importing Loader, Host
+Weight Manager, Offloader, or Torch. The runner binds stage and rank context
+before startup and logs a summary before `IN_SERVICE`. Producer events use the
+same escaped single-line format.
+
+Host mapping records contain address, length, and kind metadata. Tensor aliases
+share one record. Closing a storage owner forgets its mappings even when live
+tensor exporters retain the underlying pages. Offloader commit records merged
+registration bytes and fixed staging and device slots. Runtime close clears
+those counters. The worker's memory report only reads those records and PSS.
+See [memory metric semantics](../../metrics.md#path-6-weight-backend-memory).
