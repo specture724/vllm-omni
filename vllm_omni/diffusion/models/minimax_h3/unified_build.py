@@ -59,15 +59,19 @@ def validate_native_profile(config: OmniDiffusionConfig, *, decoder: bool = Fals
             unsupported.append("quantization_config (requires registered online output layouts)")
     lora_path = getattr(config, "lora_path", None)
     if lora_path:
-        from .fasth3 import _is_fasth3_release, _resolve_adapter_file, _safetensors_metadata
-        from .vdnh3 import VDN_CHECKPOINT
+        from .fasth3 import (
+            _is_fasth3_release,
+            _resolve_adapter_file,
+            _resolve_dit_attention_backend,
+            _safetensors_metadata,
+        )
+        from .vdnh3 import _checkpoint_dir
 
         paths = [lora_path] if isinstance(lora_path, str) else list(lora_path)
         accepted = len(paths) == 1 and not decoder
+        vdn_backend = _resolve_dit_attention_backend(config) == "VDNH3_ATTN"
         for path in paths:
-            root = Path(path)
-            if (root / VDN_CHECKPOINT / "model_spec.json").is_file():
-                root = root / VDN_CHECKPOINT
+            root = _checkpoint_dir(path, from_hub=vdn_backend) or Path(path)
             spec = root / "model_spec.json"
             vdn = spec.is_file() and any(
                 transform.get("type") == "hybrid_attention"

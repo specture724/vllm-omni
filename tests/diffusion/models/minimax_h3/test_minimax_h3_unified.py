@@ -93,6 +93,47 @@ def test_native_profile_accepts_online_fp8_for_registered_loader_processing(unif
     validate_native_profile(_config(quantization_config=build_quant_config("fp8")))
 
 
+@pytest.mark.parametrize("source", ["checkpoint", "release", "tilde", "hub"])
+def test_native_profile_resolves_configured_vdn_before_admission(unified, tmp_path, monkeypatch, source):
+    """Admit the existing VDN resolver's sources without changing configured identity."""
+    from tests.diffusion.models.minimax_h3.test_vdnh3 import _write_artifact
+    from vllm_omni.diffusion.models.minimax_h3 import vdnh3
+
+    release = tmp_path / "release"
+    root = release / vdnh3.VDN_CHECKPOINT
+    _write_artifact(root)
+    prefetch = Mock()
+    snapshot = Mock(return_value=str(release))
+    monkeypatch.setattr(vdnh3, "prefetch_subfolders", prefetch)
+    monkeypatch.setattr(vdnh3.hf_api(), "snapshot_download", snapshot)
+    path = {
+        "checkpoint": str(root),
+        "release": str(release),
+        "tilde": "~/" + os.path.relpath(release, Path.home()),
+        "hub": "OpenVDN/vdn-minimax-h3",
+    }[source]
+    config = _config(lora_path=path, diffusion_attention_backend="VDNH3_ATTN", parallel_config=SimpleNamespace())
+    with StructureContext() as context:
+        validate_native_profile(config)
+        checkpoint = vdnh3.VDNCheckpoint.from_od_config(
+            config, SimpleNamespace(arch=SimpleNamespace(attention_head_dim=4))
+        )
+        checkpoint.check_serving_contract(partition="fl2va", od_config=config)
+        context.check_violations()
+    assert checkpoint.root.resolve() == root.resolve()
+    assert config.lora_path == path
+    if source == "hub":
+        prefetch.assert_called_with(path, [vdnh3.VDN_CHECKPOINT], include_root_metadata=False)
+        snapshot.assert_called_with(
+            repo_id=path,
+            allow_patterns=[f"{vdnh3.VDN_CHECKPOINT}/*", f"{vdnh3.VDN_CHECKPOINT}/**"],
+            local_files_only=True,
+        )
+    else:
+        prefetch.assert_not_called()
+        snapshot.assert_not_called()
+
+
 def test_unified_decoder_does_not_claim_constructor_weights():
     from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3_decoder import MiniMaxH3DecoderPipeline
 
