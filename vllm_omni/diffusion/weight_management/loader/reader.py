@@ -915,6 +915,12 @@ class NativeReader:
                         if tensor_entry.kind in ("quant_output", "fixed_overlay"):
                             continue
                         relative = tensor_entry.name[len(prefix) :]
+                        if (
+                            tensor_entry.kind == "buffer"
+                            and catalog.entries[tensor_entry.component].hsdp_managed
+                            and not declaration.module.get_buffer(relative).is_meta
+                        ):
+                            continue
                         if table is not None and any(
                             fnmatch.fnmatchcase(relative, rule.parameter) for rule in table.initializers
                         ):
@@ -1006,8 +1012,6 @@ class NativeReader:
         identities = {}
         for component, entry in catalog.entries.items():
             log_event(logger, "meta_materialized", component=component, bytes=0)
-            if entry.hsdp_managed:
-                raise PreflightError("native reader does not support HSDP materialization", component=component)
             relevant = [
                 stream
                 for stream in streams

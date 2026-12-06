@@ -538,6 +538,25 @@ before successful finalization restores original parameter/buffer bindings and
 drops new device references. Closing after success preserves final model
 tensors. Host storage remains owned by the transaction throughout.
 
+`loader/hsdp.py` reuses `PipelineModules.outermost_dits` to mark managed
+component ownership before planning. Nested DiT declarations inherit the same
+outermost owner. The existing L03 policy check excludes those components from
+offloading; no-policy placement is `hsdp` with false fully-resident facts.
+Managed weights never acquire HWM targets.
+
+Full HSDP loading uses the same Reader, native writers, fusion and immediate
+layerwise quantization. Managed meta parameters and final quantization outputs
+materialize on CPU. Initialized constructor buffers retain their values and
+aliases, including checkpoint-absent persistent buffers. After write completion,
+the existing FP8 FSDP preparation and `apply_hsdp_to_model` execute inside
+`weights()`. Loader refreshes live logical DTensor bindings after sharding and
+emits `hsdp` final residency without host storage keys. Physical range checks use
+local shard storage. No legacy post-load hooks or `to_empty` calls are added.
+
+`loader/test_hsdp_loader.py` checks actual CPU FSDP storage, native and default
+writers, retained buffers, aliases, placement exclusions, and failure rollback.
+CPU checks do not establish two-GPU forwarding or native sleep-pool behavior.
+
 `loader/test_writer.py` uses generated safetensors, real host views sharing a
 storage arena, and actual native-style packed loaders to verify values,
 intermediate dtype rounding, subclass/alias preservation, missing fused bytes,

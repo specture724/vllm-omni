@@ -40,6 +40,7 @@ from vllm_omni.diffusion.weight_management.loader.catalog import (
 )
 from vllm_omni.diffusion.weight_management.loader.context import StructureContext, swap_meta_parameter
 from vllm_omni.diffusion.weight_management.loader.finalize import FinalizationPlan
+from vllm_omni.diffusion.weight_management.loader.hsdp import HSDPPlan
 from vllm_omni.diffusion.weight_management.loader.manifest import FinalManifest, expected_manifest
 from vllm_omni.diffusion.weight_management.loader.overlay import OverlayPlan
 from vllm_omni.diffusion.weight_management.loader.quant import QuantizationPlan
@@ -218,6 +219,7 @@ class UnifiedLoader:
         self._adapters: PreparedAdapters | None = None
         self._overlay: OverlayPlan | None = None
         self._finalization: FinalizationPlan | None = None
+        self._hsdp: HSDPPlan | None = None
 
     def _construct(self) -> nn.Module:
         """Invoke registered, custom or Diffusers structure constructors without placement."""
@@ -309,6 +311,8 @@ class UnifiedLoader:
             )
             self._finalization = FinalizationPlan(model, self.ctx)
             self._finalization.record(catalog)
+            self._hsdp = HSDPPlan(model, self.ctx)
+            self._hsdp.record(model, catalog)
             if self._registry_settings_pending:
                 from vllm_omni.diffusion.registry import _configure_model
 
@@ -430,6 +434,7 @@ class UnifiedLoader:
             self._quantization,
             overlay=self._overlay,
             finalization=self._finalization,
+            hsdp=self._hsdp,
         )
         self._writer.write(storage, transaction)
 
