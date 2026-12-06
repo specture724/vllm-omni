@@ -38,9 +38,9 @@ def _peak(permanent=()):
 def _events(caplog):
     """Read only the required producer's public event fields."""
     return [
-        dict(field.split("=", 1) for field in record.getMessage().split()[1:])
+        dict(field.split("=", 1) for field in record.getMessage().split("write_transient_peak ", 1)[1].split())
         for record in caplog.records
-        if record.getMessage().startswith("write_transient_peak ")
+        if "write_transient_peak " in record.getMessage()
     ]
 
 
