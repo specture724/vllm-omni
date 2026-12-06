@@ -131,7 +131,7 @@ def _check_component_fit(
     rank: int,
     units: dict[str, Unit],
 ) -> None:
-    """Reject a host component exceeding this machine's minimum known capacity."""
+    """Reject rank-local host content exceeding this machine's known capacity."""
     local = next((record for record in topology.records if record.rank == rank), None)
     if local is None:
         return
@@ -143,7 +143,12 @@ def _check_component_fit(
     if not observations:
         return
     for name in dict.fromkeys(unit.component for unit in units.values()):
-        names = {tensor for unit in units.values() if unit.component == name for tensor in unit.tensors}
+        names = {
+            tensor
+            for unit in units.values()
+            if unit.component == name and unit.transport is Transport.RANK_LOCAL
+            for tensor in unit.tensors
+        }
         total = sum(storage_span(t.shape, t.dtype, t.stride) for t in catalog.entries[name].tensors if t.name in names)
         if total > min(observations):
             raise PlanningError(

@@ -265,20 +265,23 @@ def test_capacity_observations_only_guard_fit_and_never_change_layout():
         LocalRecord(1, 13, "host", "machine", None, (), 20_000, "test"),
         LocalRecord(2, 14, "other", "elsewhere", None, (), 1, "test"),
     )
-    decl = ComponentDecl("dit", "dit", "dit", repeated_blocks=("blocks",))
-    document = policy(dit={"mode": "layer", "weight_transfer": "allgather"})
-    first, _ = plan(inputs(decl), document, ranks=3, records=records)
+    declarations = (
+        ComponentDecl("dit", "dit", "dit", repeated_blocks=("blocks",)),
+        ComponentDecl("vae", "vae", "vae"),
+    )
+    document = policy(dit={"mode": "layer", "weight_transfer": "allgather"}, vae={"mode": "module"})
+    first, _ = plan(inputs(*declarations), document, ranks=3, records=records)
     second, _ = plan(
-        inputs(decl),
+        inputs(*declarations),
         document,
         ranks=3,
         records=tuple(replace(r, pid=r.pid + 100, available_bytes=5000) for r in records),
     )
     assert first.units == second.units and first.rings == second.rings
     assert first.collective_signature() == second.collective_signature()
-    with pytest.raises(PlanningError, match="dit.*local capacity|local capacity.*dit"):
-        plan(inputs(decl), document, ranks=3, records=(replace(records[0], available_bytes=100),))
-    plan(inputs(decl), document, ranks=3, records=(replace(records[0], available_bytes=None),))
+    with pytest.raises(PlanningError, match="vae.*local capacity|local capacity.*vae"):
+        plan(inputs(*declarations), document, ranks=3, records=(replace(records[0], available_bytes=100),))
+    plan(inputs(*declarations), document, ranks=3, records=(replace(records[0], available_bytes=None),))
 
 
 def test_failed_later_group_does_not_publish_earlier_binding(monkeypatch):
@@ -521,3 +524,78 @@ def test_data_only_blocks_do_not_create_empty_streaming_units(on_missing):
     assert not actual.units and not actual.rings
     assert actual.components["dit"].fully_resident
     assert all(actual.placement(tensor.name).residency == "device" for tensor in tensors)
+
+
+@pytest.mark.parametrize("cold_start", ["thin", "full_then_trim"])
+def test_sharded_cold_start_uses_actual_host_admission(cold_start):
+    from vllm_omni.diffusion.weight_management.errors import HostCapacityError
+    from vllm_omni.diffusion.weight_management.host.admission import admit
+    from vllm_omni.diffusion.weight_management.host.election import ElectionRecord
+    from vllm_omni.diffusion.weight_management.host.record import LocalRecord
+    from vllm_omni.diffusion.weight_management.host.share import SharePlan
+
+    gib = 1024**3
+    model = inputs(ComponentDecl("dit", "dit", "dit", repeated_blocks=("blocks",)))
+    model.dit.blocks = nn.ModuleList(Block(gib // 16) for _ in range(32))
+    catalog = build_catalog(model)
+    catalog.entries["dit"].shapes_final = cold_start == "thin"
+    context = replace(make_startup_context(), world_size=8)
+    context.od_config.model_class_name = "MiniMaxH3Pipeline"
+    base = topology()
+    records = tuple(
+        LocalRecord(rank, 100 + rank, f"host{rank}", f"machine{rank}", None, (), 4 * gib, "fixture")
+        for rank in range(8)
+    )
+    topo = replace(base, world_size=8, records=records, coordinates=base.coordinates * 8)
+    actual = UnifiedOffloader(context).plan(
+        catalog, topo, policy(dit={"mode": "layer", "weight_transfer": "allgather"})
+    )
+    assert actual.components["dit"].cold_start == cold_start
+    demand = build_layout(actual.host_request(), expected_manifest(catalog)).demand()
+    assert demand.shard_bytes == gib
+    required = (
+        demand.local_bytes
+        + demand.shard_bytes
+        + demand.cold_extra_bytes
+        + demand.staging_bytes
+        + demand.transient_bytes
+    )
+    assert required == (5 * gib // 2 if cold_start == "thin" else 39 * gib // 4)
+    sharing = SharePlan(topo.deployment_id, False, (), (None,) * 8, (None,) * 8)
+    elections = tuple(
+        ElectionRecord(rank, "none", None, None, None, None, None, None, demand, None) for rank in range(8)
+    )
+    if cold_start == "thin":
+        admit(topo, sharing, elections)
+    else:
+        with pytest.raises(HostCapacityError, match="host capacity exceeded"):
+            admit(topo, sharing, elections)
+    enough = replace(topo, records=tuple(replace(record, available_bytes=required) for record in records))
+    admit(enough, sharing, elections)
+    below = replace(topo, records=tuple(replace(record, available_bytes=required - 1) for record in records))
+    with pytest.raises(HostCapacityError, match="host capacity exceeded"):
+        admit(below, sharing, elections)
+
+
+@pytest.mark.parametrize("kind", ["module", "remainder"])
+def test_allgather_still_rejects_oversized_rank_local_content(kind):
+    from vllm_omni.diffusion.weight_management.host.record import LocalRecord
+
+    gib = 1024**3
+    role = "vae" if kind == "module" else "text_encoder"
+    declarations = (
+        ComponentDecl("dit", "dit", "dit", repeated_blocks=("blocks",)),
+        ComponentDecl("aux", role, "aux", repeated_blocks=("blocks",)),
+    )
+    model = inputs(*declarations)
+    model.aux.tail = Block(5 * gib // 4)
+    document = policy(
+        dit={"mode": "layer", "weight_transfer": "allgather"},
+        aux={"mode": "module"} if kind == "module" else {"mode": "layer", "weight_transfer": "allgather"},
+    )
+    records = tuple(
+        LocalRecord(rank, 100 + rank, f"host{rank}", f"machine{rank}", None, (), 4 * gib, "fixture")
+        for rank in range(8)
+    )
+    with pytest.raises(PlanningError, match="aux.*unsharded host component part"):
+        plan(model, document, ranks=8, records=records)
