@@ -1545,7 +1545,7 @@ class MiniMaxH3Pipeline(
             self._vdn.check_serving_contract(partition=self.partition, od_config=od_config)
             # The hybrid modules must exist before the branch tensors stream in.
             self.transformer.enable_vdn(self._vdn.config)
-        if self._vdn is None and not modular:
+        if self._vdn is None and not modular and not self._unified_weights:
             self._regenerate = resolve_regenerate_adapter(od_config, self.transformer)
         if self._regenerate is not None:
             self._regenerate.check_serving_contract(partition=self.partition, od_config=od_config)
@@ -1862,11 +1862,11 @@ class MiniMaxH3Pipeline(
             if component is None:
                 raise ValueError(f"MiniMax-H3 component {prefix.removesuffix('.')!r} is disabled in this deployment")
             stream = ((name[len(prefix) :], tensor) for name, tensor in grouped_weights)
-            if prefix == "transformer." and self._vdn is not None:
+            if prefix == "transformer." and self._vdn is not None and not getattr(self, "_unified_weights", False):
                 stream = self._vdn.apply(stream)
             if prefix == "transformer." and self._regenerate is not None:
                 stream = self._regenerate.apply(stream)
-            if prefix == "transformer." and self._fasth3 is not None:
+            if prefix == "transformer." and self._fasth3 is not None and not getattr(self, "_unified_weights", False):
                 # Fuse before the model shards anything, which is also the only
                 # point where the checkpoint's fused QKV/MLP layouts are intact.
                 stream = self._fasth3.apply(stream)
@@ -1891,9 +1891,9 @@ class MiniMaxH3Pipeline(
             if component is None:
                 continue
             loaded_with_prefix.update(f"{component_name}.{name}" for name, _ in component.named_parameters())
-        if self._vdn is not None:
+        if self._vdn is not None and not getattr(self, "_unified_weights", False):
             self._vdn.validate(transformer_loaded, self.transformer.vdn_parameter_names())
-        if self._fasth3 is not None:
+        if self._fasth3 is not None and not getattr(self, "_unified_weights", False):
             # load_weights only warns on a parameter the model does not have, so
             # close the adapter against what the DiT actually consumed.
             self._fasth3.validate_fully_applied(transformer_loaded)

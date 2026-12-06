@@ -4,6 +4,7 @@
 
 from dataclasses import replace
 from datetime import timedelta
+from pathlib import Path
 
 import pytest
 import torch
@@ -17,6 +18,7 @@ from tests.diffusion.weight_management.loader.test_quant import QuantShardedPlan
 from tests.diffusion.weight_management.loader.test_writer import Storage, Transaction
 from tests.helpers.distributed import collective_context, configure_cpu_collective_worker
 from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
+from vllm_omni.diffusion.lora.manager import LoRABackend
 from vllm_omni.diffusion.model_loader.construct import WeightSource, declare_weights
 from vllm_omni.diffusion.weight_management.components import ComponentDecl, declare_components
 from vllm_omni.diffusion.weight_management.errors import WriteError
@@ -82,7 +84,7 @@ class CollectivePipeline(nn.Module):
         declare_weights(self.part, sources=WeightSource(str(root), files=("model.safetensors",)))
 
 
-def collective_worker(rank, root, init_file, mode, queue):
+def collective_worker(rank, root, init_file, mode, queue, fused=False):
     """Run the public Loader against actual TP groups in an isolated CPU process."""
     from vllm_omni.diffusion.distributed.parallel_state import (
         destroy_distributed_environment,
@@ -112,6 +114,9 @@ def collective_worker(rank, root, init_file, mode, queue):
         enforce_eager=True,
         parallel_config=DiffusionParallelConfig(tensor_parallel_size=2, sequence_parallel_size=2, ulysses_degree=2),
     )
+    if fused:
+        config.lora_path = str(Path(root) / "adapter.safetensors")
+        config.lora_backend = LoRABackend.DISTILL
     loader = UnifiedLoader(replace(make_startup_context(rank=rank, world_size=4), od_config=config))
     events: list[tuple[str, int]] = []
     refs: list[StorageWeakRef] = []
@@ -138,7 +143,8 @@ def collective_worker(rank, root, init_file, mode, queue):
 
         def observed(file, header, *args):
             """Record real payload materialization without retaining source tensors."""
-            reads.append(header.name)
+            if "lora_" not in header.name:
+                reads.append(header.name)
             return read(file, header, *args)
 
         preflight.reader_state._read = observed
@@ -153,11 +159,15 @@ def collective_worker(rank, root, init_file, mode, queue):
                 layer = model.part[rank // 2]
                 if rank % 2 == 0:
                     assert layer.weight.is_meta
-                    assert layer.weight_scale.item() == (12 if rank < 2 else 32)
+                    assert layer.weight_scale.item() == (12 if rank < 2 else 32) + (2 if fused else 0)
                 else:
                     assert layer.weight_scale.is_meta
                     values = torch.arange(1.0, 13.0) if rank < 2 else torch.arange(21.0, 33.0)
-                    expected = values.reshape(4, 3).chunk(2)[rank % 2] * 16 / (12 if rank < 2 else 32)
+                    expected = (
+                        (values.reshape(4, 3).chunk(2)[rank % 2] + (2 if fused else 0))
+                        * 16
+                        / ((12 if rank < 2 else 32) + (2 if fused else 0))
+                    )
                     assert torch.equal(layer.weight, expected.to(torch.int8).t())
                 assert layer.processed
                 scale = None
@@ -173,8 +183,9 @@ def collective_worker(rank, root, init_file, mode, queue):
         destroy_distributed_environment()
 
 
+@pytest.mark.parametrize("fused", [False, True])
 @pytest.mark.parametrize("mode", ["shared", "mismatch", "sharded", "sharded_mismatch"])
-def test_collective_statistics_processing_order_and_meta_read_elision(tmp_path, mode):
+def test_collective_statistics_processing_order_and_meta_read_elision(tmp_path, mode, fused):
     """Parallel owners run complete TP tiles; mixed real/dummy statistics fail early."""
     save_file(
         {
@@ -183,10 +194,21 @@ def test_collective_statistics_processing_order_and_meta_read_elision(tmp_path, 
         },
         tmp_path / "model.safetensors",
     )
+    if fused:
+        save_file(
+            {
+                f"part.{index}.lora_{role}.weight": value
+                for index in range(2)
+                for role, value in (("A", torch.ones(1, 3)), ("B", torch.ones(4, 1) * 2))
+            },
+            tmp_path / "adapter.safetensors",
+        )
     context = collective_context("cpu")
     queue = context.Queue()
     workers = [
-        context.Process(target=collective_worker, args=(rank, str(tmp_path), str(tmp_path / "dist"), mode, queue))
+        context.Process(
+            target=collective_worker, args=(rank, str(tmp_path), str(tmp_path / "dist"), mode, queue, fused)
+        )
         for rank in range(4)
     ]
     try:
@@ -209,5 +231,7 @@ def test_collective_statistics_processing_order_and_meta_read_elision(tmp_path, 
         else:
             assert result["events"] == [("before", 0), ("after", 0), ("before", 1), ("after", 1)]
             assert result["reads"] == [f"{rank // 2}.weight"]
-            assert result["scale"] == (None if mode.startswith("sharded") else 12 if rank < 2 else 32)
+            assert result["scale"] == (
+                None if mode.startswith("sharded") else (12 if rank < 2 else 32) + (2 if fused else 0)
+            )
             assert result["tp"] == ((0, 1) if rank < 2 else (2, 3))

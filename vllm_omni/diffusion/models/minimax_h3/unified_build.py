@@ -57,7 +57,29 @@ def validate_native_profile(config: OmniDiffusionConfig, *, decoder: bool = Fals
 
         if not isinstance(quant_config, (OnlineQuantizationConfig, ComponentQuantizationConfig)):
             unsupported.append("quantization_config (requires registered online output layouts)")
-    for key in ("lora_path", "max_lora_rank", "controlnet_model_path", "kv_offload_config"):
+    lora_path = getattr(config, "lora_path", None)
+    if lora_path:
+        from .fasth3 import _is_fasth3_release, _resolve_adapter_file, _safetensors_metadata
+        from .vdnh3 import VDN_CHECKPOINT
+
+        paths = [lora_path] if isinstance(lora_path, str) else list(lora_path)
+        accepted = len(paths) == 1 and not decoder
+        for path in paths:
+            root = Path(path)
+            if (root / VDN_CHECKPOINT / "model_spec.json").is_file():
+                root = root / VDN_CHECKPOINT
+            spec = root / "model_spec.json"
+            vdn = spec.is_file() and any(
+                transform.get("type") == "hybrid_attention"
+                for transform in json.loads(spec.read_text(encoding="utf-8")).get("transforms", ())
+            )
+            file = None if vdn else _resolve_adapter_file(path)
+            accepted = accepted and (vdn or file is not None and _is_fasth3_release(_safetensors_metadata(file)))
+        if not accepted:
+            unsupported.append(
+                "lora_path (requires a released FastH3 or VDN fusion-only artifact on the generation pipeline)"
+            )
+    for key in ("max_lora_rank", "controlnet_model_path", "kv_offload_config"):
         if getattr(config, key, None):
             unsupported.append(key)
     if not config.enforce_eager:

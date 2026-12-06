@@ -555,7 +555,8 @@ class UnifiedOffloader:
                 max(
                     (storage_span(tensors[name].shape, tensors[name].dtype, tensors[name].stride) for name in owners),
                     default=0,
-                ),
+                )
+                + catalog.write_transient.adapter_delta_bytes,
             ),
             all(entry.shapes_final for entry in catalog.entries.values()),
         )

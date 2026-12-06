@@ -227,9 +227,15 @@ omni = Omni(
 `module` stages text encoders and DiT while VAEs remain resident; `none` keeps
 all weights resident. Legacy remains the default. The Loader accepts registered
 CUDA per-tensor online FP8 with Cutlass; other quantization methods fail during
-construction until their final layouts are registered. Modular releases,
-adapters, optional sidecars, ControlNet and learned/replacement decoders
-are rejected before their tensor reads. This profile makes no performance or
+construction until their final layouts are registered. Released FastH3 and VDN
+fusion-only paths have header-only constructors that retain native serving
+checks and create VSA/VDN modules on meta. The unified Reader fuses their
+original checkpoint tensors and supplies branch/gate assignments; legacy keeps
+its eager fusion streams. Ordinary PEFT, PDD, regenerate adapters, modular
+releases, optional sidecars, ControlNet and learned/replacement decoders are
+rejected before their tensor reads. Generated adapter arithmetic tests establish
+the loading foundation; actual native adapter inference still requires the
+compatible release assets and model-output gates. This profile makes no performance or
 quality claim. Module-offload acceptance is separate from resident inference.
 
 The CPU fixture tests in

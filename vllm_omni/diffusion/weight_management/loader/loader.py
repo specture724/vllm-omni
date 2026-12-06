@@ -29,6 +29,8 @@ from vllm_omni.diffusion.weight_management.errors import (
     WeightStackError,
 )
 from vllm_omni.diffusion.weight_management.interfaces import HostStorage, LoadTransaction, StartupContext
+from vllm_omni.diffusion.weight_management.loader.adapters import prepare_adapters
+from vllm_omni.diffusion.weight_management.loader.adapters.types import PreparedAdapters
 from vllm_omni.diffusion.weight_management.loader.catalog import (
     ComponentFacts,
     _infer,
@@ -210,6 +212,7 @@ class UnifiedLoader:
         self._writer: NativeWriter | None = None
         self._quantization: QuantizationPlan | None = None
         self._registry_settings_pending = False
+        self._adapters: PreparedAdapters | None = None
 
     def _construct(self) -> nn.Module:
         """Invoke existing native/custom constructors without device or sleep pools."""
@@ -236,14 +239,12 @@ class UnifiedLoader:
         """Request later rule/quant/overlay producers only when the model needs them."""
         assert self.context is not None
         declarations = _DECLARATIONS.get(model, ())
-        unsupported = (
-            bool(getattr(self.ctx.od_config, "max_lora_rank", None))
-            or bool(getattr(self.ctx.od_config, "lora_path", None))
-            or any(declaration.fixed_adapters for declaration in declarations)
+        unsupported = bool(getattr(self.ctx.od_config, "max_lora_rank", None)) or any(
+            adapter.apply == "overlay" for declaration in declarations for adapter in declaration.fixed_adapters
         )
         if unsupported:
             raise StackUnavailableError(
-                "quant/adapter/overlay construction producers are unavailable",
+                "dynamic adapter and fixed overlay construction producers are unavailable",
                 phase="build_structure",
                 fix="use --weight-backend legacy",
             )
@@ -302,12 +303,19 @@ class UnifiedLoader:
                 _configure_model(model, self.ctx.od_config)
                 self._registry_settings_pending = False
                 context.check_violations()
+            self._adapters = prepare_adapters(self.ctx, model, catalog)
+            catalog.write_transient = TransientNeed(
+                max(catalog.write_transient.adapter_delta_bytes, self._adapters.peak_bytes),
+                catalog.write_transient.quant_layer_bytes,
+            )
+            context.check_violations()
             context.seal()
             self._catalog = catalog
             return model, catalog
         except BaseException as exc:
             context.__exit__(type(exc), exc, exc.__traceback__)
             self._quantization = None
+            self._adapters = None
             self._closed = True
             if isinstance(exc, Exception) and not isinstance(exc, WeightStackError):
                 raise ConstructionError(
@@ -326,7 +334,7 @@ class UnifiedLoader:
         self.context.check_violations()
         from vllm_omni.diffusion.weight_management.components import pipeline_of
 
-        reader = NativeReader(self.ctx, self.context.trap)
+        reader = NativeReader(self.ctx, self.context.trap, adapters=self._adapters)
         try:
             model = pipeline_of(catalog)
             manifest = expected_manifest(
@@ -400,3 +408,4 @@ class UnifiedLoader:
             if self.context is not None:
                 self.context.close()
             self._quantization = None
+            self._adapters = None

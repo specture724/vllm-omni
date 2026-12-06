@@ -110,7 +110,10 @@ class CatalogEntry:
 
 @dataclass(frozen=True)
 class TransientNeed:
-    """Byte upper bounds for adapter deltas and one layer's pre-quantization parameters."""
+    """Bound adapter reconstruction/read scratch and one layer's pre-quantization parameters.
+
+    Adapter bytes conservatively bound both device fusion and host factor reads.
+    """
 
     adapter_delta_bytes: int
     quant_layer_bytes: int

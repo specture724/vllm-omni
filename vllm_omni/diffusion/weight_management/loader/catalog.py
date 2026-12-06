@@ -307,7 +307,7 @@ class _Tensor:
     persistent: bool
 
 
-_ADAPTER_FORMATS = frozenset(("diffusers", "kohya", "fasth3", "vdn", "ltx_phase", "longcat_dmd"))
+_ADAPTER_FORMATS = frozenset(("diffusers", "kohya", "fasth3", "vdn"))
 _ROLES = frozenset(("dit", "text_encoder", "image_encoder", "audio_encoder", "vae", "other"))
 
 

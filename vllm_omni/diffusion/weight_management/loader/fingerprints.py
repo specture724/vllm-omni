@@ -67,9 +67,9 @@ LEGACY_READERS = (
     LegacyReader(
         _H3 + "pipeline_minimax_h3.MiniMaxH3Pipeline.load_weights",
         "minimax_h3",
-        "dd44435bc284dd7331aebb2fea67b5571eb01bcb68571455f448e264159c4c81",
+        "28851a002d51cce5e01f1d1a4c6efc0efcfa1836a9fe5ab49540fcee98d0a661",
         _WRITER + "write",
-        "Native pipeline writer is retained and invoked by unified materialization.",
+        "NativeWriter retains the native writer; NativeReader._read_source owns unified adapter fusion.",
     ),
     LegacyReader(
         _H3 + "encoder.MiniMaxH3Qwen3VLEncoder.load_weights",
@@ -139,20 +139,20 @@ LEGACY_READERS = (
         "minimax_h3",
         "3963396ea1c00a1b00786a154b65eeb8e6915ddc17e7e66ca216da065212d952",
         None,
-        "Native unified profile rejects lora_path; this optional adapter reader remains legacy-only.",
+        "Native unified rejects ordinary turbo LoRA; this optional reader remains legacy-only.",
     ),
     LegacyReader(
         _H3 + "lora.load_minimax_h3_native_adapter",
         "minimax_h3",
         "00e52162836f274d889462426896f09f3b0c9800950771f78763f9ce6c675712",
         None,
-        "Native unified profile rejects lora_path; native adapter conversion is not migrated.",
+        "Native unified rejects ordinary dynamic adapters; native adapter conversion remains legacy-only.",
     ),
     LegacyReader(
         _H3 + "pdd_lora.load_minimax_h3_pdd_lora",
         "minimax_h3",
         "a431a2956d0b790d6b6d1cdc997c2213f4fe2b1c761c587ba8c281dc30674189",
         None,
-        "Native unified profile rejects lora_path; distilled PDD loading/fusion remains legacy-only.",
+        "Native unified rejects PDD paths; distilled PDD loading/fusion remains legacy-only.",
     ),
 )

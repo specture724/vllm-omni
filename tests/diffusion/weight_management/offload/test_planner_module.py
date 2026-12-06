@@ -183,7 +183,7 @@ def test_dtype_layout_data_residency_and_transients(offloader, module_policy):
     assert plan.components["dit"].resident_tensors == ("dit.data",)
     assert plan.placement("dit.data").residency == "device" and plan.device_demand.resident_bytes == 14
     assert plan.device_demand.write_transient_bytes == 28
-    assert plan.host_request().transient_bytes == 26 and not plan.host_request().shapes_final
+    assert plan.host_request().transient_bytes == 26 + 11 and not plan.host_request().shapes_final
 
 
 def test_planning_is_pure_and_selection_receives_declaration_order(offloader, module_policy, monkeypatch):

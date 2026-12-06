@@ -1093,6 +1093,9 @@ class DiffusionWorker:
                 lora_application=self.od_config.lora_application,
             )
         elif lora_backend == LoRABackend.DISTILL:
+            if is_unified(self.od_config):
+                logger.info("Distilled LoRA was fused by the unified Reader during startup.")
+                return
             if hasattr(pipeline, "load_lora_weights"):
                 scales = self.od_config.lora_scale
                 if any(scale > 1.0 for scale in (scales if isinstance(scales, list) else [scales])):

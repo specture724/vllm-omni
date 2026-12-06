@@ -165,7 +165,7 @@ setup statements. D06 suppresses only their eager parameter initialization
 during CONSTRUCT. Legacy prefetch retry behavior remains unchanged.
 
 The structure factory does not imply a complete loading implementation.
-Unavailable quantization, adapter, and overlay producers fail explicitly.
+Unavailable quantization, dynamic-adapter, and overlay producers fail explicitly.
 Dense native safetensors use the preflight and materialization paths below.
 Other unsupported loading producers fail explicitly; construction alone does
 not establish that a model's native sources and writers are available.
@@ -343,6 +343,51 @@ tensors. Concurrent prefetch and other checkpoint formats remain deferred.
 `loader/test_reader.py` and `loader/test_manifest.py` use generated real
 safetensors files to verify these contracts. Passing preflight does not imply
 native H3 inference or CPU offload.
+
+## Startup adapter fusion
+
+`loader/adapters/` implements header-only diffusers, Kohya, released FastH3,
+and VDN converters. The registry claims specific native release identities
+before generic factor signatures. User fusion precedes declared fused fixed
+adapters; intrinsic alpha/rank is applied once, and fusion requires
+`lora_scale=1`. Ordinary PEFT and fixed overlays require their separate
+construction producers.
+
+Loader prepares immutable file references and ordered operations after catalog
+assembly, before placement. Preflight reuses those references, checks source
+stamps, target keys and shapes, assignment collisions, and native branch
+coverage before writing. Already quantized source tensors reject dense fusion;
+registered online quantization still receives dense fused preweights.
+
+Both ordinary and rule-table readers attach operations to original checkpoint
+names before renames, merges, grouped layouts or native TP slicing. Only a
+materialized target reconstructs its delta. Meta destinations read neither base
+nor adapter payload. Full delta reconstruction preserves the legacy product
+shape while the base read covers only the selected view. Temporary factors and
+deltas are released per target, without a persistent payload cache.
+
+Generic combination rounds both operands to stage dtype. FastH3 reconstructs
+and adds in fp32, then returns checkpoint dtype. VDN retains each sorted
+adapter's checkpoint-dtype addition separately, before later stage casts.
+Collapsing VDN deltas would change bf16 rounding. Native assignment and branch
+headers join the same contiguous component and Unit ordering as base weights.
+The original native TP loaders and online quantizers remain the only writers.
+
+Component identities include ordered adapter provenance, selected headers,
+format arithmetic and fused mode. They exclude resolved cache paths, payload
+bytes and runtime adapters. Adapter scratch bounds include live factor uploads,
+widening, products, layout copies, selected base/output casts and index tiles.
+Device admission adds this bound to existing quantization scratch. Host
+admission conservatively adds the same adapter bound to the largest selected
+checkpoint-input bound, preserving the existing quant-layer maximum.
+
+`loader/test_adapters.py` compares generated native fixtures with unchanged
+legacy arithmetic, including stage/checkpoint dtype differences, sequential VDN
+rounding, TP views, rule transforms, fixed order, identities and read elision.
+The CUDA packet in `loader/test_adapters_gpu.py` compares native column/row TP
+loaders and per-tensor FP8 bytes/scales at TP1 and TP2 with resident and host
+targets. Passing generated linear fixtures does not establish native H3 adapter
+inference quality or another pipeline's migration.
 
 ## Native materialization
 
