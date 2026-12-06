@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Bounded CUDA packet for fused native TP loaders and per-tensor FP8 outputs."""
 
 import json
 from dataclasses import replace
@@ -40,10 +39,7 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, *hardware_marks(res
 
 
 class NativeFusionPipeline(nn.Module):
-    """Keep the original vLLM column and row TP loaders and online quantization."""
-
     def __init__(self, root):
-        """Declare two independent native layers from one dense source."""
         super().__init__()
         quant = build_quant_config("fp8")
         self.transformer = nn.ModuleList(
@@ -60,7 +56,6 @@ class NativeFusionPipeline(nn.Module):
 
 
 def fusion_worker(rank, root, tp, placement):
-    """Compare full-load/fuse/TP/quantize with the complete unified writer on CUDA."""
     root = Path(root)
     device = current_omni_platform.get_torch_device(rank)
     current_omni_platform.set_device(device)
@@ -111,14 +106,12 @@ def fusion_worker(rank, root, tp, placement):
         adapter_read = preflight.reader_state.read_adapter
 
         def observed(file, header, plan):
-            """Verify prior layer factor storage expires before the next base input."""
             if header.key.endswith(".weight") and "lora_" not in header.key:
                 assert all(ref.expired() for ref in refs)
             reads.append((header.key, tuple(plan.meta.shape)))
             return read(file, header, plan)
 
         def observed_adapter(reference, target_device):
-            """Track actual uploaded factor storage without retaining tensors."""
             result = adapter_read(reference, target_device)
             refs.append(StorageWeakRef(result.untyped_storage()))
             return result
@@ -164,7 +157,6 @@ def fusion_worker(rank, root, tp, placement):
 @pytest.mark.parametrize("tp", [1, 2])
 @pytest.mark.parametrize("placement", ["resident", "host"])
 def test_fused_native_fp8_bytes_and_scales_at_tp1_and_tp2(tmp_path, tp, placement):
-    """Use generated tiny adapters, actual CUDA factors and the original TP writers."""
     if not current_omni_platform.is_cuda() or current_omni_platform.get_device_count() < tp:
         pytest.skip("requires allocated CUDA devices")
     (tmp_path / "config").mkdir()

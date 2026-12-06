@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Reader fusion owns unified startup; legacy retains eager fusion and distill."""
 
 ROW = "C16"
 PR = "02-7"

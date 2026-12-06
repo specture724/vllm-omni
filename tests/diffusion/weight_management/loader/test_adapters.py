@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Generated adapters exercise header preparation and lazy checkpoint fusion."""
 
 from dataclasses import replace
 from types import SimpleNamespace
@@ -364,7 +363,6 @@ def test_fused_fixed_adapters_follow_user_order_and_change_identity(tmp_path):
 
 def test_alpha_kohya_and_stale_factor_stamp(tmp_path):
     model, catalog, ctx, declaration, base, a, b = setup_reader(tmp_path)
-    # A root-level linear has no flattened child name, so use its explicit dotted target.
     save_file(
         {"transformer.lora_down.weight": a, "transformer.lora_up.weight": b, "transformer.alpha": torch.tensor(4.0)},
         tmp_path / "adapter.safetensors",

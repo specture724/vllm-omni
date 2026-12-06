@@ -1015,7 +1015,6 @@ class NativeReader:
             owner = owners[0]
             header = replace(term.value.header, name=name[len(owner.binding) + 1 :] if owner.binding else name)
             file = replace(term.value.file, tensors=(header,))
-            # A declarative origin keeps resolved cache paths out of component identity.
             manifest = next(manifest for manifest in self.adapters.manifests if entry in manifest.entries)
             origin = manifest.location
             source = (
@@ -1090,7 +1089,6 @@ class NativeReader:
             if operation.format.name == "vdn" and isinstance(term, LowRank) and term.layout in ("q", "k", "v"):
                 mask = torch.empty(plan.meta.numel(), dtype=torch.bool, device=delta.device)
             if mask is None and plan.layout is not None:
-                # Compact selection must not retain unused full-delta storage.
                 selected = delta.as_strided(plan.meta.shape, plan.layout.stride(), plan.layout.storage_offset()).clone(
                     memory_format=torch.contiguous_format
                 )

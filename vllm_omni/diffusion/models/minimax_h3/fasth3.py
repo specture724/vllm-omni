@@ -476,8 +476,6 @@ def _reconstruct_patch(patch: _ParamPatch, *, head_dim: int, device: torch.devic
         else:
             a, b = patch.low_rank[patch.layout]
             if patch.layout == _SWAP_HALVES:
-                # Permuting the rows of B permutes the rows of the product,
-                # so swap the rank-64 factor instead of the full delta.
                 b = _swap_halves(b)
             delta = MiniMaxH3WeightFusion._widen(b, device) @ MiniMaxH3WeightFusion._widen(a, device)
     if patch.diff is not None:
@@ -517,10 +515,6 @@ class FastH3ServingContract:
         from .unified_build import using_unified_weights
 
         if not using_unified_weights() and offload_enabled(od_config):
-            # A host-weight plan installs the transformer without going through
-            # load_weights(), which is where the fusion and its completeness
-            # check live. Serving base H3 weights under a four-step schedule
-            # would otherwise degrade output with nothing to signal it.
             raise ValueError(
                 "FastH3 is fused while the checkpoint streams in, so it cannot be combined with "
                 f"{resolve_offload_strategy(od_config).value} offload. Serve it without offload."
@@ -542,10 +536,8 @@ class FastH3ServingContract:
                     "FastH3 VSA supports local attention or pure Ulysses sequence parallelism; "
                     "ring/all-gather SP does not give the block-sparse kernel the complete packed sequence."
                 )
-            # Imported here because fasth3_checkpoint imports this module.
             from .fasth3_checkpoint import check_base_vsa_provider, check_scheduled_vsa_providers
 
-            # The fused gates run on tile64, the H3 default.
             check_base_vsa_provider(_resolve_dit_attention_spec(od_config), name=self.adapter_name, tile_size=64)
             check_scheduled_vsa_providers(od_config, name=self.adapter_name, tile_size=64)
         logger.info(
@@ -568,9 +560,6 @@ class FastH3ServingContract:
     def check_request(self, sampling: Any, *, video_shift: float, audio_shift: float) -> None:
         """Refuse a request that would sample the student off its rungs."""
         if sampling.lora_request is not None:
-            # The adapter is already in the weights and the dynamic LoRA manager
-            # is skipped, so nothing would apply the requested one. Serving the
-            # request anyway would quietly ignore it.
             raise OmniClientError(
                 f"this server fused {self.source} into the checkpoint at startup, so per-request "
                 "lora is unavailable; drop the lora field"
@@ -580,9 +569,6 @@ class FastH3ServingContract:
                 f"FastH3 is a four-step student and requires num_inference_steps={FASTH3_DENOISE_STEPS} "
                 "(one transformer forward per sigma interval)"
             )
-        # The checkpoint's per-modality shifts turn the release's positions into
-        # the noise levels the student was distilled at, so a request that moves
-        # them samples where it was never trained.
         extra = sampling.extra_args or {}
         for key, expected in (("flow_shift", video_shift), ("audio_flow_shift", audio_shift)):
             try:
