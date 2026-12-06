@@ -28,7 +28,7 @@ from tests.helpers.mark import hardware_marks
 from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
 from vllm_omni.diffusion.lora.loader import _apply_diffusers_lora_alpha_scaling, _prepare_lora_delta
 from vllm_omni.diffusion.lora.manager import LoRABackend
-from vllm_omni.diffusion.model_loader.construct import WeightSource, declare_weights
+from vllm_omni.diffusion.model_loader.construct import WeightSource, declare_weights, is_building_structure
 from vllm_omni.diffusion.weight_management.components import ComponentDecl, declare_components
 from vllm_omni.diffusion.weight_management.interfaces import WeightStack
 from vllm_omni.diffusion.weight_management.loader.loader import UnifiedLoader
@@ -54,8 +54,9 @@ class NativeFusionPipeline(nn.Module):
                 ),
             ]
         )
-        declare_components(self, (ComponentDecl("dit", "dit", "transformer"),))
-        declare_weights(self.transformer, sources=WeightSource(str(root), files=("model.safetensors",)))
+        if is_building_structure():
+            declare_components(self, (ComponentDecl("dit", "dit", "transformer"),))
+            declare_weights(self.transformer, sources=WeightSource(str(root), files=("model.safetensors",)))
 
 
 def fusion_worker(rank, root, tp, placement):
