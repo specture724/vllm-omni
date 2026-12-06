@@ -645,6 +645,8 @@ class _Startup:
             try:
                 _close_owner(resource)
             except BaseException as exc:
+                if resource is owner and owner is not None:
+                    fail_weight_runtime("startup owner cleanup failed", retained=(owner, exc))
                 if isinstance(exc, Exception):
                     logger.exception("startup resource cleanup failed")
                 elif cancellation is None:

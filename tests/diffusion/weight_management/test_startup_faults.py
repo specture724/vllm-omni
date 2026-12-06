@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import logging
+import traceback
 
 import pytest
 
@@ -189,6 +190,112 @@ def test_cleanup_does_not_replace_cancellation_or_enter_confirmation(interrupt, 
     assert factory.offloader is not None
     assert factory.offloader.slot_closed == 1
     assert factory.loader is not None
+    assert factory.loader.close_count == 1
+
+
+@pytest.fixture
+def cleanup_quarantine(monkeypatch):
+    from vllm_omni.diffusion.weight_management import startup
+
+    retained: list[tuple[object, ...]] = []
+    monkeypatch.setattr(startup, "_runtime_failure", None)
+    monkeypatch.setattr(startup, "_device_quarantine", [])
+    monkeypatch.setattr(startup, "_retain_until_exit", retained.append)
+    return retained
+
+
+@pytest.mark.parametrize("point", ["write", "point2_ready"])
+@pytest.mark.parametrize("cleanup", ["storage", "loader", "cache"])
+def test_cleanup_failure_preserves_startup_error_and_confirmation(
+    point, cleanup, monkeypatch, caplog, cleanup_quarantine
+):
+    from tests.diffusion.weight_management.fakes import FakeHostStorage, FakeLoader
+    from vllm_omni.diffusion.weight_management.group import GroupConfirmation
+    from vllm_omni.platforms import current_omni_platform
+
+    factory = FakeStackFactory()
+    group = GroupConfirmation(world_size=1)
+    exchanged = []
+    exchange = group.exchange
+
+    def record_exchange(point, message):
+        exchanged.append(point)
+        return exchange(point, message)
+
+    def fail_cleanup(resource):
+        raise OSError(f"{cleanup} cleanup failed")
+
+    monkeypatch.setattr(group, "exchange", record_exchange)
+    if cleanup == "storage":
+        monkeypatch.setattr(FakeHostStorage, "close", fail_cleanup)
+    elif cleanup == "loader":
+        monkeypatch.setattr(FakeLoader, "close", fail_cleanup)
+    else:
+        monkeypatch.setattr(type(current_omni_platform), "empty_cache", classmethod(fail_cleanup))
+    context = make_startup_context(stage_id=7, faults=FaultPlan.parse(point))
+    with caplog.at_level(logging.ERROR), pytest.raises(STEP_ERROR_TYPES[point]) as caught:
+        run_unified_startup(context, factory=factory, group=group)
+    error = caught.value
+    assert isinstance(error.__cause__, InjectedFault)
+    assert (error.stage_id, error.rank, error.world_size) == (7, 0, 1)
+    assert exchanged[-1] == ("point3_commit" if point == "write" else "point2_ready")
+    assert f"{cleanup} cleanup failed" in caplog.text
+    assert factory.offloader.slot_closed == 1
+    if cleanup == "storage":
+        assert len(cleanup_quarantine) == 1
+        owner, cleanup_error = cleanup_quarantine[0]
+        assert owner is factory.offloader.transaction
+        assert any(
+            frame.f_locals.get("resource") is factory.hwm.storage
+            for frame, _ in traceback.walk_tb(cleanup_error.__cause__.__traceback__)
+        )
+        from vllm_omni.diffusion.weight_management.startup import require_healthy_weight_process
+
+        with pytest.raises(LifecycleError, match="restart the process"):
+            require_healthy_weight_process()
+    else:
+        assert not cleanup_quarantine
+
+
+class CleanupCancelled(BaseException):
+    pass
+
+
+@pytest.mark.parametrize("interrupt", [KeyboardInterrupt, SystemExit, CleanupCancelled])
+@pytest.mark.parametrize("source", ["write", "storage"])
+def test_cleanup_does_not_replace_cancellation_or_enter_confirmation(
+    interrupt, source, monkeypatch, cleanup_quarantine
+):
+    from tests.diffusion.weight_management.fakes import FakeHostStorage, FakeLoader
+    from vllm_omni.diffusion.weight_management.group import GroupConfirmation
+
+    factory = FakeStackFactory()
+    group = GroupConfirmation(world_size=1)
+    exchanged = []
+    exchange = group.exchange
+
+    def record_exchange(point, message):
+        exchanged.append(point)
+        return exchange(point, message)
+
+    def cancel(*args, **kwargs):
+        raise interrupt("cancel startup")
+
+    def fail_loader_close(loader):
+        loader.close_count += 1
+        raise OSError("loader cleanup failed")
+
+    monkeypatch.setattr(group, "exchange", record_exchange)
+    monkeypatch.setattr(FakeLoader, "close", fail_loader_close)
+    if source == "write":
+        monkeypatch.setattr(FakeLoader, "write", cancel)
+    else:
+        monkeypatch.setattr(FakeHostStorage, "close", cancel)
+    context = make_startup_context(faults=None if source == "write" else FaultPlan.parse("write"))
+    with pytest.raises(interrupt, match="cancel startup"):
+        run_unified_startup(context, factory=factory, group=group)
+    assert exchanged[-1] == "point2_ready"
+    assert factory.offloader.slot_closed == 1
     assert factory.loader.close_count == 1
 
 
