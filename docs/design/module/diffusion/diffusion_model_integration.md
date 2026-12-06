@@ -154,6 +154,12 @@ map to existing parametrization originals before dtype and completeness checks,
 matching the legacy state-dictionary prehook. Decode-only and encode-only pruning,
 wrapper aliases and module classes match legacy construction. Native DiT and
 the custom 50-layer Qwen encoder retain their existing streamed writers.
+Native H3 block forwards read the per-layer reference-KV index only when a
+reference-KV state is active. Ordinary regional forwards reuse graphs across
+block indices without unused integer guards. Active reference-KV keeps the
+original layer routing; compile modes and Dynamo limits remain unchanged.
+`test_minimax_h3_compile.py` checks real CPU block forwards with static and
+dynamic settings through both regional compilation paths.
 Native DiT grouped QKV weights and row scales enter the existing parameter
 loader as separate Q/K/V descriptors. The loader selects TP rows and handles
 meta destinations before reading payloads. Serialized packed quantization
