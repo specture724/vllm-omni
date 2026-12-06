@@ -1,5 +1,19 @@
 # CPU Offloading
 
+## Implementation scope
+
+`legacy` remains the default. The three existing backends and their factory,
+discovery and lifecycle contracts below describe legacy execution. Opt-in
+unified weight management currently migrates native MiniMax-H3 video through
+the generic catalog, placement planner and runtime described in the
+[weight-management design](../../module/diffusion/weight_management.md).
+See the [overall RFC](https://github.com/vllm-project/vllm-omni/issues/9536),
+[offloader integration RFC](https://github.com/vllm-project/vllm-omni/issues/9877),
+and [configuration RFC](https://github.com/vllm-project/vllm-omni/issues/9878).
+The [user reference](../../../user_guide/diffusion/cpu_offload.md#unified-weight-management)
+documents presets, schema, host policy and translation. Legacy model support
+does not establish unified support or change any backend default.
+
 This document defines the shared architecture for diffusion CPU offloading.
 The offload strategies have separate user and design pages:
 

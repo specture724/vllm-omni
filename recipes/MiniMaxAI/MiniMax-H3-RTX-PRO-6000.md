@@ -1,5 +1,58 @@
 # MiniMax-H3 on RTX PRO 6000 Blackwell GPUs
 
+## Unified native video commands
+
+The existing commands, capacity figures and timings below describe the default
+legacy implementation. The unified forms here target native `FL2VA` video only.
+They have CPU parsing/selection checks and actual declared-group planning;
+SM120 output equivalence, memory capacity and speed remain separate hardware
+validation. They do not inherit the legacy measurements on this page.
+
+Use the same checkpoint and workload controls as the corresponding legacy
+profile. Keep the existing timeout, NUMA and process-launch environment where
+needed. Replace `/path/to/MiniMax-H3/FL2VA` with the local partition path.
+
+### 2 GPUs
+
+This explicitly stages AdaLN projections in place of the legacy SM120 automatic choice. Other DiT tensors stay resident.
+
+```bash
+vllm serve /path/to/MiniMax-H3/FL2VA --omni --task-type fl2va \
+  --trust-remote-code --num-gpus 2 --tensor-parallel-size 2 --usp 1 --ring 1 \
+  --text-encoder-tp-size 2 --vae-patch-parallel-size 2 \
+  --vae-parallel-mode tile --vae-use-tiling --diffusion-attention-backend CUDNN_ATTN \
+  --weight-backend unified \
+  --diffusion-offload-policy '{"components":{"dit":{"mode":"layer","units":"adaln"}}}'
+```
+
+### 4 GPUs
+
+This explicitly stages AdaLN projections in place of the legacy SM120 automatic choice. Other DiT tensors stay resident.
+
+```bash
+vllm serve /path/to/MiniMax-H3/FL2VA --omni --task-type fl2va \
+  --trust-remote-code --num-gpus 4 --tensor-parallel-size 2 --usp 2 --ring 1 \
+  --text-encoder-tp-size 4 --vae-patch-parallel-size 4 \
+  --vae-parallel-mode tile --vae-use-tiling --diffusion-attention-backend CUDNN_ATTN \
+  --weight-backend unified \
+  --diffusion-offload-policy '{"components":{"dit":{"mode":"layer","units":"adaln"}}}'
+```
+
+### 8 GPUs
+
+This explicitly stages AdaLN projections in place of the legacy SM120 automatic choice. Other DiT tensors stay resident.
+
+```bash
+vllm serve /path/to/MiniMax-H3/FL2VA --omni --task-type fl2va \
+  --trust-remote-code --num-gpus 8 --tensor-parallel-size 2 --usp 4 --ring 1 \
+  --text-encoder-tp-size 8 --vae-patch-parallel-size 8 \
+  --vae-parallel-mode tile --vae-use-tiling --diffusion-attention-backend CUDNN_ATTN \
+  --weight-backend unified \
+  --diffusion-offload-policy '{"components":{"dit":{"mode":"layer","units":"adaln"}}}'
+```
+
+See the [migration guide](../../docs/user_guide/diffusion/weight_management_migration.md) for VAE, token-refiner and resident-head differences. Ref2VA and the other optional features below retain their legacy scope.
+
 This recipe runs MiniMax-H3 in BF16 on 96 GiB RTX PRO 6000 Blackwell GPUs.
 The additional HBM over the RTX PRO 5000 profile removes the four-GPU
 minimum: two GPUs are enough to keep the model resident with TP2. Four and
@@ -8,6 +61,7 @@ CPU offload and distributed layerwise offload are not required in any of
 these configurations.
 
 Validated on:
+
 - Host: YLX Y762
 - GPUs: 8 × RTX PRO 6000 Blackwell (96 GiB)
 - Device order: default (`CUDA_VISIBLE_DEVICES` not set)
@@ -281,7 +335,7 @@ Peak memory falls by 11.05 GiB from two to four GPUs and by a further
 because all three configurations shard the DiT with TP2 and hold identical
 weights per GPU. Fitting the first two points gives:
 
-```
+```text
 peak HBM per GPU ≈ 55.4 GiB + 22.1 GiB / ulysses_degree
 ```
 

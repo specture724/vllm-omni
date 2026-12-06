@@ -1,5 +1,52 @@
 # MiniMax H3
 
+## Unified native video deployment
+
+`legacy` remains the default for all existing commands and measurements on this
+page. Native `FL2VA` video (`t2va` / `fl2va`) can opt into `unified` weight
+management. This does not migrate Ref2VA, the image pipeline, offline AdaLN
+sidecars, or every optional backend shown elsewhere in this recipe. Validate
+the supported native profile before serving those combinations.
+
+On SM120, legacy automatically stages compatible AdaLN weights. Unified has
+no such automatic model-specific choice: select the declared `adaln` group
+explicitly. This covers primary-block and final-layer projection linears;
+token-refiner and other DiT tensors remain resident.
+
+```bash
+vllm serve /path/to/MiniMax-H3/FL2VA --omni --task-type fl2va \
+  --weight-backend unified \
+  --diffusion-offload-policy '{"components":{"dit":{"mode":"layer","units":"adaln"}}}'
+```
+
+For a constrained-memory deployment that previously used ordinary blockwise
+offload, select the legacy-equivalent DiT/encoder layer modes and add VAE
+module offload to preserve the legacy VAE memory window:
+
+```bash
+vllm serve /path/to/MiniMax-H3/FL2VA --omni --task-type fl2va \
+  --weight-backend unified --enforce-eager \
+  --diffusion-offload-policy '{"components":{"dit":{"mode":"layer"},"text_encoder":{"mode":"layer"},"vae":{"mode":"module"}}}'
+```
+
+If whole components fit during their active phase, the corresponding module
+policy is:
+
+```bash
+vllm serve /path/to/MiniMax-H3/FL2VA --omni --task-type fl2va \
+  --weight-backend unified --enforce-eager \
+  --diffusion-offload-policy '{"components":{"dit":{"mode":"module"},"text_encoder":{"mode":"module"},"vae":{"mode":"module"}}}'
+```
+
+Whole-component transfers have a higher active-phase peak than block streaming;
+this is not a fallback when the active DiT itself cannot fit. These unified
+commands have CPU structure/selection checks, including actual AdaLN group
+planning. Existing SM120 measurements below describe legacy execution, not
+unified speed, output quality or capacity. See [migration differences](../../docs/user_guide/diffusion/weight_management_migration.md)
+for VAE, token-refiner and one-left resident-head behavior, and the [RTX PRO
+6000](MiniMax-H3-RTX-PRO-6000.md#unified-native-video-commands) / [RTX PRO
+5000](MiniMax-H3-RTX-PRO-5000.md#unified-native-video-commands) unified forms.
+
 > Joint video and audio generation with text, first/last keyframes, and
 > mixed image/video/audio references
 
@@ -1402,6 +1449,13 @@ tensors without weight version counters use the original computation. Both
 eager and compiled execution support projection reuse.
 Offload paths that replace weight storage can therefore reduce the hit rate.
 
+Under unified, cache identity uses logical weight-object identities and the
+committed model weight generation rather than storage addresses or tensor
+version counters. In-memory seeded results survive eviction/refill of the same
+objects, including inference-mode tensors. Adapter copies and object replacement
+invalidate them. The preceding version-counter and storage-replacement caveats
+describe legacy behavior.
+
 The runtime cache uses the shared `ExactProjectionCache` implementation; H3 owns
 its sidecar adaptation and projection weight offload. Other models can use the same
 [projection cache interface](../../docs/design/module/diffusion/diffusion_model_integration.md#exact-conditioning-projection-reuse).
@@ -1415,6 +1469,9 @@ For an A/B comparison, disable only this reuse at server startup:
 ```
 
 ### Default AdaLN weight offload
+
+This subsection describes **legacy only**. `minimax_h3_adaln_offload` is a
+legacy setting; unified uses the explicit policy shown [above](#unified-native-video-deployment).
 
 AdaLN weight offload is enabled automatically on **SM120** for unquantized BF16
 CUDA inference with the default exact result cache. The default uses each
@@ -1466,6 +1523,9 @@ Size the budget for both schedules:
 ```
 
 ### Optional offline sidecar
+
+Offline sidecars in this subsection remain legacy-only; they are not enabled
+by unified in-memory AdaLN result caching.
 
 An offline sidecar can seed the first projection results; it is not required to
 enable the default cache. Sidecars require native BF16 TP1 math and the same

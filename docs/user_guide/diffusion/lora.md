@@ -1,5 +1,42 @@
 # LoRA (Low-Rank Adaptation) Guide
 
+## Unified native H3 dynamic LoRA
+
+Native MiniMax-H3 video with `--weight-backend unified` reserves dynamic
+LoRA slots at startup with `--diffusion-max-lora-rank`. The public accepted
+values come from `typing.get_args(vllm.config.lora.MaxLoRARanks)`:
+**1, 8, 16, 32, 64, 128, 256, 320, 512**. Internal legacy capacities of 768
+and 1024 are not accepted public values for this flag. These slots do not grow
+when a later adapter exceeds the configured rank.
+
+```bash
+vllm serve /path/to/MiniMax-H3/FL2VA --omni --task-type fl2va \
+  --weight-backend unified --diffusion-offload layerwise \
+  --diffusion-max-lora-rank 128 --max-cpu-loras 2
+```
+
+The Python field is `max_lora_rank`; its default is `None`. Without an explicit
+rank or a startup PEFT adapter, dynamic LoRA is disabled: runtime additions and
+requests carrying `lora_request` are rejected with startup guidance. A startup
+`lora_backend="peft"` adapter may instead supply its rank through header-only
+inspection during structure construction, rounded to a supported capacity;
+argument parsing does not read adapter files. `max_cpu_loras=None` becomes 1,
+and values below 1 are rejected.
+
+A startup `distill` adapter still requires `lora_path` and can coexist with
+reserved dynamic slots. PEFT accepts one startup path. HSDP pre-sharded loading
+rejects both startup LoRA paths and dynamic ranks. The new rank flag requires
+`unified`; it does not change the legacy manager's allocation behavior.
+
+Adapter copies advance the model's weight generation, invalidating exact
+projection results. Rebinding the same tensor objects during offload/refill
+preserves those results; replacing a parameter or buffer object invalidates
+them. PyTorch forward hooks still disable projection reuse where required;
+the offloader's `HookRegistry` dispatcher does not itself disable reuse.
+
+The remaining model examples and growing-buffer description below retain their
+legacy behavior. They do not establish unified support for other pipelines.
+
 LoRA (Low-Rank Adaptation) enables fine-tuning diffusion models by adding trainable low-rank matrices to existing model weights. vLLM-Omni supports two LoRA backends: **PEFT** for PEFT-style adapters, and **Distill** usually for few-steps inference. **PEFT** backend allows you to customize model behavior without modifying the base model weights. **Distill** backend fuses LoRA weights into the base model at initialization.
 
 ## Overview

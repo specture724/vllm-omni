@@ -23,6 +23,12 @@ last_reviewed: 2026-12-05
 
 # Diffusion offloader
 
+The three backends under `diffusion/offloader` retain the default legacy
+implementation. Native MiniMax-H3 video can opt into unified catalog/planner
+ownership; see [weight management](weight_management.md), the [overall RFC](https://github.com/vllm-project/vllm-omni/issues/9536)
+and [configuration RFC](https://github.com/vllm-project/vllm-omni/issues/9878).
+This migration does not remove legacy factories or migrate other model callers.
+
 The offloader owns component residency, transfer scheduling, memory accounting,
 prefetch, and teardown for diffusion execution.
 
