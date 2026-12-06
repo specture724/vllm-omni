@@ -13,13 +13,17 @@ import fnmatch
 import hashlib
 import inspect
 import json
+import logging
 import math
 from collections.abc import Callable, Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from contextvars import ContextVar, copy_context
 from dataclasses import asdict, dataclass, replace
 from functools import partial
 from pathlib import Path
-from types import FunctionType
-from typing import TYPE_CHECKING, Any
+from types import FunctionType, SimpleNamespace
+from typing import TYPE_CHECKING, Any, Literal
 
 import safetensors
 import torch
@@ -29,6 +33,13 @@ from torch.utils._pytree import tree_flatten, tree_map, tree_unflatten
 from vllm_omni.diffusion.model_loader.construct import BufferSource, WeightDeclaration, WeightSource
 from vllm_omni.diffusion.weight_management.components import ComponentCatalog
 from vllm_omni.diffusion.weight_management.errors import LifecycleError, PreflightError
+from vllm_omni.diffusion.weight_management.loader.checkpoint import (
+    detect_format,
+    inspect_file,
+    load_torch,
+    select_torch,
+)
+from vllm_omni.diffusion.weight_management.loader.context import current_context
 from vllm_omni.diffusion.weight_management.loader.manifest import ExpectedManifest, metadata_digest
 from vllm_omni.diffusion.weight_management.loader.rules.types import RuleTable
 
@@ -48,7 +59,11 @@ _DTYPES = {
     "BF16": torch.bfloat16,
     "F32": torch.float32,
     "F64": torch.float64,
+    "F8_E4M3": torch.float8_e4m3fn,
+    "F8_E5M2": torch.float8_e5m2,
 }
+logger = logging.getLogger(__name__)
+_FOR_META: ContextVar[bool] = ContextVar("native_reader_for_meta", default=False)
 _VIEW_OPS = frozenset(
     {
         "aten.alias.default",
@@ -93,6 +108,9 @@ class ResolvedFile:
     header_digest: str
     tensors: tuple[TensorHeader, ...]
     revision: str | None = None
+    format: Literal["safetensors", "torch"] = "safetensors"
+    weights_only: bool = True
+    nested_key: str | None = None
 
 
 @dataclass(frozen=True)
@@ -103,6 +121,12 @@ class ResolvedStream:
     source: WeightSource | BufferSource
     files: tuple[ResolvedFile, ...]
     pipeline: bool = False
+    checkpoint_adapter: object | None = None
+
+
+def _format_namespace(stream: ResolvedStream) -> str:
+    """Keep pipeline component format selection separate within the shared binding."""
+    return stream.source.add_prefix if stream.pipeline and isinstance(stream.source, WeightSource) else ""
 
 
 @dataclass(frozen=True)
@@ -435,7 +459,15 @@ def _materialize(value: Any) -> Any:
             return materialized[id(item)]
         return item
 
-    return tree_map(read, value)
+    for_meta = any(
+        isinstance(item, torch.Tensor) and item.is_meta or isinstance(item, torch.device) and item.type == "meta"
+        for item in tree_flatten(value)[0]
+    )
+    token = _FOR_META.set(_FOR_META.get() or for_meta)
+    try:
+        return tree_map(read, value)
+    finally:
+        _FOR_META.reset(token)
 
 
 def _lazy_cat(values: tuple[torch.Tensor, ...], dim: int) -> LazyTensor:
@@ -553,41 +585,155 @@ class NativeReader:
         self.rule_metadata: dict[str, dict[str, torch.Tensor]] = {}
         self._unit_order: dict[str, int] = {}
         self._resolver: Any = None
+        self._prefetched: set[tuple[str, str | None, str | None]] = set()
+        self._executor: ThreadPoolExecutor | None = None
+        self._synchronous = False
+        self._threaded_files: set[str] = set()
+        self._read_components: dict[tuple[int, str], str] = {}
+        self._quantized_components: frozenset[str] = frozenset()
+        self._quantized_roots: tuple[str, ...] = ()
+        self._synchronous_keys: set[tuple[int, str]] = set()
+        self._natural_bindings: set[tuple[str, bool]] = set()
 
-    def _files(self, source: WeightSource | BufferSource) -> tuple[Path, tuple[Path, ...]]:
-        """Use the existing project resolver, selecting only safetensors files."""
-        if source.format != "safetensors" or isinstance(source, WeightSource) and source.nested_key is not None:
-            raise PreflightError("native reader supports safetensors only", where=source.location)
-        location = Path(source.location)
-        if location.is_file():
-            if location.suffix != ".safetensors":
-                raise PreflightError("native reader supports safetensors only", where=source.location)
-            if isinstance(source, WeightSource) and (source.subfolder or source.files):
-                raise PreflightError("file source cannot also select subfolder/files", where=source.location)
-            if isinstance(source, BufferSource) and source.file != location.name:
-                raise PreflightError("buffer file does not match source location", where=source.location)
-            return location.parent, (location,)
+    def _threads(
+        self, source: WeightSource | BufferSource, binding: str, *, component: str | None = None
+    ) -> ThreadPoolExecutor | None:
+        """Use configured safetensors workers only for unrestricted ordinary streams."""
+        load_config = getattr(self.ctx.vllm_config, "load_config", None)
+        prefix = binding or (source.add_prefix.rstrip(".") if isinstance(source, WeightSource) else "")
+        quantized = (
+            component in self._quantized_components
+            if component is not None
+            else any(
+                not prefix
+                or not root
+                or prefix == root
+                or prefix.startswith(root + ".")
+                or root.startswith(prefix + ".")
+                for root in self._quantized_roots
+            )
+        )
+        if (
+            self._synchronous
+            or quantized
+            or source.format != "safetensors"
+            or isinstance(source, WeightSource)
+            and (source.include or source.exclude)
+            or not getattr(self.ctx.od_config, "enable_multithread_weight_load", False)
+            or getattr(load_config, "safetensors_load_strategy", None) == "torchao"
+        ):
+            return None
+        if self._executor is None:
+            self._executor = ThreadPoolExecutor(max_workers=self.ctx.od_config.num_weight_load_threads)
+        return self._executor
+
+    def _resolution_loader(self) -> Any:
+        """Reuse the configured legacy resolver without invoking legacy loading."""
         if self._resolver is None:
             from vllm.config.load import LoadConfig
 
             from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
 
-            self._resolver = DiffusersPipelineLoader(LoadConfig(), self.ctx.od_config)
+            load_config = getattr(self.ctx.vllm_config, "load_config", None)
+            self._resolver = DiffusersPipelineLoader(
+                load_config if load_config is not None else LoadConfig(), self.ctx.od_config
+            )
+        return self._resolver
+
+    def _prefetch(self, location: str, folder: str | None, revision: str | None) -> None:
+        """Warm the same configured cache/revision that resolution will consume."""
+        from vllm_omni.diffusion.model_loader.hub_prefetch import prefetch_subfolders
+
+        key = location, folder, revision
+        if key not in self._prefetched:
+            config = getattr(self.ctx.vllm_config, "load_config", None)
+            prefetch_subfolders(
+                location,
+                [folder or ""],
+                revision=revision,
+                cache_dir=getattr(config, "download_dir", None),
+                ignore_patterns=getattr(config, "ignore_patterns", None),
+            )
+            self._prefetched.add(key)
+
+    def _location(self, name: str) -> Path:
+        """Resolve existing model-relative locations before Hub classification."""
+        location = Path(name)
+        model_name = getattr(self.ctx.od_config, "model", None)
+        model = Path(model_name) if model_name is not None else None
+        relative = model / location if model is not None else location
+        if (
+            not location.is_absolute()
+            and model is not None
+            and model.is_dir()
+            and (
+                relative.exists()
+                or name.startswith(".")
+                or "/" not in name
+                or location.suffix in (".pt", ".pth", ".bin", ".safetensors")
+            )
+        ):
+            location = relative
+        return location
+
+    def _files(self, source: WeightSource | BufferSource) -> tuple[Path, tuple[Path, ...]]:
+        """Resolve declared formats through the configured project cache/resolver."""
+        location = self._location(source.location)
+        if location.is_file():
+            if isinstance(source, WeightSource) and (source.subfolder or source.files):
+                raise PreflightError("file source cannot also select subfolder/files", where=source.location)
+            if isinstance(source, BufferSource) and source.file != location.name:
+                raise PreflightError("buffer file does not match source location", where=source.location)
+            return location.parent, (location,)
+        resolver = self._resolution_loader()
         folder = source.subfolder if isinstance(source, WeightSource) else None
         patterns = source.files if isinstance(source, WeightSource) else (source.file,)
+        explicit_files = bool(patterns)
+        revision = source.revision if isinstance(source, WeightSource) else None
+        if revision is None and str(location) == self.ctx.od_config.model:
+            revision = self.ctx.od_config.revision
         try:
-            paths = []
-            for pattern in patterns or (None,):
-                root, matched, safe = self._resolver._prepare_weights(
-                    source.location,
-                    folder,
-                    source.revision if isinstance(source, WeightSource) else None,
-                    False,
-                    [pattern] if pattern is not None else None,
+            self._prefetch(str(location), folder, revision)
+            indexed = None
+            if not patterns:
+                from vllm_omni.diffusion.model_loader.diffusers_loader import PT_INDEX_FILES, SAFETENSORS_INDEX_FILES
+
+                indices = (
+                    SAFETENSORS_INDEX_FILES
+                    if source.format == "safetensors"
+                    else [*PT_INDEX_FILES, "pytorch_model.bin.index.json"]
                 )
-                if not safe or any(not path.endswith(".safetensors") for path in matched):
-                    raise PreflightError("native reader supports safetensors only", where=source.location)
+                indexed = resolver._resolve_weight_index(str(location), folder, revision, indices)
+                patterns = tuple(
+                    indexed or (("*.safetensors",) if source.format == "safetensors" else ("*.bin", "*.pt", "*.pth"))
+                )
+            paths = []
+            for pattern in patterns:
+                try:
+                    root, matched, _ = resolver._prepare_weights(
+                        str(location),
+                        folder,
+                        revision,
+                        source.format == "torch",
+                        [pattern],
+                    )
+                except RuntimeError as exc:
+                    if (
+                        not explicit_files
+                        and indexed is None
+                        and source.format == "torch"
+                        and "Cannot find any model weights" in str(exc)
+                    ):
+                        continue
+                    raise
                 paths.extend(matched)
+            if not paths:
+                raise PreflightError("source selects no checkpoint files", where=source.location)
+            if not explicit_files:
+                for index in indices:
+                    index_path = Path(root) / index
+                    if index_path.is_file():
+                        json.loads(index_path.read_text(encoding="utf-8"), object_pairs_hook=_unique_object)
             paths = list(dict.fromkeys(paths))
             return Path(root), tuple(sorted((Path(path) for path in paths), key=lambda path: _natural_key(str(path))))
         except PreflightError:
@@ -595,17 +741,65 @@ class NativeReader:
         except Exception as exc:
             raise PreflightError(f"cannot resolve checkpoint source: {exc}", where=source.location) from exc
 
-    def resolve(self, binding: str, source: WeightSource | BufferSource, *, pipeline: bool = False) -> ResolvedStream:
+    def resolve(
+        self,
+        binding: str,
+        source: WeightSource | BufferSource,
+        *,
+        pipeline: bool = False,
+        resolved: tuple[Path, tuple[Path, ...]] | None = None,
+    ) -> ResolvedStream:
         """Validate selected files/keys and apply filters before name conversion."""
-        root, paths = self._files(source)
+        root, paths = self._files(source) if resolved is None else resolved
+        paths = tuple(sorted(paths, key=lambda path: _natural_key(str(path))))
+        if any(".." in path.relative_to(root).parts for path in paths):
+            raise PreflightError("checkpoint shard escapes its source directory", where=str(root))
         files = []
         seen: set[str] = set()
-        for path in paths:
-            headers, size, stamp, digest = _headers(path)
+        nested_key = source.nested_key if isinstance(source, WeightSource) else None
+        inspect = partial(
+            inspect_file, format=source.format, weights_only=source.weights_only, nested_key=nested_key, trap=self.trap
+        )
+        executor = self._threads(source, binding)
+        metadata_values = map(inspect, paths) if executor is None else executor.map(inspect, paths)
+        for path, metadata in zip(paths, metadata_values):
+            if executor is not None:
+                self._threaded_files.add(str(path.absolute()))
+            context = current_context()
+            if context is not None and any(
+                item.path == metadata.path and item.stamp != metadata.stamp for item in context.checkpoint_metadata
+            ):
+                raise PreflightError("checkpoint changed after construction metadata inspection", where=str(path))
+            if isinstance(source, WeightSource) and (
+                metadata.is_tensor
+                or any(
+                    (not source.include or any(fnmatch.fnmatchcase(key, pattern) for pattern in source.include))
+                    and not any(fnmatch.fnmatchcase(key, pattern) for pattern in source.exclude)
+                    for key in metadata.mapping_keys
+                )
+            ):
+                raise PreflightError(
+                    "weight source must select a tensor state mapping; declare nested_key", where=str(path)
+                )
+            headers = {
+                key: TensorHeader(key, key, tensor.shape, tensor.dtype) for key, tensor in metadata.tensors.items()
+            }
+            size, stamp, digest = metadata.stamp[2], metadata.stamp, metadata.digest
             selected = []
             if isinstance(source, BufferSource):
-                key = source.key or (
-                    source.buffer if source.buffer in headers else next(iter(headers)) if len(headers) == 1 else None
+                if source.format == "torch" and source.key is None and not metadata.is_tensor:
+                    raise PreflightError("buffer source key=None requires a tensor file", where=str(path))
+                key = (
+                    ""
+                    if source.format == "torch" and source.key is None and metadata.is_tensor
+                    else source.key
+                    or (
+                        source.buffer
+                        if source.buffer in headers
+                        else next(iter(headers))
+                        if len(headers) == 1
+                        else None
+                    )
                 )
                 if key not in headers:
                     raise PreflightError("buffer source key is missing or ambiguous", where=f"{path}:{source.key}")
@@ -639,6 +833,9 @@ class NativeReader:
                     digest,
                     tuple(selected),
                     revision,
+                    source.format,
+                    source.weights_only,
+                    nested_key,
                 )
             )
         if not seen:
@@ -655,6 +852,7 @@ class NativeReader:
         quantization: Mapping[str, object] | None = None,
         *,
         unit_roots: tuple[tuple[str, ...], ...] = (),
+        bounded: bool = False,
     ) -> Mapping[str, str]:
         """Resolve headers and identities, raising PreflightError for invalid sources.
 
@@ -662,6 +860,11 @@ class NativeReader:
         Roots use pipeline paths; declared stream names remain module-relative.
         """
         self._unit_order = {root: index for index, roots in enumerate(unit_roots) for root in roots}
+        self._synchronous = bounded or bool(unit_roots)
+        self._quantized_components = frozenset(name for name, value in (quantization or {}).items() if value)
+        self._quantized_roots = tuple(
+            root for name in self._quantized_components for root in catalog.entries[name].roots
+        )
         canonical: dict[int, str] = {}
         for path, module in modules.items():
             canonical.setdefault(id(module), path)
@@ -674,6 +877,14 @@ class NativeReader:
             binding = canonical[id(declaration.module)]
             self.stage_dtypes[binding] = declaration.stage_dtype
             own = [self.resolve(binding, source) for source in declaration.sources]
+            own = [
+                self._checkpoint_format(
+                    stream,
+                    declaration.module,
+                    SimpleNamespace(prefix=binding + ".", subfolder=getattr(stream.source, "subfolder", None)),
+                )
+                for stream in own
+            ]
             table = None
             if declaration.rules is not None:
                 from vllm_omni.diffusion.weight_management.loader.rules import resolve_table
@@ -691,13 +902,11 @@ class NativeReader:
             for stream in own:
                 for file in stream.files:
                     for header in file.tensors:
-                        if table is None and header.name in selected:
-                            raise PreflightError(
-                                "duplicate selected checkpoint key across sources", where=f"{binding}:{header.name}"
-                            )
                         selected.add(header.name)
             if table is not None:
                 selected = set(metadata)
+            elif any(stream.checkpoint_adapter is not None for stream in own):
+                selected = set(self._values(binding, own, meta=True))
             if declaration.writer is None and not callable(getattr(declaration.module, "load_weights", None)):
                 prefix = binding + "." if binding else ""
                 for tensor_entry in manifest.entries:
@@ -721,29 +930,45 @@ class NativeReader:
                             )
             streams.extend(own)
         for source in getattr(model, "weights_sources", ()):
-            streams.append(
-                self.resolve(
-                    "",
-                    WeightSource(
-                        source.model_or_path,
-                        files=tuple(source.allow_patterns_overrides or ()),
-                        subfolder=source.subfolder,
-                        revision=source.revision,
-                        add_prefix=source.prefix,
-                        include=source.weight_name_patterns or (),
-                    ),
-                    pipeline=True,
-                )
+            resolver = self._resolution_loader()
+            revision = source.revision or (
+                self.ctx.od_config.revision if source.model_or_path == self.ctx.od_config.model else None
             )
+            location = self._location(source.model_or_path)
+            if location.is_file():
+                root, paths = str(location.parent), [str(location)]
+            else:
+                self._prefetch(str(location), source.subfolder, revision)
+                root, paths, _ = resolver._prepare_weights(
+                    str(location),
+                    source.subfolder,
+                    revision,
+                    getattr(source, "fall_back_to_pt", True),
+                    source.allow_patterns_overrides,
+                )
+            formats = {detect_format(Path(path)) for path in paths}
+            if len(formats) != 1:
+                raise PreflightError(
+                    "pipeline source requires one checkpoint container format", where=source.model_or_path
+                )
+            format = formats.pop()
+            stream = self.resolve(
+                "",
+                WeightSource(
+                    source.model_or_path,
+                    files=tuple(source.allow_patterns_overrides or ()),
+                    subfolder=source.subfolder,
+                    revision=revision,
+                    add_prefix=source.prefix,
+                    include=source.weight_name_patterns or (),
+                    format=format,
+                ),
+                pipeline=True,
+                resolved=None if source.allow_patterns_overrides else (Path(root), tuple(Path(path) for path in paths)),
+            )
+            streams.append(self._checkpoint_format(stream, model, source))
+        self._values("", streams, pipeline=True, meta=True)
         streams = self._adapter_sources(streams, modules)
-        pipeline_names: set[str] = set()
-        for stream in streams:
-            if stream.pipeline:
-                for file in stream.files:
-                    for header in file.tensors:
-                        if header.name in pipeline_names:
-                            raise PreflightError("duplicate pipeline checkpoint key", where=header.name)
-                        pipeline_names.add(header.name)
         if manifest.entries and not streams:
             raise PreflightError("nonempty native catalog has no checkpoint sources")
         self.streams = tuple(streams)
@@ -758,8 +983,28 @@ class NativeReader:
             raise PreflightError("native reader does not support expert-parallel checkpoints")
         from vllm_omni.diffusion.weight_management.loader.adapters.types import manifest_identity
 
+        for stream in streams:
+            for file in stream.files:
+                for header in file.tensors:
+                    name = f"{stream.binding}.{header.name}" if stream.binding else header.name
+                    owners = [
+                        (len(root), component)
+                        for component, entry in catalog.entries.items()
+                        for root in entry.roots
+                        if not root or name == root or name.startswith(root + ".")
+                    ]
+                    if not owners:
+                        continue
+                    component = max(owners)[1]
+                    self._read_components[id(file), header.key] = component
+                    if component in self._quantized_components:
+                        self._synchronous_keys.add((id(file), header.key))
+                        self._natural_bindings.add((stream.binding, stream.pipeline))
+                    elif self._threads(stream.source, stream.binding, component=component) is not None:
+                        self._threaded_files.add(file.path)
         identities = {}
         for component, entry in catalog.entries.items():
+            logger.info("meta_materialized component=%s bytes=0", component)
             if entry.hsdp_managed:
                 raise PreflightError("native reader does not support HSDP materialization", component=component)
             relevant = [
@@ -816,6 +1061,14 @@ class NativeReader:
                         {
                             "binding": stream.binding,
                             "declaration": asdict(stream.source),
+                            "checkpoint_format": None
+                            if stream.checkpoint_adapter is None
+                            else ".".join(
+                                (
+                                    type(stream.checkpoint_adapter).__module__,
+                                    type(stream.checkpoint_adapter).__qualname__,
+                                )
+                            ),
                             "files": [
                                 {
                                     "relative": file.relative,
@@ -833,6 +1086,24 @@ class NativeReader:
             )
         return identities
 
+    def _checkpoint_format(self, stream: ResolvedStream, model: nn.Module, source: object) -> ResolvedStream:
+        """Use existing per-component quantization dispatch with exact native drivers."""
+        if not isinstance(stream.source, WeightSource):
+            return stream
+        from vllm_omni.diffusion.weight_management.loader.checkpoint_formats import (
+            adapt_checkpoint,
+            register_builtin_formats,
+        )
+
+        adapter = self._resolution_loader()._get_checkpoint_adapter(
+            model, source, stream.source.format == "safetensors"
+        )
+        if adapter is None:
+            return stream
+        register_builtin_formats()
+        adapt_checkpoint(adapter, ())
+        return replace(stream, checkpoint_adapter=adapter)
+
     def iter_tensors(self, binding: str = "", *, pipeline: bool = False) -> Iterator[tuple[str, torch.Tensor]]:
         """Yield lazy values in source order or bounded Unit/key order.
 
@@ -844,23 +1115,81 @@ class NativeReader:
             raise LifecycleError("native reader is closed")
         if binding in self.rules and not pipeline:
             values = self._rule_values(binding, self.streams)
-            names = sorted(values, key=partial(self._order_key, binding)) if self._unit_order else values.keys()
+            names = (
+                sorted(values, key=partial(self._order_key, binding))
+                if self._synchronous or self._unit_order or (binding, pipeline) in self._natural_bindings
+                else values.keys()
+            )
             for name in names:
                 yield name, values[name]
             return
-        headers: Iterator[tuple[ResolvedFile, TensorHeader]] = (
-            (file, header)
-            for stream in self.streams
-            if stream.binding == binding and stream.pipeline == pipeline
-            for file in stream.files
-            for header in file.tensors
+        values = self._values(binding, self.streams, pipeline=pipeline)
+        names = (
+            sorted(values, key=partial(self._order_key, binding))
+            if self._synchronous
+            or self._unit_order
+            or (binding, pipeline) in self._natural_bindings
+            or (pipeline and self.adapters is not None and self.adapters.assignments)
+            else values.keys()
         )
-        if self._unit_order or (pipeline and self.adapters is not None and self.adapters.assignments):
-            headers = iter(sorted(headers, key=lambda item: self._order_key(binding, item[1].name)))
-        for file, header in headers:
+        for name in names:
             if self._closed:
                 raise LifecycleError("native reader is closed")
-            yield header.name, self._source_value(file, header, binding=binding)
+            yield name, values[name]
+
+    def _values(
+        self,
+        binding: str,
+        streams: tuple[ResolvedStream, ...] | list[ResolvedStream],
+        *,
+        pipeline: bool = False,
+        meta: bool = False,
+    ) -> dict[str, torch.Tensor]:
+        """Choose raw source winners, adapt checkpoint formats, then attach deltas."""
+        from vllm_omni.diffusion.weight_management.loader.checkpoint_formats import adapt_checkpoint
+
+        selected = [stream for stream in streams if stream.binding == binding and stream.pipeline == pipeline]
+        winners = {
+            header.name: index
+            for index, stream in enumerate(selected)
+            for file in stream.files
+            for header in file.tensors
+        }
+        if not any(stream.checkpoint_adapter is not None for stream in selected):
+            return {
+                header.name: self._source_value(file, header, binding=binding, meta=meta)
+                for index, stream in enumerate(selected)
+                for file in stream.files
+                for header in file.tensors
+                if winners[header.name] == index
+            }
+        groups: dict[str, list[tuple[int, ResolvedStream]]] = {}
+        for index, stream in enumerate(selected):
+            groups.setdefault(_format_namespace(stream), []).append((index, stream))
+        result = {}
+        for group in groups.values():
+            adapters = {
+                type(stream.checkpoint_adapter): stream.checkpoint_adapter
+                for _, stream in group
+                if stream.checkpoint_adapter is not None
+            }
+            if len(adapters) > 1:
+                raise PreflightError(
+                    "mixed checkpoint format drivers in one source namespace are unsupported", where=binding
+                )
+            values = {
+                header.name: self._source_value(file, header, binding=binding, meta=meta, fuse=not adapters)
+                for index, stream in group
+                for file in stream.files
+                for header in file.tensors
+                if winners[header.name] == index
+            }
+            if adapters:
+                values = adapt_checkpoint(next(iter(adapters.values())), values.items())
+                if not meta:
+                    values = {name: self._fuse_formatted(binding, name, value) for name, value in values.items()}
+            result.update(values)
+        return result
 
     def _order_key(self, binding: str, name: str) -> tuple[int, tuple[tuple[int, str | int], ...]]:
         """Assign a prefixed name to its longest dot-delimited Unit root.
@@ -884,13 +1213,7 @@ class NativeReader:
         )
 
         table, stage = self.rules[binding]
-        values: dict[str, torch.Tensor] = {}
-        for stream in streams:
-            if stream.pipeline or stream.binding != binding:
-                continue
-            for file in stream.files:
-                for header in file.tensors:
-                    values[header.name] = self._source_value(file, header, binding=binding, meta=meta)
+        values = self._values(binding, streams, meta=meta)
         values = convert_keys(table, values.items())
         if meta:
             values = transform_values(table, values, torch.device("meta"))
@@ -909,11 +1232,50 @@ class NativeReader:
         from vllm_omni.diffusion.weight_management.loader.adapters.types import Difference, LowRank, TensorRef
 
         headers = {}
+        groups: dict[tuple[str, bool], list[ResolvedStream]] = {}
         for stream in streams:
-            for file in stream.files:
-                for header in file.tensors:
-                    name = f"{stream.binding}.{header.name}" if stream.binding else header.name
-                    headers[name] = (stream, file, header)
+            groups.setdefault((stream.binding, stream.pipeline), []).append(stream)
+        for (binding, pipeline), group in groups.items():
+            adapter = next(
+                (stream.checkpoint_adapter for stream in group if stream.checkpoint_adapter is not None), None
+            )
+            if adapter is None:
+                for stream in group:
+                    for file in stream.files:
+                        for header in file.tensors:
+                            name = f"{binding}.{header.name}" if binding else header.name
+                            headers[name] = (stream, file, header)
+            else:
+                values = self._values(binding, group, pipeline=pipeline, meta=True)
+                for name, value in values.items():
+                    header_owners = [
+                        (stream, file)
+                        for stream in group
+                        for file in stream.files
+                        if any(header.name == name for header in file.tensors)
+                    ]
+                    header_origin = max(
+                        reversed(group),
+                        key=lambda stream: len(_format_namespace(stream))
+                        if name.startswith(_format_namespace(stream))
+                        else -1,
+                    )
+                    owner, file = header_owners[-1] if header_owners else (header_origin, header_origin.files[0])
+                    namespace = _format_namespace(owner)
+                    selected_adapter = next(
+                        (
+                            candidate.checkpoint_adapter
+                            for candidate in group
+                            if candidate.checkpoint_adapter is not None and _format_namespace(candidate) == namespace
+                        ),
+                        None,
+                    )
+                    full_name = f"{binding}.{name}" if binding else name
+                    headers[full_name] = (
+                        replace(owner, checkpoint_adapter=selected_adapter),
+                        file,
+                        TensorHeader(name, name, tuple(value.shape), value.dtype),
+                    )
         errors = []
         checked_files = set()
         for manifest in self.adapters.manifests:
@@ -938,17 +1300,21 @@ class NativeReader:
                 errors.append(f"{name}: required adapter checkpoint key is missing")
                 continue
             stream, file, header = headers[name]
-            quantized = not header.dtype.is_floating_point or any(
-                candidate in headers
-                for candidate in (
-                    name.removesuffix("weight") + "weight_scale",
-                    name.removesuffix("weight") + "weight_scale_inv",
-                    name.removesuffix("weight") + "qweight",
-                    name.removesuffix("weight") + "qzeros",
+            quantized = (
+                not header.dtype.is_floating_point
+                or header.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
+                or any(
+                    candidate in headers
+                    for candidate in (
+                        name.removesuffix("weight") + "weight_scale",
+                        name.removesuffix("weight") + "weight_scale_inv",
+                        name.removesuffix("weight") + "qweight",
+                        name.removesuffix("weight") + "qzeros",
+                    )
                 )
             )
             config_file = Path(file.path).parent / "config.json"
-            if config_file.is_file():
+            if stream.checkpoint_adapter is None and config_file.is_file():
                 config = json.loads(config_file.read_text(encoding="utf-8"))
                 source_quant = config.get("quantization_config") or {}
                 if isinstance(source_quant, dict):
@@ -1046,11 +1412,11 @@ class NativeReader:
         return streams
 
     def _source_value(
-        self, file: ResolvedFile, header: TensorHeader, *, binding: str = "", meta: bool = False
+        self, file: ResolvedFile, header: TensorHeader, *, binding: str = "", meta: bool = False, fuse: bool = True
     ) -> torch.Tensor:
         """Attach pending fusion at the shared source seam, before rules and TP views."""
         name = f"{binding}.{header.name}" if binding else header.name
-        operations = () if self.adapters is None else self.adapters.operations.get(name, ())
+        operations = () if self.adapters is None or not fuse else self.adapters.operations.get(name, ())
         stage = self.stage_dtypes.get(binding, self.ctx.od_config.dtype) if operations else header.dtype
         dtype = (
             stage if any(operation.format.name in ("diffusers", "kohya") for operation in operations) else header.dtype
@@ -1059,8 +1425,45 @@ class NativeReader:
         return (
             tensor
             if meta
-            else LazyTensor(_SlicePlan(tensor, tensor), partial(self._read_source, file, header, name, stage=stage))
+            else LazyTensor(
+                _SlicePlan(tensor, tensor),
+                partial(self._read_source, file, header, name, stage=stage)
+                if fuse
+                else partial(self._read, file, header),
+            )
         )
+
+    def _fuse_formatted(self, binding: str, name: str, value: torch.Tensor) -> torch.Tensor:
+        """Fuse in the format adapter's output coordinates before rule and TP views."""
+        full_name = f"{binding}.{name}" if binding else name
+        if self.adapters is None or not self.adapters.operations.get(full_name):
+            return value
+        if not isinstance(value, LazyTensor):
+            raise PreflightError("checkpoint format driver materialized values before writing", where=full_name)
+        meta = torch.empty(value.shape, dtype=value.dtype, device="meta")
+        header = TensorHeader(name, name, tuple(meta.shape), meta.dtype)
+
+        def read(plan: _SlicePlan) -> torch.Tensor:
+            def source(selected: _SlicePlan) -> torch.Tensor:
+                return value._read(
+                    replace(
+                        selected,
+                        layout=None,
+                        steps=value._plan.steps + selected.steps,
+                        dtypes=value._plan.dtypes + selected.dtypes,
+                    )
+                )
+
+            return self._read_source(
+                None,
+                header,
+                full_name,
+                plan,
+                stage=self.stage_dtypes.get(binding, self.ctx.od_config.dtype),
+                read=source,
+            )
+
+        return LazyTensor(_SlicePlan(meta, meta), read)
 
     def read_adapter(self, reference: TensorRef, device: torch.device) -> torch.Tensor:
         """Materialize one header reference under the existing trusted-reader scope."""
@@ -1068,20 +1471,30 @@ class NativeReader:
         return self._read(reference.file, reference.header, _SlicePlan(meta, meta)).to(device=device)
 
     def _read_source(
-        self, file: ResolvedFile, header: TensorHeader, name: str, plan: _SlicePlan, *, stage: torch.dtype
+        self,
+        file: ResolvedFile | None,
+        header: TensorHeader,
+        name: str,
+        plan: _SlicePlan,
+        *,
+        stage: torch.dtype,
+        read: Callable[[_SlicePlan], torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Fuse only consumed views and preserve format rounding before lazy conversions."""
         operations = () if self.adapters is None else self.adapters.operations.get(name, ())
         if self._closed:
             raise LifecycleError("native reader is closed")
+        if read is None:
+            assert file is not None
+            read = partial(self._read, file, header)
         if not operations:
-            return self._read(file, header, plan)
+            return read(plan)
         if plan.meta.numel() == 0:
             return torch.empty(plan.meta.shape, dtype=plan.meta.dtype)
         from vllm_omni.diffusion.weight_management.loader.adapters.types import LowRank
 
         raw = replace(plan, meta=plan.meta.to(dtype=header.dtype), dtypes=())
-        weight = self._read(file, header, raw).to(device=self.ctx.device)
+        weight = read(raw).to(device=self.ctx.device)
         for operation in operations:
             delta = operation.format.delta(operation.entry, self, self.ctx.device)
             mask = None
@@ -1115,6 +1528,27 @@ class NativeReader:
         return _convert(weight, plan.dtypes)
 
     def _read(self, file: ResolvedFile, header: TensorHeader, plan: _SlicePlan) -> torch.Tensor:
+        """Run eligible selected reads on workers, with per-thread trust and observations."""
+        if self._closed:
+            raise LifecycleError("native reader is closed")
+        if (
+            file.path in self._threaded_files
+            and not self._synchronous
+            and (id(file), header.key) not in self._synchronous_keys
+        ):
+            assert self._executor is not None
+            result = self._executor.submit(copy_context().run, self._read_sync, file, header, plan).result()
+        else:
+            result = self._read_sync(file, header, plan)
+        if _FOR_META.get():
+            logger.info(
+                "meta_materialized component=%s bytes=%d",
+                self._read_components.get((id(file), header.key), "unknown"),
+                result.numel() * result.element_size(),
+            )
+        return result
+
+    def _read_sync(self, file: ResolvedFile, header: TensorHeader, plan: _SlicePlan) -> torch.Tensor:
         """Read only the view-covered source values before converting selected data."""
         if self._closed:
             raise LifecycleError("native reader is closed")
@@ -1124,8 +1558,7 @@ class NativeReader:
                 raise PreflightError("checkpoint file changed after preflight", where=file.path)
             if plan.meta.numel() == 0:
                 return torch.empty(plan.meta.shape, dtype=plan.meta.dtype)
-            with safetensors.safe_open(file.path, framework="pt", device="cpu") as handle, self.trap.trusted():
-                source = handle.get_slice(header.key)
+            with self._payload(file, header) as source, self.trap.trusted():
                 layout = plan.layout
                 selection = _rectangle(layout, header.shape) if layout is not None else None
                 if selection is not None and layout is not None:
@@ -1165,6 +1598,26 @@ class NativeReader:
         except Exception as exc:
             raise PreflightError(f"cannot read checkpoint tensor: {exc}", where=f"{file.path}:{header.key}") from exc
 
+    @contextmanager
+    def _payload(self, file: ResolvedFile, header: TensorHeader) -> Iterator[Any]:
+        """Scope mmap owners to one selection so touched pages cannot accumulate."""
+        if file.format == "safetensors":
+            with safetensors.safe_open(file.path, framework="pt", device="cpu") as handle:
+                yield handle.get_slice(header.key)
+        else:
+            with self.trap.trusted():
+                checkpoint = load_torch(Path(file.path), weights_only=file.weights_only)
+            value = select_torch(checkpoint, file.nested_key, where=file.path)
+            if isinstance(value, torch.Tensor):
+                tensor = value
+            elif isinstance(value, Mapping):
+                tensor = value[header.key]
+            else:
+                raise PreflightError("invalid checkpoint tensor container", where=file.path)
+            if type(tensor) not in (torch.Tensor, nn.Parameter) or tensor.layout != torch.strided:
+                raise PreflightError("unsupported checkpoint tensor subclass/layout", where=f"{file.path}:{header.key}")
+            yield tensor
+
     def close(self) -> None:
         """Invalidate lazy callbacks; every materialization already closes its handle."""
         self._closed = True
@@ -1174,4 +1627,14 @@ class NativeReader:
         self.rule_metadata.clear()
         self._unit_order.clear()
         self._resolver = None
+        self._prefetched.clear()
+        if self._executor is not None:
+            self._executor.shutdown(wait=True, cancel_futures=True)
+            self._executor = None
+        self._threaded_files.clear()
+        self._read_components.clear()
+        self._quantized_components = frozenset()
+        self._quantized_roots = ()
+        self._synchronous_keys.clear()
+        self._natural_bindings.clear()
         self.adapters = None

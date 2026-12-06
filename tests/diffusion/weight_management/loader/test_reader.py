@@ -227,8 +227,12 @@ def test_bounded_rules_order_renamed_winners_without_payload_reads(tmp_path, mon
         reader.close()
 
 
-def test_remote_resolution_keeps_pinned_revision_and_excludes_cache_path(tmp_path):
+def test_remote_resolution_keeps_pinned_revision_and_excludes_cache_path(tmp_path, monkeypatch):
     from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
+
+    monkeypatch.setattr(
+        "vllm_omni.diffusion.model_loader.hub_prefetch.prefetch_subfolders", lambda *args, **kwargs: None
+    )
 
     first, second = tmp_path / "cache-one" / "snapshots" / "abc123", tmp_path / "cache-two" / "snapshots" / "abc123"
     for root in (first, second):
@@ -247,6 +251,8 @@ def test_remote_resolution_keeps_pinned_revision_and_excludes_cache_path(tmp_pat
             return str(root), [str(root / "model.safetensors")], True
 
         resolver = DiffusersPipelineLoader.__new__(DiffusersPipelineLoader)
+        resolver.quant_config = None
+        resolver._resolve_weight_index = lambda *args: None
         resolver._prepare_weights = resolve
         reader._resolver = resolver
         identities = reader.prepare(
@@ -260,7 +266,7 @@ def test_remote_resolution_keeps_pinned_revision_and_excludes_cache_path(tmp_pat
             )
             == identities
         )
-        assert calls == [("organization/model", "component", "release", False, None)] * 2
+        assert calls == [("organization/model", "component", "release", False, ["*.safetensors"])] * 2
 
 
 def test_preflight_reads_only_headers_and_lazy_views_skip_meta_copies(tmp_path, monkeypatch):
@@ -340,16 +346,14 @@ def test_header_preflight_never_reads_payload_bytes(tmp_path, monkeypatch):
         assert reads == [8, limit - 8]
 
 
-def test_empty_inventory_and_duplicate_ordered_sources_cannot_succeed(tmp_path):
+def test_empty_inventory_and_missing_buffer_cannot_succeed(tmp_path):
     save_file({"weight": torch.ones(2, 2)}, tmp_path / "model.safetensors")
     source = WeightSource(str(tmp_path))
     model, catalog, declaration = prepare(tmp_path, (source, source))
     with StructureContext() as context:
         reader = NativeReader(context_for(tmp_path), context.trap)
-        with pytest.raises(PreflightError, match="duplicate selected checkpoint key across sources"):
-            reader.prepare(
-                model, catalog, {id(model.part): declaration}, {"part": model.part}, expected_manifest(catalog)
-            )
+        reader.prepare(model, catalog, {id(model.part): declaration}, {"part": model.part}, expected_manifest(catalog))
+        assert [name for name, _ in reader.iter_tensors("part")] == ["weight"]
         with pytest.raises(PreflightError, match="no checkpoint sources"):
             reader.prepare(model, catalog, {}, {"part": model.part}, expected_manifest(catalog))
         with pytest.raises(PreflightError, match="buffer source key"):

@@ -21,6 +21,7 @@ from vllm_omni.diffusion.weight_management.loader.trap import ReadTrap
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.model_loader.construct import WeightDeclaration
+    from vllm_omni.diffusion.weight_management.loader.checkpoint import CheckpointMetadata
 
 _LOCK = Lock()
 _CURRENT: StructureContext | None = None
@@ -57,6 +58,7 @@ class StructureContext:
         self._originals: dict[str, object] = {}
         self.trap = ReadTrap(lambda: self.operation, lambda: self.phase == "CONSTRUCT")
         self.declarations: dict[int, WeightDeclaration] = {}
+        self.checkpoint_metadata: list[CheckpointMetadata] = []
 
     def __enter__(self) -> StructureContext:
         """Claim the singleton and patch construction; reject repeated/live entry."""
@@ -150,6 +152,7 @@ class StructureContext:
             self.trap.close()
         finally:
             self.declarations.clear()
+            self.checkpoint_metadata.clear()
             self.phase = "CLOSED"
             with _LOCK:
                 if _CURRENT is self:

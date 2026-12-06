@@ -357,6 +357,7 @@ class UnifiedLoader:
                     for unit in (() if plan is None else plan.units.values())
                     if unit.transport.value == "allgather"
                 ),
+                bounded=bool(plan is not None and plan.units),
             )
             from vllm_omni.diffusion.weight_management.loader.manifest import metadata_digest
 

@@ -13,6 +13,7 @@ import inspect
 import os
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Literal, TypeVar
 
 import torch
@@ -21,6 +22,7 @@ from vllm.utils.torch_utils import set_default_torch_dtype
 
 from vllm_omni.diffusion.weight_management.errors import ConstructionError, LifecycleError
 from vllm_omni.diffusion.weight_management.interfaces import WeightStack
+from vllm_omni.diffusion.weight_management.loader.checkpoint import CheckpointMetadata, inspect_file
 from vllm_omni.diffusion.weight_management.loader.context import StructureContext, current_context
 from vllm_omni.diffusion.weight_management.loader.rules.types import RuleTable
 from vllm_omni.diffusion.weight_management.loader.trap import call_location
@@ -113,6 +115,26 @@ def _require_construct() -> StructureContext:
             fix="create components in the pipeline constructor",
         )
     return context
+
+
+def inspect_checkpoint(
+    path: str,
+    *,
+    format: Literal["safetensors", "torch"],
+    weights_only: bool = True,
+    nested_key: str | None = None,
+) -> CheckpointMetadata:
+    """Return immutable layout metadata during construction, without weight values."""
+    context = current_context()
+    if context is None or context.phase != "CONSTRUCT":
+        raise LifecycleError("checkpoint inspection requires structure construction", where=call_location())
+    if format not in ("safetensors", "torch") or type(weights_only) is not bool:
+        raise ConstructionError("invalid checkpoint format/weights_only", where=path)
+    metadata = inspect_file(
+        Path(path), format=format, weights_only=weights_only, nested_key=nested_key, trap=context.trap
+    )
+    context.checkpoint_metadata.append(metadata)
+    return metadata
 
 
 def build_component(*, legacy: Callable[[], T], unified: Callable[[], T]) -> T:
