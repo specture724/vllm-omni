@@ -31,7 +31,7 @@ validation_paths:
   - tests/diffusion/lora/**
 upstream_refs:
   - diffusers.DiffusionPipeline
-last_reviewed: 2026-07-16
+last_reviewed: 2026-12-06
 ---
 
 # Diffusion model integration
@@ -116,6 +116,12 @@ encoder work is publishable. With more than one encoder rank only a failure
 that happens after the encoder ranks have completed their last internal
 collective reaches the peers; a failure that strands a peer inside one of
 those collectives, or between two of them, is not published.
+
+Unified Diffusers construction uses the
+[weight-management structure path](weight_management.md#diffusers-structure-construction).
+The adapter retains orchestration and nonweight setup; declared HF components use
+the shared Reader/Writer lifecycle. Legacy full-pipeline pretrained loading is
+unchanged. This path adds no model-family migration or rule-table admission.
 
 ## Safe-change guide
 

@@ -204,6 +204,28 @@ pre-existing registry names with unresolved construction. Registry additions
 must supply checkpoint-free resources and construct successfully. The baseline
 hash prevents adding a new unsupported name through an artifact refresh.
 
+## Diffusers structure construction
+
+`loader/diffusers.py` reads `model_index.json` and resolves the existing pipeline
+class selection. Weight-bearing HF components use configuration constructors,
+checked-in rules and declared sources. Tokenizers, schedulers, image processors
+and configuration objects retain their ordinary metadata loaders. Components
+are declared at `_pipeline.<key>` with roles selected from the index key.
+
+The constructor receives only accepted options from the index and pipeline
+utility hooks. The adapter attaches post-load settings, component evaluation,
+call arguments, VAE slicing/tiling and attention selection without device moves
+or Diffusers offload hooks. Unified permits the structured offload configuration;
+all other adapter restrictions remain. Omni quantization and Diffusers
+`quantization_config`, `device_map` and `dduf_file` fail before component loading.
+
+The existing Reader and Writer own preflight, completeness, final bytes and
+finalization. The legacy full-pipeline pretrained loader remains unchanged and
+fingerprinted. This framework path adds no model migration; weight-bearing
+classes still require validated rule tables. `loader/test_diffusers_pipeline.py`
+checks actual local Diffusers/Transformers components through the full lifecycle,
+including output, source coverage, roles, nonweights and legacy guard behavior.
+
 ## HF rule tables
 
 `loader/rules/types.py` defines frozen `RuleTable` records. The registry has one

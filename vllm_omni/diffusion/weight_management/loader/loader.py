@@ -217,7 +217,11 @@ class UnifiedLoader:
         self._overlay: OverlayPlan | None = None
 
     def _construct(self) -> nn.Module:
-        """Invoke existing native/custom constructors without device or sleep pools."""
+        """Invoke registered, custom or Diffusers structure constructors without placement."""
+        if self.ctx.load_format == "diffusers":
+            from vllm_omni.diffusion.weight_management.loader.diffusers import build_diffusers_pipeline
+
+            return build_diffusers_pipeline(self.ctx)
         if self.ctx.load_format == "default":
             from vllm_omni.diffusion.registry import initialize_model
 

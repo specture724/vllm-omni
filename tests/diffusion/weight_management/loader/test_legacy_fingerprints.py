@@ -24,6 +24,7 @@ def resolve(qualname):
             "latent_upscaler",
             "lora",
             "pdd_lora",
+            "pipeline_diffusers_adapter",
         )
     )
     value = importlib.import_module(".".join(parts[:module_end]))

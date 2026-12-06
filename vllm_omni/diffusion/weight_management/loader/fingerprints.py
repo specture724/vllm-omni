@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Source-sensitive inventory of native H3 legacy readers and converters.
+"""Source-sensitive inventory of legacy checkpoint readers and converters.
 
 source_digest dedents source and hashes its AST without location attributes.
 Comments, blank lines, whitespace, and leading module/class/function docstrings
 are ignored. Other string literals remain executable source and affect hashes.
 Empty type-parameter fields are omitted for Python 3.10/3.12 AST compatibility.
-This initial inventory does not claim migration of other model families.
+The generic Diffusers entry pins full-pipeline loading without claiming a model migration.
 """
 
 from __future__ import annotations
@@ -154,5 +154,12 @@ LEGACY_READERS = (
         "a431a2956d0b790d6b6d1cdc997c2213f4fe2b1c761c587ba8c281dc30674189",
         None,
         "Native unified rejects PDD paths; distilled PDD loading/fusion remains legacy-only.",
+    ),
+    LegacyReader(
+        "vllm_omni.diffusion.models.diffusers_adapter.pipeline_diffusers_adapter.DiffusersAdapterPipeline._load_weights",
+        "diffusers",
+        "f6e29669b40de6596d6fb5eec4567f44c4e3cbdbe086ecc28078ecf33b6daf41",
+        "vllm_omni.diffusion.weight_management.loader.diffusers.build_diffusers_pipeline",
+        "Legacy full-pipeline pretrained loading remains unchanged; unified uses declared HF components.",
     ),
 )
