@@ -181,9 +181,10 @@ shard layouts; this integration introduces no topology exceptions.
 
 Unified disables the platform-inferred AdaLN host-staging default. Explicit
 unified policy owns placement, while explicit legacy AdaLN staging is rejected.
-The upscaler wrapper also leaves placement to the Offloader in unified mode.
-Its optional checkpoint remains rejected until a metadata-only constructor and
-native source/writer are declared; the legacy eager state reader remains intact.
+The optional upscaler constructs its resizer from immutable checkpoint metadata
+and declares a filtered source with a native dense copy writer. The Offloader
+keeps `latent_upscaler.resizer` resident with role `other`; L04 still rejects
+explicit offload selection. The legacy eager state reader remains intact.
 
 Native H3 Video and H3-Image accept the strict boolean
 `additional_config.text_encoder_cudnn_sdp`, which defaults to `true`.
