@@ -189,17 +189,18 @@ def test_shards_have_separate_slots_order_buffers_and_zero_copy_owned_sources(sh
         resources.order_receives["dit"].data_ptr(),
     }
     assert len(addresses) == 4 and resources.order_receives["dit"].shape == (3,)
-    for ordinal, unit in enumerate(case.plan.units.values()):
+    for unit in case.plan.units.values():
         record = resources.record(unit.unit_id)
         ranges = case.storage.ranges(unit)
         assert len(record.sources) == len(ranges) == len(record.groups) == 1
-        assert record.order.dtype == torch.int64 and record.order.item() == ordinal
+        assert record.order.dtype == torch.int64 and record.order.numel() == 1
         assert record.sources[0].data_ptr() == ranges[0].address
         assert record.sources[0].numel() == ranges[0].length == record.groups[0].segment_bytes
         assert record.sources[0].dtype == torch.uint8
         assert len(record.shard_views) == 2
         assert record.shard_views[0][0].data_ptr() == slots[0].buffer.data_ptr()
         assert record.shard_views[1][0].data_ptr() == slots[1].buffer.data_ptr()
+    assert len({resources.record(key).order.item() for key in case.plan.units}) == len(case.plan.units)
     assert case.model.dit.blocks[1].a is original is case.model.dit.blocks[1].tie
     assert type(original) is TaggedParameter and not original.requires_grad and original.loader_tag == "keep"
     assert original.device.type == "cpu" and original.numel() == 0

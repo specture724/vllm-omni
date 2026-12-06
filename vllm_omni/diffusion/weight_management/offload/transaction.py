@@ -238,6 +238,7 @@ def prepare_resident(
                     rollback.append((module, name, original))
                     module._buffers[name] = tensor
         if transfer is not None:
+            transfer.track_device_tensors(moved.values())
             transfer.prepare_views()
         transaction = UnifiedLoadTransaction(ctx, plan, owned, slots, ledger, storage, transfer, support)
         ledger.register(storage, ResourceKind.HOST_STORAGE, storage.close)
@@ -452,6 +453,10 @@ class UnifiedLoadTransaction:
             }
             if self._transfer is not None:
                 self._transfer.bind(final_manifest.live, registered_units, shards)
+                self._transfer.track_device_tensors(
+                    tensor for entry in final_manifest.entries for tensor in final_manifest.live(entry.name)
+                )
+                self._transfer.track_device_tensors(self._slots.values())
             for name, tensor in tuple(self._slots.items()):
                 self._plan._catalog.bind_overlay_slot(name, tensor)
                 self._ledger.hand_over(tensor)

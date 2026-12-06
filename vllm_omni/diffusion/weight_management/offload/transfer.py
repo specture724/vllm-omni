@@ -5,8 +5,10 @@
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import logging
-from collections.abc import Callable, Mapping, Sequence
+import weakref
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -26,7 +28,7 @@ from vllm_omni.diffusion.weight_management.offload.plan import (
     unit_layout,
 )
 from vllm_omni.diffusion.weight_management.offload.registration import validate_ranges
-from vllm_omni.diffusion.weight_management.startup import ResourceKind, ResourceLedger
+from vllm_omni.diffusion.weight_management.startup import ResourceKind, ResourceLedger, fail_weight_runtime
 from vllm_omni.platforms import current_omni_platform
 
 if TYPE_CHECKING:
@@ -177,6 +179,12 @@ class UnitTransfer:
         self.order_receives: dict[str, torch.Tensor] = {}
         self.assembly_stream: torch.Stream | None = None
         self._placeholders: dict[torch.dtype, torch.Tensor] = {}
+        self._device_tensors: list[weakref.ReferenceType[torch.Tensor]] = []
+        self.collective_count = 0
+        self.unsafe_assembly = False
+        self._last_assembly: torch.Event | None = None
+        self._shard_position = 0
+        self._shard_used = [False, False]
         self._ledger.register(self, ResourceKind.INFLIGHT, self.drain)
         self._ledger.register(self._units, ResourceKind.PLACEHOLDER, self._clear)
 
@@ -257,14 +265,113 @@ class UnitTransfer:
                             ResourceKind.PLACEHOLDER,
                             partial(self._placeholders.pop, extent.dtype, None),
                         )
+            identities: dict[int, str] = {}
             with ctx.memory_pools.weights() if self.shard_slots else nullcontext():
                 for state in self._units.values():
                     if state.unit.transport is Transport.ALLGATHER:
-                        component = plan.components[state.unit.component]
-                        state.order = torch.tensor(
-                            [component.units.index(state.unit.unit_id)], dtype=torch.int64, device=ctx.device
+                        identity = int.from_bytes(
+                            hashlib.blake2b(state.unit.unit_id.encode(), digest_size=8).digest(), "little", signed=True
                         )
+                        if identity in identities:
+                            raise LifecycleError(
+                                f"AllGather Unit identity collision with {identities[identity]}",
+                                where=state.unit.unit_id,
+                            )
+                        identities[identity] = state.unit.unit_id
+                        state.order = torch.tensor([identity], dtype=torch.int64, device=ctx.device)
                         self._ledger.register(state.order, ResourceKind.DEVICE, partial(setattr, state, "order", None))
+
+    def track_device_tensors(self, tensors: Iterable[torch.Tensor]) -> None:
+        """Observe permanent bindings without retaining model graphs or host mappings."""
+        self._device_tensors.extend(weakref.ref(tensor) for tensor in tensors)
+
+    def quarantine(self, reason: str) -> None:
+        """Keep every possible device target before ledger callbacks detach its views."""
+        if self.unsafe_assembly:
+            return
+        self.unsafe_assembly = True
+        tensors = [tensor for ref in self._device_tensors if (tensor := ref()) is not None]
+        tensors.extend(value for resources in self._rings.values() if (value := resources.buffer) is not None)
+        tensors.extend(value for slot in self.shard_slots if (value := slot.buffer) is not None)
+        tensors.extend(self.order_receives.values())
+        tensors.extend(
+            value for state in self._units.values() for value in (state.buffer, state.order) if value is not None
+        )
+        owners: list[object] = [tensor.untyped_storage() for tensor in tensors if tensor.device == self._ctx.device]
+        owners.append(self._ctx.memory_pools)
+        owners.extend(getattr(self._ctx.memory_pools, "_native_pool_owners", ()))
+        for resources in self._rings.values():
+            owners.extend((resources.copy_stream, *resources.ready, *resources.done))
+        for slot in self.shard_slots:
+            owners.extend((slot.h2d, slot.assembled))
+        owners.extend((self.assembly_stream, self._last_assembly))
+        owners.extend(
+            self._plan.group(name) for name, item in self._plan.components.items() if item.group_size is not None
+        )
+        fail_weight_runtime(reason, tuple(owners))
+
+    def prepare_failure(self, reason: str) -> None:
+        """Classify incomplete assembly without waiting on a potentially stuck collective."""
+        if self.collective_count and not self.unsafe_assembly:
+            try:
+                complete = self._last_assembly is not None and self._last_assembly.query()
+            except BaseException:
+                self.quarantine(reason)
+                raise
+            if not complete:
+                self.quarantine(reason)
+
+    def finish_assembly(self) -> None:
+        """Surface asynchronous collective assertions before an execution returns outputs."""
+        if self._last_assembly is not None:
+            try:
+                self._last_assembly.synchronize()
+            except BaseException as exc:
+                self.quarantine(str(exc))
+                raise
+
+    def gather_into(self, unit_id: str, position: int, *, wait_done: bool) -> None:
+        """Assemble one Unit from alternating H2D slots on the ordered assembly stream."""
+        state = self._unit(unit_id)
+        resources = self._rings[Transport.ALLGATHER]
+        stream = self.assembly_stream
+        assert stream is not None and resources.copy_stream is not None and state.order is not None
+        slot_index = self._shard_position
+        slot = self.shard_slots[slot_index]
+        assert slot.buffer is not None and slot.h2d is not None and slot.assembled is not None
+        if self._shard_used[slot_index]:
+            try:
+                slot.assembled.synchronize()
+            except BaseException as exc:
+                self.quarantine(str(exc))
+                raise
+        self._shard_position = 1 - slot_index
+        self.copy_into(unit_id, slot.buffer, stream=resources.copy_stream)
+        slot.h2d.record(resources.copy_stream)
+        group = self._plan.group(state.unit.component)
+        receive = self.order_receives[state.unit.component]
+        try:
+            stream.wait_event(slot.h2d)
+            if wait_done:
+                stream.wait_event(resources.done[position])
+            with current_omni_platform.stream(stream):
+                if self._ctx.faults is not None:
+                    self._ctx.faults.hit("offload_runtime_gather", self._ctx.rank)
+                self.collective_count += 1
+                self._last_assembly = None
+                torch.distributed.all_gather_into_tensor(receive, state.order, group=group)
+                torch._assert_async((receive == state.order).all(), "AllGather Unit order mismatch")
+                for source, destination in zip(state.shard_views[slot_index], state.assembled_views[position]):
+                    if source.numel():
+                        torch.distributed.all_gather_into_tensor(destination, source, group=group)
+                resources.ready[position].record(stream)
+                slot.assembled.record(stream)
+                self._last_assembly = slot.assembled
+                self._shard_used[slot_index] = True
+        except BaseException as exc:
+            if self._last_assembly is None and self.collective_count:
+                self.quarantine(str(exc))
+            raise
 
     def _allocate(self, owner: RingResources | ShardSlot, field: str, size: int) -> None:
         """Allocate one fixed uint8 slot and register its single release callback."""
@@ -556,23 +663,31 @@ class UnitTransfer:
             raise next((exc for exc in failures if not isinstance(exc, Exception)), failures[0])
 
     def drain(self) -> None:
-        """Drain every copy/assembly stream before registration or storage release."""
+        """Drain independent host reads, then assembly and device only when trusted."""
         if self._closed:
             return
         actions = [self._wait]
         actions.extend(
             resources.copy_stream.synchronize for resources in self._rings.values() if resources.copy_stream is not None
         )
-        if self.assembly_stream is not None:
-            actions.append(self.assembly_stream.synchronize)
-        if self._ctx.device.type != "cpu":
-            actions.append(current_omni_platform.synchronize)
         failures = []
         for action in actions:
             try:
                 action()
             except BaseException as exc:
                 failures.append(exc)
+                if self.collective_count:
+                    self.quarantine(str(exc))
+        if not self.unsafe_assembly:
+            try:
+                if self.assembly_stream is not None:
+                    self.assembly_stream.synchronize()
+                if self._ctx.device.type != "cpu":
+                    current_omni_platform.synchronize()
+            except BaseException as exc:
+                failures.append(exc)
+                if self.collective_count:
+                    self.quarantine(str(exc))
         if failures:
             raise next((exc for exc in failures if not isinstance(exc, Exception)), failures[0])
 
@@ -695,7 +810,7 @@ class UnitTransfer:
         """Drop device storage after its compute completes, with no host writeback."""
         state = self._unit(unit_id)
         if state.buffer is not None:
-            if self._ctx.device.type != "cpu":
+            if self._ctx.device.type != "cpu" and not self.unsafe_assembly:
                 current_omni_platform.synchronize()
             self._release(state)
 
@@ -708,6 +823,8 @@ class UnitTransfer:
         self.shard_slots.clear()
         self.order_receives.clear()
         self.assembly_stream = None
+        self._last_assembly = None
+        self._device_tensors.clear()
         self._staging.clear()
         self._placeholders.clear()
 

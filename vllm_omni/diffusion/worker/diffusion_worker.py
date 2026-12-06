@@ -90,9 +90,11 @@ from vllm_omni.diffusion.sched.interface import (
 from vllm_omni.diffusion.vllm_config import create_diffusion_vllm_config, resolve_diffusion_moe_lora_token_capacity
 from vllm_omni.diffusion.weight_management.startup import (
     clear_process_weight_stack,
+    fail_weight_runtime,
     is_unified,
     parse_weight_stack,
     set_process_weight_stack,
+    weight_runtime_failed,
 )
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner, WorkerMemoryPools
 from vllm_omni.diffusion.worker.utils import BaseRunnerOutput, BatchRunnerOutput
@@ -152,7 +154,9 @@ def _coerce_async_output_job(item: Any) -> _AsyncOutputJob:
 
 
 def _cleanup_after_execution_error(exc: Exception) -> None:
-    """Release device tensors retained by a failed execution traceback."""
+    """Reject terminal collectives; otherwise release a failed device traceback."""
+    if weight_runtime_failed():
+        raise SystemExit(f"AllGather runtime cannot be reused: {exc}") from exc
     exc.__traceback__ = None
     try:
         gc.collect()
@@ -1738,8 +1742,30 @@ class DiffusionWorker:
             self._owns_sleep_pool = True
         return allocator
 
-    def _build_unified_memory_pools(self) -> WorkerMemoryPools:
-        return WorkerMemoryPools(self._sleep_allocator("weights"))
+        class _WorkerMemoryPools:
+            """Keep native pool ownership available to terminal device quarantine."""
+
+            @property
+            def _native_pool_owners(self) -> tuple[object, ...]:
+                """Snapshot every current native pool and allocator, including later tags."""
+                return (
+                    tuple(
+                        owner
+                        for entries in allocator.allocator_and_pools.values()
+                        for entry in entries
+                        for owner in entry
+                    )
+                    if allocator is not None
+                    else ()
+                )
+
+            def weights(self) -> AbstractContextManager[None]:
+                return allocator.use_memory_pool(tag="weights") if allocator is not None else nullcontext()
+
+            def slots(self) -> AbstractContextManager[None]:
+                return allocator.use_memory_pool(tag="weight_slots") if allocator is not None else nullcontext()
+
+        return _WorkerMemoryPools()
 
     def _maybe_get_memory_pool_context(self, tag: str) -> AbstractContextManager:
         allocator = self._sleep_allocator(tag)
@@ -1754,6 +1780,31 @@ class DiffusionWorker:
         if getattr(self, "_shutdown_complete", False):
             return
         self._shutdown_complete = True
+
+        if weight_runtime_failed():
+            model_runner = getattr(self, "model_runner", None)
+            try:
+                if model_runner is not None:
+                    model_runner.close_weight_stack()
+            finally:
+                fail_weight_runtime(
+                    "terminal weight runtime shutdown",
+                    (
+                        model_runner,
+                        getattr(self, "lora_manager", None),
+                        getattr(self, "weight_transfer_engine", None),
+                        getattr(self, "profiler", None),
+                        getattr(self, "_sleep_saved_buffers", None),
+                        getattr(self, "_step_lora_state", None),
+                    ),
+                )
+                self.model_runner = None
+                self.lora_manager = None
+                self.weight_transfer_engine = None
+                self.profiler = None
+                self._sleep_saved_buffers = {}
+                self._step_lora_state = {}
+            return
 
         # Detach every model-owned reference before releasing the CuMem pools.
         # Inline executors stay in the parent process, so relying on their
@@ -2205,7 +2256,7 @@ class WorkerProc:
             forward_error = exc
             raise
         finally:
-            if not self._wait_chunk_outputs():
+            if not weight_runtime_failed() and not self._wait_chunk_outputs():
                 # Returning an error while old chunks remain queued would allow
                 # the same request id to be reused before its output retires.
                 # Stop this Worker; the failure monitor tears down the group.
@@ -2533,7 +2584,7 @@ class WorkerProc:
         sharing_registry: ConsumerWorkerRegistry | None = None,
         parent_pid: int | None = None,
     ) -> None:
-        """Worker initialization and execution loops."""
+        """Run one worker and bypass unsafe native finalizers after terminal failure."""
         if sharing_registry is not None and not sharing_registry.register(rank):
             return  # Parent sealed the sharing group before this worker started.
 
@@ -2595,6 +2646,9 @@ class WorkerProc:
                     worker_proc.shutdown()
                 except Exception as exc:
                     logger.warning("Worker %d: Shutdown encountered an error: %s", rank, exc)
+                finally:
+                    if weight_runtime_failed():
+                        os._exit(1)
                 worker_proc.context.term()
             else:
                 # In case of signal interrupting worker_proc initialization

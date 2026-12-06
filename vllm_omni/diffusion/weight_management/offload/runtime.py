@@ -15,7 +15,7 @@ import torch
 from vllm_omni.diffusion.weight_management.errors import RuntimeFault
 from vllm_omni.diffusion.weight_management.offload.plan import Transport, Trigger
 from vllm_omni.diffusion.weight_management.offload.ring import BlockRing
-from vllm_omni.diffusion.weight_management.startup import ResourceLedger
+from vllm_omni.diffusion.weight_management.startup import ResourceLedger, fail_weight_runtime, weight_runtime_failed
 from vllm_omni.platforms import current_omni_platform
 
 if TYPE_CHECKING:
@@ -72,7 +72,7 @@ class UnifiedOffloadRuntime:
             if self._transfer.resident(unit_id):
                 self._transfer.release(unit_id)
                 released = True
-        if released:
+        if released and not self._transfer.unsafe_assembly:
             current_omni_platform.empty_cache()
 
     def use_component(self, component: str, path: str) -> None:
@@ -124,8 +124,8 @@ class UnifiedOffloadRuntime:
             else:
                 try:
                     ring.enter(unit_id)
-                except BaseException:
-                    self._recover_rings()
+                except BaseException as exc:
+                    self._recover_rings(exc)
                     raise
                 self._active_streaming = unit_id
         else:
@@ -144,35 +144,38 @@ class UnifiedOffloadRuntime:
             finally:
                 self._active_streaming = None
 
-    def _clear_rings(self, transport: Transport | None = None) -> None:
+    def _clear_rings(self, transport: Transport | None = None, *, keep_done: bool = False) -> None:
         """Reset selected drained rings and continue cleanup after a detachment failure."""
         failures: list[BaseException] = []
         for kind, ring in self._rings.items():
             if transport is None or kind is transport:
                 try:
-                    ring.clear()
+                    ring.clear(keep_done=keep_done)
                 except BaseException as exc:
                     failures.append(exc)
         if failures:
             raise next((exc for exc in failures if not isinstance(exc, Exception)), failures[0])
 
-    def _recover_rings(self) -> None:
+    def _recover_rings(self, failure: BaseException) -> None:
         """Drain and clear failed ring entry without yielding an enclosing use Unit."""
         if self._transfer is not None:
             try:
+                self._transfer.prepare_failure(str(failure))
                 self._transfer.drain()
             except BaseException as exc:
                 self._unavailable = str(exc)
                 logger.exception("runtime transfer recovery failed")
+            if self._transfer.unsafe_assembly:
+                self._unavailable = str(failure)
         try:
             self._clear_rings()
         except BaseException as exc:
             self._unavailable = str(exc)
             logger.exception("runtime ring recovery failed")
 
-    def _recover(self) -> None:
+    def _recover(self, failure: BaseException) -> None:
         """Reset an escaping execution without replacing its original forward error."""
-        self._recover_rings()
+        self._recover_rings(failure)
         self._active_streaming = None
         for unit_id in self._depths:
             self._depths[unit_id] = 0
@@ -216,6 +219,8 @@ class UnifiedOffloadRuntime:
             raise RuntimeFault("resident runtime is closed or uncommitted")
         if self._unavailable is not None:
             raise RuntimeFault(f"runtime is unavailable after: {self._unavailable}")
+        if weight_runtime_failed():
+            raise RuntimeFault("weight runtime failed; restart the process")
 
     @contextmanager
     def execution(self) -> Iterator[None]:
@@ -225,13 +230,21 @@ class UnifiedOffloadRuntime:
             if self._asleep:
                 raise RuntimeFault("resident runtime is asleep")
             self._execution_thread = get_ident()
+            collective_start = 0 if self._transfer is None else self._transfer.collective_count
             try:
                 yield
+                self._require_live()
                 if self._active_streaming is not None or any(self._depths.values()):
                     raise RuntimeFault("execution ended with an active Unit or nonzero depth")
-                self._clear_rings(Transport.ALLGATHER)
-            except BaseException:
-                self._recover()
+                if self._transfer is not None and self._transfer.collective_count != collective_start:
+                    self._transfer.finish_assembly()
+                self._clear_rings(Transport.ALLGATHER, keep_done=True)
+            except BaseException as exc:
+                if self._transfer is not None and self._transfer.collective_count != collective_start:
+                    if self._unavailable is None:
+                        self._unavailable = str(exc)
+                    fail_weight_runtime(str(exc))
+                self._recover(exc)
                 raise
             finally:
                 self._execution_thread = None

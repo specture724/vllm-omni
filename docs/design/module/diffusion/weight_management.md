@@ -416,7 +416,8 @@ its own target. Entirely meta sharded groups retain no-read dummy processing.
 Every output in a mixed group must be a planned host shard; partial plans and
 mixed local shared groups fail before payload reads. Actual TP groups compare
 the same any-real producer flags, without promoting entirely meta peers.
-Runtime AllGather and full H3 sharded inference need further integration.
+Full H3 sharded inference needs further integration. The generic AllGather
+runtime is described below.
 
 `TransientNeed.quant_layer_bytes` describes preweights only. The native method
 also allocates FP8 output and possible padded output while preweights are live;
@@ -846,7 +847,8 @@ H3 metadata cases in `test_discovery_expectations.py` exercise pure planning.
 Planning allocates no payloads, installs no hooks and reads no free device memory.
 The public none/module activation gate and legacy default remain unchanged.
 Rank-local ring execution is implemented by RFC #9877 unit 04-6 below.
-AllGather execution and ordered encoder participation remain later runtime work;
+The generic AllGather runtime is described below. Ordered H3 encoder
+participation remains later integration work;
 these planning tests make no service or performance claim.
 
 `offload/transfer.py` supplies `UnitTransfer`, fixed Unit records, and rank-local
@@ -1034,11 +1036,59 @@ asynchronous staging and synchronous pageable fallback. It checks fixed backing,
 steady live allocation, error recovery, and runtime sleep/reset. It does not
 measure allocator-reserved cache or end-to-end H3 performance.
 
-AllGather transfer still fails explicitly until RFC 04-7 supplies ordered shard
-assembly. That implementation must quarantine buffers/events/streams accessible
-to failed assembly until process exit and avoid waiting on stuck assembly during
-close. The existing ledger cleanup is not that quarantine mechanism. The public
-none/module activation boundary and legacy default remain unchanged.
+## AllGather Unit runtime
+
+`UnitTransfer.gather_into()` alternates the two prepared shard inputs. It waits
+on the host for a slot's prior assembly before enqueueing another host read.
+The dedicated assembly stream waits for H2D and the destination's compute-done
+event. It gathers a fixed int64 canonical Unit identity, asserts equality on the
+device, and gathers uint8 segments for each flattened dtype group. Readiness and
+slot completion record on assembly. Every operation uses `plan.group(component)`.
+Normal execution exit waits for the last assembly event to surface asynchronous
+assertions before outputs return. Compute can remain queued.
+Canonical identities distinguish components sharing a process group and do not
+change with rank-local Unit presence. Preparation rejects local ID collisions.
+
+Successor learning and prefetch stay within the AllGather component. Normal
+execution clears AllGather identities and placeholders, retaining physical
+compute-done dependencies for the next execution. The first Unit therefore
+assembles on every forward. In mixed plans, local destination reuse also waits
+on the host before H2D. These waits keep host-copy streams independent of a
+stuck assembly stream. Pure rank-local scheduling retains its existing overlap.
+
+A lifetime submission counter and each execution's starting count distinguish
+current participation from previous forwards. An escaping error after current
+participation makes the runtime unavailable and requires replica termination.
+Runtime scope preserves the original exception. Normal exit rejects a caught
+terminal assembly failure. A completed assembly event permits ordinary local
+cleanup. An incomplete event, query failure, or partial collective submission
+quarantines possible device targets until process exit.
+
+Quarantine retains device storage before aliases become placeholders. The set
+includes fixed rings, shards, order tensors, permanent manifest tensors, overlay
+slots, moved buffers, active use allocations, streams, events, bound groups, and
+pool owners. A deliberately unmatched CPython reference keeps the immutable
+owner tuple alive after module globals and native shutdown callbacks run. Native
+pool snapshots retain every current MemPool and pluggable allocator, including
+pools created after startup. The ledger still drains independent H2D, removes hooks and guards,
+releases registration and staging, and closes host storage. It skips assembly
+and device-wide waits when assembly is unsafe. Quarantine retains no host
+mapping or source view. Fatal worker shutdown preserves external device owners
+and skips graph frees, group destruction, device probes, and native pool frees.
+An external LoRA owner can retain CPU adapter caches on this terminal path.
+A later engine in the same process is rejected.
+
+`test_ring_allgather_multiproc.py` uses real Gloo groups, committed transactions,
+and actual shard storage for byte reconstruction, component groups, partial
+local presence, and order mismatch. `test_allgather_lifecycle.py` checks event
+ordering and terminal cleanup, including a pinned native free-callback control.
+`test_allgather_fatal_dispatch.py` checks the real dispatcher error paths.
+`test_ring_allgather_gpu.py` exercises real NCCL reconstruction with queued
+compute, fixed addresses, and pinned or pageable staging.
+CPU and Gloo checks do not establish CUDA ordering, native H3 encoder
+participation, H3 output parity, or performance. H3 encoder participation belongs
+to its integration task. The public none/module activation boundary and legacy
+default remain unchanged.
 
 ## Policy source boundary
 

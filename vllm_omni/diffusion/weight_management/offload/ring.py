@@ -59,7 +59,14 @@ class BlockRing:
                 self._successors[previous] = unit_id
         self._previous, self._previous_position = unit_id, position
         successor = self._successors[unit_id]
-        if successor is not None and self.position(successor) is None:
+        if (
+            successor is not None
+            and self.position(successor) is None
+            and (
+                self._transport is Transport.RANK_LOCAL
+                or self._plan.units[successor].component == self._plan.units[unit_id].component
+            )
+        ):
             self._load(successor, 1 - position)
 
     def exit(self, unit_id: str) -> None:
@@ -70,8 +77,8 @@ class BlockRing:
         self._resources.done[position].record(current_omni_platform.current_stream())
         self._done[position] = True
 
-    def clear(self) -> None:
-        """Detach every resident after draining and reset position/dependency state."""
+    def clear(self, *, keep_done: bool = False) -> None:
+        """Detach identities, preserving compute dependencies when assembly may continue."""
         failures: list[BaseException] = []
         try:
             for unit_id in self._residents:
@@ -82,7 +89,8 @@ class BlockRing:
                         failures.append(exc)
         finally:
             self._residents[:] = [None, None]
-            self._done[:] = [False, False]
+            if not keep_done:
+                self._done[:] = [False, False]
             self._previous = None
             self._previous_position = None
         if failures:

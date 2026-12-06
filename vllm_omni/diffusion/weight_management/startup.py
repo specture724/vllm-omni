@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import enum
 import gc
 import logging
@@ -52,6 +53,41 @@ if TYPE_CHECKING:
     )
 
 logger = logging.getLogger(__name__)
+
+_runtime_failure: str | None = None
+_device_quarantine: list[tuple[object, ...]] = []
+_retain_until_exit = ctypes.PYFUNCTYPE(None, ctypes.py_object)(("Py_IncRef", ctypes.pythonapi))
+
+
+def fail_weight_runtime(reason: str, retained: tuple[object, ...] = ()) -> None:
+    """Reject reuse and deliberately leak unsafe device owners until process exit.
+
+    The unmatched CPython reference outlives module globals and native pool
+    shutdown callbacks, which must not free a pending collective's targets.
+    """
+    global _runtime_failure
+    if _runtime_failure is None:
+        _runtime_failure = reason
+        logger.error("Weight runtime failed after collective participation: %s", reason)
+    if retained:
+        _device_quarantine.append(retained)
+        _retain_until_exit(retained)
+
+
+def weight_runtime_failed() -> bool:
+    """Report terminal collective-order failure without probing the device."""
+    return _runtime_failure is not None
+
+
+def has_device_quarantine() -> bool:
+    """Report device owners that cannot safely be synchronized or freed."""
+    return bool(_device_quarantine)
+
+
+def require_healthy_weight_process() -> None:
+    """Reject another engine in a process whose collective order is untrusted."""
+    if _runtime_failure is not None:
+        raise LifecycleError(f"weight runtime failed; restart the process: {_runtime_failure}")
 
 
 def parse_weight_stack(value: object) -> WeightStack:
@@ -107,6 +143,7 @@ def _prune_dead_owners() -> None:
 
 def set_process_weight_stack(value: WeightStack, *, owner: object) -> bool:
     """Claim the selector and return whether this is the first live worker."""
+    require_healthy_weight_process()
     value = parse_weight_stack(value)
     owner_id = id(owner)
     stage_id = getattr(owner, "stage_id", None)
@@ -801,7 +838,9 @@ class _Startup:
 
 def run_unified_startup(ctx: StartupContext) -> WeightStackHandle:
     """Run the unified startup transaction (RFC 01 section 6)."""
-    from .group import GroupConfirmation
+    require_healthy_weight_process()
+    if group is None:
+        from vllm_omni.diffusion.weight_management.group import GroupConfirmation
 
     group = (
         GroupConfirmation(world_size=1, timeout_seconds=getattr(ctx.od_config, "dist_timeout", None))

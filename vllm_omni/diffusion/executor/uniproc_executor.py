@@ -31,6 +31,7 @@ from vllm.v1.engine.exceptions import EngineDeadError
 
 from vllm_omni.diffusion.data import DiffusionOutput
 from vllm_omni.diffusion.executor.abstract import DiffusionExecutor
+from vllm_omni.diffusion.weight_management.startup import weight_runtime_failed
 from vllm_omni.diffusion.worker.utils import BaseRunnerOutput, BatchRunnerOutput, RunnerOutput
 from vllm_omni.platforms import current_omni_platform
 
@@ -102,6 +103,7 @@ class UniProcDiffusionExecutor(DiffusionExecutor):
         reply rank is named, a one-element list otherwise).
         """
         self._ensure_open()
+        assert self.driver_worker is not None
         if timeout is not None and not self._warned_about_timeout:
             self._warned_about_timeout = True
             logger.info(
@@ -203,6 +205,8 @@ class UniProcDiffusionExecutor(DiffusionExecutor):
         to be restarted. ``synchronize()`` re-raises a pending sticky error
         on the registered accelerator (CUDA, ROCm, NPU).
         """
+        if weight_runtime_failed():
+            return False
         if not torch.accelerator.is_available():
             return True
         accelerator = torch.accelerator.current_accelerator()

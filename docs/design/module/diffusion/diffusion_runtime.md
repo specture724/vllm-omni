@@ -241,6 +241,17 @@ error outputs. A dead worker group is different: the executor marks itself
 failed, health checks raise `EngineDeadError`, and the owning stage client
 handles the stage-level failure.
 
+An escaping unified AllGather execution error is terminal once that execution
+has submitted a collective. The runtime preserves the original exception.
+The multiprocessing dispatcher exits before output waits, status collectives,
+or cache release. Its existing worker monitor terminates the replica. The Ray
+actor closes local host resources and terminates itself. The inline executor
+marks itself failed without probing the device and rethrows the original error.
+A process with terminal collective failure rejects another engine. Unsafe device
+owners remain alive until process exit, while runtime close still releases host
+storage. [Weight management](weight_management.md#allgather-unit-runtime) defines
+the assembly and quarantine rules.
+
 ## Execution modes
 
 The engine resolves one mode at startup and binds the matching scheduler and
