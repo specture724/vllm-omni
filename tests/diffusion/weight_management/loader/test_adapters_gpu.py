@@ -12,12 +12,6 @@ from safetensors.torch import load_file, save_file
 from torch import nn
 from torch.multiprocessing.reductions import StorageWeakRef
 from vllm.config import ModelConfig, VllmConfig, set_current_vllm_config
-from vllm.distributed import (
-    destroy_distributed_environment,
-    destroy_model_parallel,
-    init_distributed_environment,
-    initialize_model_parallel,
-)
 from vllm.model_executor.layers.linear import ColumnParallelLinear, RowParallelLinear
 from vllm.utils.torch_utils import set_default_torch_dtype
 
@@ -26,6 +20,12 @@ from tests.diffusion.weight_management.loader.test_writer import Storage, Transa
 from tests.helpers.distributed import start_collective_workers
 from tests.helpers.mark import hardware_marks
 from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
+from vllm_omni.diffusion.distributed.parallel_state import (
+    destroy_distributed_environment,
+    destroy_model_parallel,
+    init_distributed_environment,
+    initialize_model_parallel,
+)
 from vllm_omni.diffusion.lora.loader import _apply_diffusers_lora_alpha_scaling, _prepare_lora_delta
 from vllm_omni.diffusion.lora.manager import LoRABackend
 from vllm_omni.diffusion.model_loader.construct import WeightSource, declare_weights, is_building_structure
@@ -73,7 +73,7 @@ def fusion_worker(rank, root, tp, placement):
         world_size=tp, rank=rank, local_rank=rank, distributed_init_method=f"file://{root / 'dist'}", backend="nccl"
     )
     with set_current_vllm_config(config):
-        initialize_model_parallel(tensor_model_parallel_size=tp, backend="nccl")
+        initialize_model_parallel(tensor_parallel_size=tp, backend="nccl")
     owner = object()
     loader = None
     try:
