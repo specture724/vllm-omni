@@ -95,6 +95,33 @@ class NativePart(nn.Module):
                 self.qkv.weight_loader(self.qkv, tensor, ("q", "k", "v").index(name))
                 continue
             target = getattr(self, name)
+            if self.mode == "state_dict" and name != "cache":
+                self.load_state_dict({name: tensor}, strict=False)
+                continue
+            if name == "weight" and self.mode.startswith("op:"):
+                operation = self.mode.removeprefix("op:")
+                with torch.no_grad():
+                    if operation == "index_copy":
+                        target.index_copy_(0, torch.tensor([0]), tensor[:1])
+                        target.index_copy_(0, torch.tensor([1]), tensor[1:])
+                    elif operation == "index_put":
+                        target.index_put_((torch.tensor([0]),), tensor[:1])
+                        target.index_put_((torch.tensor([1]),), tensor[1:])
+                    elif operation == "scatter":
+                        target.scatter_(0, torch.tensor([[0, 0], [1, 1]]), tensor)
+                    elif operation == "masked_fill":
+                        target.masked_fill_(torch.tensor([[True, False], [False, True]]), 7)
+                        target.masked_fill_(torch.tensor([[False, True], [True, False]]), 7)
+                    elif operation == "fill":
+                        target.fill_(7)
+                    elif operation == "zero":
+                        target.zero_()
+                    elif operation == "duplicate_index":
+                        target.index_copy_(0, torch.tensor([0, 0]), tensor)
+                    elif operation == "overlap":
+                        target.index_copy_(0, torch.tensor([0]), tensor[:1])
+                        target[0].fill_(7)
+                continue
             if self.mode == "caught_shape" and name == "weight":
                 try:
                     target.data.copy_(tensor.reshape(-1))
@@ -152,7 +179,11 @@ class NativePipeline(nn.Module):
                 )
             ]
         else:
-            declare_weights(self.part, sources=(WeightSource(str(root), files=("model.safetensors",)), buffer))
+            declare_weights(
+                self.part,
+                sources=(WeightSource(str(root), files=("model.safetensors",)), buffer),
+                writer=NativePart.load_weights if mode == "custom" else None,
+            )
 
     def load_weights(self, weights):
         self.part.load_weights((name.removeprefix("part."), tensor) for name, tensor in weights)
@@ -318,6 +349,148 @@ def test_intermediate_native_dtype_rounding_is_preserved(native):
     assert torch.equal(model.part.weight, weights["weight"].to(torch.bfloat16).to(torch.float32))
     assert not torch.equal(model.part.weight, weights["weight"])
     loader.finalize(model, storage)
+
+
+@pytest.mark.parametrize("mode", ["state_dict", "custom"])
+def test_state_dict_and_declared_custom_writers_share_coverage(native, mode):
+    """All supported writer entry points complete the same destinations once."""
+    loader, model, _, storage, transaction, weights = native(mode=mode)
+    loader.write(model, storage, transaction)
+    loader.finalize(model, storage)
+    assert torch.equal(model.part.weight, weights["weight"])
+    assert storage.notes.count("part.weight") == 1
+
+
+@pytest.mark.parametrize("operation", ["index_copy", "index_put", "scatter", "masked_fill", "fill", "zero"])
+def test_native_indexed_and_constant_writes_have_exact_coverage(native, operation):
+    """Disjoint semantic writes complete each canonical host tensor once."""
+    loader, model, _, storage, transaction, weights = native(mode=f"op:{operation}")
+    loader.write(model, storage, transaction)
+    expected = (
+        torch.zeros_like(weights["weight"])
+        if operation == "zero"
+        else torch.full_like(weights["weight"], 7)
+        if operation in ("masked_fill", "fill")
+        else weights["weight"]
+    )
+    assert torch.equal(model.part.weight, expected)
+    assert storage.notes.count("part.weight") == 1
+    loader.finalize(model, storage)
+
+
+@pytest.mark.parametrize("operation", ["duplicate_index", "overlap"])
+def test_indexed_overlap_fails_before_mutation(native, operation):
+    """Repeated indexed elements cannot silently count as complete writes."""
+    loader, model, _, storage, transaction, _ = native(mode=f"op:{operation}")
+    with pytest.raises(WriteError, match="overlapping"):
+        loader.write(model, storage, transaction)
+    assert model.part.weight.is_meta
+
+
+@pytest.mark.parametrize("changed_layout", [False, True])
+def test_selected_finalizer_repairs_aliases_and_seals_final_values(native, monkeypatch, changed_layout):
+    """Whole replacements preserve live aliases and reach real host storage."""
+    from tests.diffusion.weight_management.host.test_layout import request
+    from vllm_omni.diffusion.weight_management.host.layout import build_layout
+    from vllm_omni.diffusion.weight_management.host.local_storage import PrivateHostStorage
+    from vllm_omni.diffusion.weight_management.loader.finalize import OPERATIONS, FinalizationOperation
+
+    calls = []
+
+    def replace_weight(model, ctx):
+        """Use the required pool only for a permanent replacement."""
+        calls.append("run")
+        value = model.part.weight.detach() + 1
+        with ctx.memory_pools.weights():
+            model.part.weight = nn.Parameter(value[:1].clone() if changed_layout else value.clone())
+
+    monkeypatch.setitem(
+        OPERATIONS,
+        "test",
+        lambda model, ctx: FinalizationOperation(("part.weight",), replace_weight, not changed_layout),
+    )
+    loader, model, preflight, _, _, weights = native()
+    assert preflight.expected_manifest.component("dit")[0].replaced_at_finalize or any(
+        entry.replaced_at_finalize for entry in preflight.expected_manifest.entries
+    )
+    req = request(*(entry.name for entry in preflight.expected_manifest.entries))
+    req.units[0].component = "dit"
+    req.shapes_final = not changed_layout
+    layout = build_layout(req, preflight.expected_manifest)
+    layout.bind_groups({})
+    storage = PrivateHostStorage(layout)
+    storage.connect_writer()
+    try:
+        transaction = SimpleNamespace(target=storage.view)
+        loader.write(model, storage, transaction)
+        manifest = loader.finalize(model, storage)
+        expected = weights["weight"][:1] + 1 if changed_layout else weights["weight"] + 1
+        assert calls == ["run"]
+        assert model.part.weight is model.part.alias
+        assert torch.equal(model.part.weight, expected)
+        assert manifest.live("part.alias")[0] is model.part.weight
+        assert next(entry for entry in manifest.entries if entry.name == "part.weight").shape == tuple(expected.shape)
+        assert storage.ranges(SimpleNamespace(tensors=("part.weight",)))[0].address == model.part.weight.data_ptr()
+    finally:
+        storage.close()
+
+
+def test_calibration_runs_under_readonly_guard_before_eval(native, monkeypatch):
+    """Calibration reaches the common guarded writer/waiter evaluation path."""
+    import vllm_omni.diffusion.attention.backends.trtllm_calibration as calibration
+
+    loader, model, _, storage, transaction, _ = native()
+    seen = []
+
+    def calibrate(config, pipeline, schedule=None):
+        """Record ordering through the model's observable evaluation state."""
+        assert pipeline.training
+        pipeline.calibrated = True
+        seen.append(schedule)
+
+    monkeypatch.setattr(calibration, "apply_skip_softmax_calibration", calibrate)
+    loader.write(model, storage, transaction)
+    loader.finalize(model, storage)
+    assert model.calibrated and not model.training and seen == [None]
+
+
+@pytest.mark.parametrize("mutation", ["replace", "write", "calibration"])
+def test_finalization_rejects_undeclared_replacements_and_byte_writes(native, monkeypatch, mutation):
+    """Selected operations and calibration cannot change undeclared destinations."""
+    from vllm_omni.diffusion.weight_management.loader.finalize import OPERATIONS, FinalizationOperation
+
+    def mutate(model, ctx):
+        """Attempt the forbidden change through the actual pipeline object."""
+        if mutation == "replace":
+            model.part.weight = nn.Parameter(model.part.weight.detach().clone())
+        else:
+            model.part.weight.zero_()
+
+    if mutation == "calibration":
+        import vllm_omni.diffusion.attention.backends.trtllm_calibration as calibration
+
+        monkeypatch.setattr(
+            calibration, "apply_skip_softmax_calibration", lambda config, model, schedule=None: mutate(model, None)
+        )
+    else:
+        monkeypatch.setitem(OPERATIONS, "test", lambda model, ctx: FinalizationOperation((), mutate))
+    loader, model, _, storage, transaction, _ = native()
+    loader.write(model, storage, transaction)
+    with pytest.raises(FinalizeError):
+        loader.finalize(model, storage)
+
+
+def test_duplicate_finalization_replacement_fails_during_construction(native, monkeypatch):
+    """Two selected operations cannot claim the same semantic replacement."""
+    from vllm_omni.diffusion.weight_management.errors import ConstructionError
+    from vllm_omni.diffusion.weight_management.loader.finalize import OPERATIONS, FinalizationOperation
+
+    for name in ("first", "second"):
+        monkeypatch.setitem(
+            OPERATIONS, name, lambda model, ctx: FinalizationOperation(("part.weight",), lambda model, ctx: None)
+        )
+    with pytest.raises(ConstructionError, match="same tensor"):
+        native()
 
 
 def test_plain_writer_alias_source_scalar_empty_and_full_strided_target(native):

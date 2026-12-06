@@ -482,14 +482,18 @@ Buffers use detached views so later placeholder rebinding releases host storage
 without retaining the backing view's base tensor.
 Wrong target layouts, invalid host devices, and overlapping canonical storage
 ranges fail before writing. Shape/dtype/stride-correct meta host targets retain
-observed write coverage without reading lazy payloads. General finalization
-replacement tensors remain unsupported by this materializer.
+observed write coverage without reading lazy payloads. Fixed overlays use the
+same destination tracker. Selected finalization replacements retain their
+initial targets until whole-model work completes.
 
 Declared writers, module `load_weights`, and the native pipeline's existing
 `load_weights` consume the lazy streams. The generic path uses existing
 parameter loaders. Returned names receive no completeness credit. A dispatch
-mode observes actual `copy_` destination storage/offsets and counts disjoint
+mode observes actual destination storage/offsets and counts disjoint
 semantic element regions, including packed QKV/MLP slices and `.data` aliases.
+It supports copy, fill, zero, index-copy, index-put, masked-fill and scatter.
+Indexed operations require concrete indices and contiguous destinations;
+accumulating writes cannot initialize previously unwritten storage.
 Only complete host tensors call `storage.note_written`, once. Missing regions,
 overlapping writes, unsupported mutation operations, and caught write failures
 fail startup. Full strided destinations and contiguous packed slices are
@@ -500,6 +504,17 @@ Rollback clears unwound traceback locals in cause/context chains and retained
 write violations before restoring bindings, preserving diagnostics and chains.
 Exception arguments or application caches retaining destination views remain
 unsupported.
+
+`loader/finalize.py` selects registered operations during construction and
+records canonical replacement names and shape-finality before planning.
+The empty production registry is a supported no-op. Operations allocate
+permanent device replacements in `weights()` and keep temporary work outside
+sleep pools. A byte guard protects undeclared tensors. Equal-layout replacements
+copy into the original target, and aliases point to the canonical object.
+Changed-layout replacements stay live until seal rebuilds private local storage
+or the admitted full-then-trim shard layout. Unknown finality is legal on full
+paths; thin loading requires final shapes without replacements. Existing host
+sharing eligibility excludes replacement and unknown layouts.
 
 Finalization verifies actual canonical/alias bindings and creates the RFC #9875
 section 10.3 `FinalEntry`/`FinalManifest` records from live tensors. Host storage
@@ -514,7 +529,9 @@ views during seal. Loader verifies canonical/alias identity, shape, dtype,
 stride, and disjoint extents, then snapshots the new storage before evaluation.
 Shared targets must become CPU; thin out-of-range targets may remain meta.
 Sharded parameters use temporary execution-device placeholders during evaluation
-and restore sealed bindings even on failure. A dispatch guard rejects managed
+and restore sealed bindings even on failure. Skip-softmax calibration runs before
+every pipeline evaluation under the same guard, including shared waiters.
+A dispatch guard rejects managed
 byte writes during seal/eval, and retained read-trap violations fail finalization. Loader keeps read traps
 until close; the startup driver closes Loader before commit. Closing or failing
 before successful finalization restores original parameter/buffer bindings and

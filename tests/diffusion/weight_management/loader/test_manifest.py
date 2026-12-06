@@ -67,14 +67,13 @@ def test_manifest_digest_is_order_independent_and_selects_exact_names():
     assert manifest.digest() != replace(manifest, version=2).digest()
 
 
-def test_nonfinal_catalog_shapes_cannot_produce_allocation_manifest():
+def test_nonfinal_catalog_shapes_allow_full_allocation_manifest():
     model = nn.Module()
     model.part = nn.Linear(2, 2, device="meta")
     declare_components(model, (ComponentDecl("dit", "dit", "part"),))
     catalog = build_catalog(model)
     catalog.entries["dit"].shapes_final = False
-    with pytest.raises(PreflightError, match="final tensor shapes"):
-        expected_manifest(catalog)
+    assert expected_manifest(catalog).entries
 
 
 def test_write_groups_have_separate_order_independent_control_identity():

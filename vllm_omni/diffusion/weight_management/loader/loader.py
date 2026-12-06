@@ -25,6 +25,7 @@ from vllm_omni.diffusion.weight_management.components import (
 from vllm_omni.diffusion.weight_management.errors import (
     ConstructionError,
     LifecycleError,
+    PreflightError,
     StackUnavailableError,
     WeightStackError,
 )
@@ -38,6 +39,7 @@ from vllm_omni.diffusion.weight_management.loader.catalog import (
     build_catalog,
 )
 from vllm_omni.diffusion.weight_management.loader.context import StructureContext, swap_meta_parameter
+from vllm_omni.diffusion.weight_management.loader.finalize import FinalizationPlan
 from vllm_omni.diffusion.weight_management.loader.manifest import FinalManifest, expected_manifest
 from vllm_omni.diffusion.weight_management.loader.overlay import OverlayPlan
 from vllm_omni.diffusion.weight_management.loader.quant import QuantizationPlan
@@ -215,6 +217,7 @@ class UnifiedLoader:
         self._registry_settings_pending = False
         self._adapters: PreparedAdapters | None = None
         self._overlay: OverlayPlan | None = None
+        self._finalization: FinalizationPlan | None = None
 
     def _construct(self) -> nn.Module:
         """Invoke registered, custom or Diffusers structure constructors without placement."""
@@ -304,6 +307,8 @@ class UnifiedLoader:
                 tensor_replacements=quantization.catalog_outputs(base_sources),
                 overlay=self._overlay,
             )
+            self._finalization = FinalizationPlan(model, self.ctx)
+            self._finalization.record(catalog)
             if self._registry_settings_pending:
                 from vllm_omni.diffusion.registry import _configure_model
 
@@ -346,6 +351,10 @@ class UnifiedLoader:
             model = pipeline_of(catalog)
             assert self._overlay is not None
             self._overlay.expose_bases()
+            for component, request in () if plan is None else plan.host_request().sharded.items():
+                entry = catalog.entries[component]
+                if request.cold_start == "thin" and (not entry.shapes_final or entry.finalize_replaced):
+                    raise PreflightError("thin loading requires final shapes without replacements", component=component)
             manifest = expected_manifest(
                 catalog, write_groups=() if self._quantization is None else self._quantization.write_groups
             )
@@ -371,6 +380,13 @@ class UnifiedLoader:
                 else identity
                 for name, identity in identities.items()
             }
+            if self._finalization is not None:
+                identities = {
+                    name: metadata_digest({"base": identity, "finalization": operations})
+                    if (operations := self._finalization.content_metadata(name, catalog))
+                    else identity
+                    for name, identity in identities.items()
+                }
             self.context.check_violations()
             sharded_names = frozenset(
                 name
@@ -407,7 +423,13 @@ class UnifiedLoader:
         assert self._overlay is not None
         self._overlay.expose_bases()
         self._writer = NativeWriter(
-            self.ctx, self._preflight, model, self.context.declarations, self._quantization, overlay=self._overlay
+            self.ctx,
+            self._preflight,
+            model,
+            self.context.declarations,
+            self._quantization,
+            overlay=self._overlay,
+            finalization=self._finalization,
         )
         self._writer.write(storage, transaction)
 

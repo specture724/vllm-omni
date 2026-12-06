@@ -158,8 +158,6 @@ def expected_manifest(catalog: ComponentCatalog, *, write_groups: tuple[WriteGro
     catalog.require_complete()
     entries = []
     for component, entry in catalog.entries.items():
-        if not entry.shapes_final:
-            raise PreflightError("native preflight requires final tensor shapes", component=component)
         for tensor in entry.tensors:
             if (
                 len(tensor.shape) != len(tensor.stride)

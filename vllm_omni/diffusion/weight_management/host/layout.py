@@ -218,6 +218,37 @@ class LocalFileLayout:
     size: int
 
 
+def pack_local_file(key: str, tensors: Sequence[TensorLayout], digest: str) -> LocalFileLayout:
+    """Pack canonical local extents with the same header for initial and final layouts."""
+    tensors = sorted(tensors, key=lambda tensor: tensor.name)
+    cursor = 0
+    header: dict[str, object] = {}
+    for tensor in tensors:
+        header[tensor.name] = {
+            "dtype": _DTYPES.get(tensor.dtype, str(tensor.dtype).removeprefix("torch.")),
+            "shape": tensor.shape,
+            "data_offsets": (cursor, cursor + tensor.nbytes),
+        }
+        cursor += tensor.nbytes
+    header["__metadata__"] = {
+        "format": "vllm-omni-hwm",
+        "version": "1",
+        "component": tensors[0].component,
+        "dtype": str(tensors[0].dtype),
+        "expected_digest": digest,
+        "aliases": _json({t.name: t.aliases for t in tensors if t.aliases}).decode(),
+        "strides": _json({t.name: t.stride for t in tensors}).decode(),
+    }
+    raw = _json(header)
+    raw += b" " * (-(8 + len(raw)) % max(8, tensors[0].dtype.itemsize))
+    cursor = 8 + len(raw)
+    packed = []
+    for tensor in tensors:
+        packed.append(replace(tensor, offset=cursor))
+        cursor += tensor.nbytes
+    return LocalFileLayout(key, raw, tuple(packed), cursor)
+
+
 @dataclass(frozen=True)
 class HostLayout:
     """Pure layout snapshot, confirmed once before storage allocation."""
@@ -402,40 +433,14 @@ def build_layout(request: HostRequest, expected: ExpectedManifest) -> HostLayout
     files = []
     fingerprint = []
     for key, tensors in sorted(grouped.items()):
-        tensors.sort(key=lambda tensor: tensor.name)
-        cursor = 0
-        header: dict[str, object] = {}
-        for tensor in tensors:
-            header[tensor.name] = {
-                "dtype": _DTYPES.get(tensor.dtype, str(tensor.dtype).removeprefix("torch.")),
-                "shape": tensor.shape,
-                "data_offsets": (cursor, cursor + tensor.nbytes),
-            }
-            cursor += tensor.nbytes
-        header["__metadata__"] = {
-            "format": "vllm-omni-hwm",
-            "version": "1",
-            "component": tensors[0].component,
-            "dtype": str(tensors[0].dtype),
-            "expected_digest": expected.digest(t.name for t in tensors),
-            "aliases": _json({t.name: t.aliases for t in tensors if t.aliases}).decode(),
-            "strides": _json({t.name: t.stride for t in tensors}).decode(),
-        }
-        raw = _json(header)
-        raw += b" " * (-(8 + len(raw)) % max(8, tensors[0].dtype.itemsize))
-        data_start = 8 + len(raw)
-        packed = []
-        cursor = data_start
-        for tensor in tensors:
-            packed.append(replace(tensor, offset=cursor))
-            cursor += tensor.nbytes
-        files.append(LocalFileLayout(key, raw, tuple(packed), cursor))
+        file = pack_local_file(key, tensors, expected.digest(t.name for t in tensors))
+        files.append(file)
         fingerprint.append(
             (
                 key,
-                len(raw),
-                cursor - data_start,
-                [(t.name, t.shape, str(t.dtype), t.stride, t.offset, t.nbytes, t.aliases) for t in packed],
+                len(file.header),
+                file.size - 8 - len(file.header),
+                [(t.name, t.shape, str(t.dtype), t.stride, t.offset, t.nbytes, t.aliases) for t in file.tensors],
             )
         )
     shards = []

@@ -11,8 +11,9 @@ from __future__ import annotations
 import fnmatch
 import math
 import traceback
-from collections.abc import Callable, Iterator, Mapping
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from dataclasses import dataclass, field, replace
+from itertools import product
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, NoReturn
 
@@ -31,6 +32,7 @@ from vllm_omni.diffusion.weight_management.loader.reader import Preflight
 from vllm_omni.diffusion.weight_management.loader.rules.types import Initializer
 
 if TYPE_CHECKING:
+    from vllm_omni.diffusion.weight_management.loader.finalize import FinalizationPlan
     from vllm_omni.diffusion.weight_management.loader.overlay import OverlayPlan
 
 _MAX_INFLIGHT_SHARDED_TENSORS = 2
@@ -176,11 +178,10 @@ class _WriteCoverage(TorchDispatchMode):
                 self._fail("quantized preweight write bypassed its parameter loader", binding.entry.name)
             if self.sealed:
                 self._fail("final tensor bytes are immutable after sealing", binding.entry.name)
-            if str(func) != "aten.copy_.default":
-                self._fail(f"unsupported native destination write: {func}", binding.entry.name)
-            if any(begin < old_end and old_begin < end for old_begin, old_end in binding.regions):
-                self._fail("duplicate or overlapping tensor write", binding.entry.name)
-            regions.append(region)
+            for first, last in self._regions(func, tensor, args, kwargs, binding, begin, end):
+                if any(first < old_end and old_begin < last for old_begin, old_end in binding.regions):
+                    self._fail("duplicate or overlapping tensor write", binding.entry.name)
+                regions.append((binding, first, last))
         inflight = self._incomplete_shards | {
             binding.entry.name
             for binding, _, _ in regions
@@ -212,6 +213,101 @@ class _WriteCoverage(TorchDispatchMode):
                 self.storage.note_written(binding.entry.name)
         return result
 
+    def _regions(
+        self,
+        func: Any,
+        tensor: torch.Tensor,
+        args: tuple,
+        kwargs: dict,
+        binding: _Binding,
+        begin: int,
+        end: int,
+    ) -> list[tuple[int, int]]:
+        """Resolve indexed writes to exact contiguous semantic intervals before mutation."""
+        op = str(func)
+        if op in ("aten.copy_.default", "aten.fill_.Scalar", "aten.fill_.Tensor", "aten.zero_.default"):
+            return [(begin, end)]
+        if not tensor.is_contiguous():
+            self._fail("indexed native writes require contiguous destinations", binding.entry.name)
+
+        def argument(index: int, name: str, default: object = None) -> Any:
+            """Read either the positional or keyword spelling of a Torch argument."""
+            return args[index] if len(args) > index else kwargs.get(name, default)
+
+        def integer_indices(value: torch.Tensor, size: int) -> list[int]:
+            """Validate concrete integral indices without touching checkpoint payloads."""
+            if value.is_meta or value.dtype not in (torch.int32, torch.int64):
+                self._fail("indexed write requires concrete integer indices", binding.entry.name)
+            values = value.reshape(-1).tolist()
+            if any(index < -size or index >= size for index in values):
+                self._fail("indexed write escapes destination bounds", binding.entry.name)
+            return [index % size for index in values]
+
+        intervals: list[tuple[int, int]] = []
+        if op == "aten.index_copy_.default":
+            dim = argument(1, "dim") % tensor.ndim
+            indices = integer_indices(argument(2, "index"), tensor.shape[dim])
+            width = math.prod(tensor.shape[dim + 1 :])
+            for outer in range(math.prod(tensor.shape[:dim])):
+                intervals.extend(
+                    (
+                        begin + (outer * tensor.shape[dim] + index) * width,
+                        begin + (outer * tensor.shape[dim] + index + 1) * width,
+                    )
+                    for index in indices
+                )
+        elif op in ("aten.masked_fill_.Scalar", "aten.masked_fill_.Tensor"):
+            mask = argument(1, "mask")
+            if mask.is_meta or mask.dtype != torch.bool:
+                self._fail("masked write requires a concrete boolean mask", binding.entry.name)
+            positions = mask.expand(tensor.shape).reshape(-1).nonzero().reshape(-1).tolist()
+            intervals = [(begin + position, begin + position + 1) for position in positions]
+        elif op in ("aten.scatter_.src", "aten.scatter_.value"):
+            dim = argument(1, "dim") % tensor.ndim
+            index = argument(2, "index")
+            selected = integer_indices(index, tensor.shape[dim])
+            for coordinate, value in zip(product(*(range(size) for size in index.shape)), selected):
+                coordinate = tuple(value if axis == dim else item for axis, item in enumerate(coordinate))
+                if len(coordinate) != tensor.ndim or any(item >= size for item, size in zip(coordinate, tensor.shape)):
+                    self._fail("scatter write escapes destination bounds", binding.entry.name)
+                position = sum(item * stride for item, stride in zip(coordinate, tensor.stride()))
+                intervals.append((begin + position, begin + position + 1))
+        elif op == "aten.index_put_.default":
+            if argument(3, "accumulate", False):
+                self._fail("accumulating writes cannot initialize a destination", binding.entry.name)
+            index_tensors: list[torch.Tensor | None] = list(argument(1, "indices"))
+            if len(index_tensors) == 1 and index_tensors[0] is not None and index_tensors[0].dtype == torch.bool:
+                mask = index_tensors[0]
+                if mask.is_meta or tuple(mask.shape) != tuple(tensor.shape):
+                    self._fail("boolean indexed writes require a concrete full-shape mask", binding.entry.name)
+                positions = mask.reshape(-1).nonzero().reshape(-1).tolist()
+                intervals = [(begin + position, begin + position + 1) for position in positions]
+            else:
+                index_tensors.extend([None] * (tensor.ndim - len(index_tensors)))
+                axes = [axis for axis, index in enumerate(index_tensors) if index is not None]
+                expanded = torch.broadcast_tensors(*(index for index in index_tensors if index is not None))
+                selected_axes = [integer_indices(index, tensor.shape[axis]) for axis, index in zip(axes, expanded)]
+                for values in zip(*selected_axes):
+                    choices: list[Iterable[int]] = [range(size) for size in tensor.shape]
+                    for axis, value in zip(axes, values):
+                        choices[axis] = (value,)
+                    for coordinate in product(*choices):
+                        position = sum(item * stride for item, stride in zip(coordinate, tensor.stride()))
+                        intervals.append((begin + position, begin + position + 1))
+        else:
+            self._fail(f"unsupported native destination write: {func}", binding.entry.name)
+        merged: list[tuple[int, int]] = []
+        for first, last in sorted(intervals):
+            if first == last:
+                continue
+            if merged and first < merged[-1][1]:
+                self._fail("duplicate or overlapping indexed tensor write", binding.entry.name)
+            if merged and first == merged[-1][1]:
+                merged[-1] = merged[-1][0], last
+            else:
+                merged.append((first, last))
+        return merged
+
     def verify(self, *, complete: bool = True) -> None:
         """Reject retained errors and every partially written canonical destination."""
         if self.violations:
@@ -234,10 +330,12 @@ class NativeWriter:
         quantization: QuantizationPlan | None = None,
         *,
         overlay: OverlayPlan | None = None,
+        finalization: FinalizationPlan | None = None,
     ) -> None:
         """Retain the actual native model and ordered construction declarations."""
         self.ctx = ctx
         self.overlay = overlay
+        self.finalization = finalization
         self.preflight = preflight
         self.model: nn.Module | None = model
         self.declarations = declarations
@@ -261,8 +359,6 @@ class NativeWriter:
                 if entry.kind == "quant_output":
                     self._bind_quant_output(entry, transaction)
                     continue
-                if entry.replaced_at_finalize:
-                    raise WriteError("native materialization requires fixed dense destinations", where=entry.name)
                 target = transaction.target(entry.name)
                 host = target is not None
                 if target is None:
@@ -609,7 +705,11 @@ class NativeWriter:
                 seen.add(id(error))
                 traceback.clear_frames(error.__traceback__)
                 pending.extend(parent for parent in (error.__cause__, error.__context__) if parent is not None)
-            self.abort()
+            try:
+                self.abort()
+            except BaseException as cleanup_error:
+                if note := getattr(exc, "add_note", None):
+                    note(f"native binding rollback failed: {cleanup_error}")
             if isinstance(exc, Exception) and not isinstance(exc, WeightStackError):
                 raise WriteError(f"native model writer failed: {exc}") from exc
             raise
@@ -703,6 +803,20 @@ class NativeWriter:
             raise LifecycleError("native finalization requires one successful write with the same storage")
         try:
             self._initialize_unwritten()
+            if self.finalization is not None and self.finalization.operations:
+                guard = _WriteCoverage(
+                    {
+                        name: binding
+                        for name, binding in self.bindings.items()
+                        if not binding.entry.replaced_at_finalize
+                    },
+                    storage,
+                    sealed=True,
+                )
+                with torch.no_grad(), guard:
+                    self.finalization.run(self.model, self.ctx)
+                guard.verify(complete=False)
+                self._refresh_replacements()
             self._verify_bindings()
             entries = []
             live = {}
@@ -749,10 +863,54 @@ class NativeWriter:
             self._finalized = True
             return manifest
         except BaseException as exc:
-            self.abort()
+            try:
+                self.abort()
+            except BaseException as cleanup_error:
+                if note := getattr(exc, "add_note", None):
+                    note(f"native binding rollback failed: {cleanup_error}")
             if isinstance(exc, Exception) and not isinstance(exc, WeightStackError):
                 raise FinalizeError(f"native finalization failed: {exc}") from exc
             raise
+
+    def _refresh_replacements(self) -> None:
+        """Repair declared aliases and copy equal-layout results into original targets."""
+        assert self.model is not None
+        for binding in self.bindings.values():
+            entry = binding.entry
+            if not entry.replaced_at_finalize:
+                continue
+            result = _resolve(self.model, entry.name)
+            if not isinstance(result, torch.Tensor):
+                raise FinalizeError("finalizer removed a declared tensor", where=entry.name)
+            if _layout(result) == (entry.shape, entry.dtype, entry.stride):
+                if not binding.tensor.is_meta and result is not binding.tensor:
+                    with torch.no_grad():
+                        binding.tensor.copy_(result)
+                result = binding.tensor
+            elif result.is_meta:
+                raise FinalizeError("finalizer left a replacement on meta", where=entry.name)
+            if isinstance(binding.tensor, nn.Parameter) != isinstance(result, nn.Parameter):
+                raise FinalizeError("finalizer changed tensor registration kind", where=entry.name)
+            for name in (entry.name, *entry.aliases):
+                owner, key = _parent(self.model, name)
+                if isinstance(result, nn.Parameter):
+                    owner._parameters[key] = result
+                else:
+                    owner._buffers[key] = result
+            binding.tensor = result
+            span = (
+                0
+                if 0 in result.shape
+                else 1 + sum((size - 1) * stride for size, stride in zip(result.shape, result.stride()))
+            )
+            binding.entry = replace(
+                entry,
+                shape=tuple(result.shape),
+                dtype=result.dtype,
+                stride=tuple(result.stride()),
+                nbytes=span * result.element_size(),
+            )
+            binding.storage = _storage(result)
 
     def _eval(self, guard: _WriteCoverage) -> None:
         """Hide sharded parameters during evaluation and always restore sealed bindings."""
@@ -768,6 +926,13 @@ class NativeWriter:
                 torch.utils.swap_tensors(parameter, placeholder)
                 placeholders.append((binding, placeholder, _storage(parameter)))
             with torch.no_grad(), guard:
+                from vllm_omni.diffusion.attention.backends.trtllm_calibration import apply_skip_softmax_calibration
+
+                apply_skip_softmax_calibration(
+                    getattr(self.ctx.od_config, "diffusion_attention_config", None),
+                    self.model,
+                    schedule=getattr(self.ctx.od_config, "diffusion_attention_schedule", None),
+                )
                 self.model.eval()
             for binding, _, storage in placeholders:
                 parameter = binding.tensor

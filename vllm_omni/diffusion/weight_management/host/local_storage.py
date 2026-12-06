@@ -9,14 +9,14 @@ import os
 import struct
 import warnings
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal
 
 import torch
 
 from ..errors import AllocationError, FinalizeError, LifecycleError, WriteError
 from ..observability import record_host_mapping
-from .layout import HostLayout, LocalFileLayout, TensorLayout
+from .layout import HostLayout, LocalFileLayout, TensorLayout, pack_local_file
 from .sysapi import HostMapping
 
 if TYPE_CHECKING:
@@ -115,8 +115,72 @@ class PrivateHostStorage:
         """Verify all final host metadata and live aliases before publishing ranges."""
         self._require_writable()
         validate_host_names(self._layout, final_manifest)
+        self._relayout(final_manifest)
         validate_final(self._layout, final_manifest, self._views, self._written)
         self._sealed = True
+
+    def _relayout(self, manifest: FinalManifest) -> None:
+        """Move declared changed-layout replacements into final anonymous storage."""
+        old = {tensor.name: tensor for file in self._layout.local_files for tensor in file.tensors}
+        final = {entry.name: entry for entry in manifest.entries}
+        changed = [
+            name
+            for name, tensor in old.items()
+            if (tensor.shape, tensor.dtype, tensor.stride) != (final[name].shape, final[name].dtype, final[name].stride)
+        ]
+        if not changed:
+            return
+        if any(not old[name].replaced_at_finalize for name in changed):
+            raise FinalizeError("undeclared host finalization replacement", where=", ".join(changed))
+        grouped: dict[str, list[TensorLayout]] = {}
+        for name, tensor in old.items():
+            entry = final[name]
+            if len(entry.shape) != len(entry.stride) or any(x < 0 for x in (*entry.shape, *entry.stride)):
+                raise FinalizeError("invalid final host tensor layout", where=name)
+            span = (
+                0
+                if 0 in entry.shape
+                else 1 + sum((size - 1) * stride for size, stride in zip(entry.shape, entry.stride))
+            )
+            tensor = replace(
+                tensor,
+                shape=entry.shape,
+                dtype=entry.dtype,
+                stride=entry.stride,
+                nbytes=span * entry.dtype.itemsize,
+                aliases=entry.aliases,
+            )
+            grouped.setdefault(f"{tensor.component}/{str(tensor.dtype).removeprefix('torch.')}", []).append(tensor)
+        files = tuple(
+            pack_local_file(key, tensors, manifest.digest(tensor.name for tensor in tensors))
+            for key, tensors in sorted(grouped.items())
+        )
+        layout = replace(self._layout, local_files=files)
+        object.__setattr__(layout, "_bound", True)
+        replacement = PrivateHostStorage(layout)
+        try:
+            replacement.connect_writer()
+            with torch.no_grad():
+                for name in old:
+                    replacement.view(name).copy_(manifest.live(name)[0])
+                    replacement.note_written(name)
+                for name in old:
+                    for alias in (name, *final[name].aliases):
+                        for tensor in manifest.live(alias):
+                            rebind_to_view(tensor, replacement.view(name), alias)
+            self._views.clear()
+            self._ranges.clear()
+            for mapping in self._maps:
+                try:
+                    mapping.close()
+                except BufferError:
+                    pass
+            self._layout = layout
+            self._maps, replacement._maps = replacement._maps, []
+            self._views, replacement._views = replacement._views, {}
+            self._ranges, replacement._ranges = replacement._ranges, {}
+        finally:
+            replacement.close()
 
     def ranges(self, unit: Unit) -> list[MemoryRange]:
         """Return sorted merged Unit extents without crossing mapping boundaries."""
