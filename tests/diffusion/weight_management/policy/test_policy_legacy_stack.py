@@ -40,9 +40,9 @@ def test_new_controls_require_unified(factory, setting, value):
         {"max_lora_rank": 64},
     ],
 )
-def test_dynamic_rank_waits_for_activation(factory, settings):
-    with pytest.raises(ConfigError, match="unified does not yet support"):
-        factory(weight_backend="unified", **settings)
+def test_dynamic_rank_is_enabled_for_unified(factory, settings):
+    config = factory(weight_backend="unified", **settings)
+    assert config.max_lora_rank == settings["max_lora_rank"]
 
 
 @pytest.mark.parametrize("factory", [OmniDiffusionConfig, _DiffusionConfigProjection.from_kwargs])

@@ -162,23 +162,20 @@ def validate_weight_backend(config: object) -> str:
 
 
 def validate_diffusion_policy_options(config: object) -> None:
-    """Validate raw documents and retain the deferred dynamic-rank activation gate."""
+    """Validate raw policy documents and unified public LoRA ranks before coercion."""
     from vllm_omni.diffusion.weight_management.errors import ConfigError
-    from vllm_omni.diffusion.weight_management.policy import parse_policy_document
+    from vllm_omni.diffusion.weight_management.policy import parse_policy_document, validate_lora_rank
 
     values = config if isinstance(config, Mapping) else vars(config)
     document = values.get("diffusion_offload_policy")
-    if document is not None:
-        try:
+    try:
+        if document is not None:
             parse_policy_document(document)
-        except ConfigError as exc:
-            exc.stage_id = values.get("stage_id")
-            raise
-    if values.get("weight_backend") == "unified" and values.get("max_lora_rank") is not None:
-        raise ConfigError(
-            "unified does not yet support max_lora_rank",
-            fix="remove this setting until dynamic LoRA activation is available",
-        )
+        if values.get("weight_backend") == "unified":
+            validate_lora_rank(values.get("max_lora_rank"))
+    except ConfigError as exc:
+        exc.stage_id = values.get("stage_id")
+        raise
 
 
 def normalize_omni_diffusion_kwargs(

@@ -140,10 +140,10 @@ def test_manager_load_switch_unload_keeps_structure_and_addresses(unified, tmp_p
     assert not pipeline.transformer.first.lora_a_stacked[0][0, 0, 2:].any()
     assert not pipeline.transformer.first.lora_b_stacked[0][0, 0, :, 2:].any()
     before = [tensor.clone() for tensor in catalog.bound_overlay_slots.values()]
-    with pytest.raises(ValueError, match="--max-lora-rank"):
+    with pytest.raises(ValueError, match="--diffusion-max-lora-rank"):
         manager.add_adapter(LoRARequest("oversize", 3, oversize))
     rank6, _, _ = adapter(tmp_path, "rank6", 6)
-    with pytest.raises(ValueError, match="--max-lora-rank"):
+    with pytest.raises(ValueError, match="--diffusion-max-lora-rank"):
         manager.set_active_adapters([request, LoRARequest("rank6", 4, rank6)])
     assert manager.list_adapters() == [1, 2]
     assert weight_generation(pipeline) == 2
@@ -441,12 +441,12 @@ def test_startup_rank_headers_and_disabled_worker_guidance(unified, tmp_path):
     worker.init_lora_manager()
     assert worker.lora_manager is None
     request = LoRARequest("disabled", 1, path)
-    with pytest.raises(ValueError, match="--max-lora-rank"):
+    with pytest.raises(ValueError, match="--diffusion-max-lora-rank"):
         worker.add_lora(request)
-    with pytest.raises(ValueError, match="--max-lora-rank"):
+    with pytest.raises(ValueError, match="--diffusion-max-lora-rank"):
         worker._require_dynamic_lora(request)
     worker._require_dynamic_lora(None)
-    with pytest.raises(ValueError, match="--max-lora-rank"):
+    with pytest.raises(ValueError, match="--diffusion-max-lora-rank"):
         LoRAManager(pipeline, torch.device("cpu"), torch.float32, catalog=catalog)
 
 

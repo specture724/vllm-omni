@@ -287,15 +287,18 @@ def test_mixed_pipeline_preserves_existing_ar_rank_ownership():
 
 
 @pytest.mark.parametrize("rank_key", ["diffusion_max_lora_rank", "stage_1_max_lora_rank"])
-def test_mixed_pipeline_diffusion_rank_reaches_its_temporary_guard(rank_key):
+def test_mixed_pipeline_diffusion_rank_reaches_only_its_stage(rank_key):
     from vllm_omni.config.omni_config import VllmOmniConfig
     from vllm_omni.config.pipeline_registry import resolve_pipeline_config
 
-    with pytest.raises(ConfigError, match="unified does not yet support max_lora_rank"):
-        VllmOmniConfig.from_pipeline_config(
-            resolve_pipeline_config("bagel"),
-            cli_overrides={rank_key: 64, "stage_1_weight_backend": "unified"},
-        )
+    pipeline = resolve_pipeline_config("bagel")
+    baseline = VllmOmniConfig.from_pipeline_config(pipeline)
+    config = VllmOmniConfig.from_pipeline_config(
+        pipeline,
+        cli_overrides={rank_key: 64, "stage_1_weight_backend": "unified"},
+    )
+    assert config.stage_by_id(1).diffusion_config.max_lora_rank == 64
+    assert config.stage_by_id(0).lora_config == baseline.stage_by_id(0).lora_config
 
 
 def test_raw_policy_fields_survive_worker_serialization(tmp_path):

@@ -170,7 +170,9 @@ class LoRAManager:
         self.device = device
         self._catalog = catalog
         if catalog is not None and (catalog.dynamic_lora is None or lora_application != "runtime"):
-            raise ValueError("Enable dynamic LoRA with --max-lora-rank at startup and lora_application='runtime'")
+            raise ValueError(
+                "Enable dynamic LoRA with --diffusion-max-lora-rank at startup and lora_application='runtime'"
+            )
         if lora_application not in ("runtime", "merged"):
             raise ValueError("lora_application must be 'runtime' or 'merged'")
         self.lora_application = lora_application
@@ -1036,7 +1038,7 @@ class LoRAManager:
                     if not any(match(name) for name in candidates):
                         raise ValueError(
                             f"LoRA target {target!r} was not wrapped at startup. "
-                            "Enable dynamic LoRA with --max-lora-rank."
+                            "Enable dynamic LoRA with --diffusion-max-lora-rank."
                         )
             return
         if self._max_num_batched_tokens is not None:
@@ -1283,7 +1285,8 @@ class LoRAManager:
         if self._catalog is not None:
             raise ValueError(
                 f"LoRA rank {min_rank} exceeds the startup slot rank {self._max_lora_rank}. "
-                f"Restart with --max-lora-rank={self._get_smallest_valid_max_rank(min_rank)}."
+                "Set --diffusion-max-lora-rank to a supported sufficient value, or provide a PEFT startup adapter "
+                "with sufficient rank."
             )
 
         valid_max_rank = self._get_smallest_valid_max_rank(min_rank)
@@ -1452,7 +1455,8 @@ class LoRAManager:
         missing = [name for name, weights in model.loras.items() if id(weights) not in matched]
         if missing:
             raise ValueError(
-                f"LoRA targets were not wrapped at startup: {missing}. Enable dynamic LoRA with --max-lora-rank."
+                f"LoRA targets were not wrapped at startup: {missing}. "
+                "Enable dynamic LoRA with --diffusion-max-lora-rank."
             )
 
     def _bind_adapter_weights(self, lora_model: LoRAModel, scale: float) -> None:

@@ -1520,7 +1520,7 @@ class DiffusionWorker:
         """Reject unified adapter requests when no startup slots were enabled."""
         if request is not None and self.lora_manager is None and is_unified_stack():
             raise ValueError(
-                "Enable dynamic LoRA with --max-lora-rank at startup before adding or requesting adapters."
+                "Enable dynamic LoRA with --diffusion-max-lora-rank at startup before adding or requesting adapters."
             )
 
     def submit_interaction(

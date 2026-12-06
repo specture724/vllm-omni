@@ -15,7 +15,7 @@ import os
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, get_args
 
 from vllm_omni.diffusion.weight_management.errors import ConfigError, PlanningError
 
@@ -718,14 +718,21 @@ def _fold_environment(config: object) -> None:
         setattr(config, "prompt_embed_cache_size", size)
 
 
+def validate_lora_rank(value: object) -> None:
+    """Validate an explicit public diffusion rank against vLLM's supported Literal."""
+    if value is None:
+        return
+    from vllm.config.lora import MaxLoRARanks
+
+    values = get_args(MaxLoRARanks)
+    if type(value) is not int or value not in values:
+        raise ConfigError(f"--diffusion-max-lora-rank must be one of {values}; got {value!r}")
+
+
 def _parse_config(config: object) -> OffloadPolicy | None:
     """Parse and validate resolved fields without reading environment or logging."""
     check_migration(config)
-    if _value(config, "max_lora_rank") is not None:
-        raise ConfigError(
-            "unified does not yet support max_lora_rank",
-            fix="remove this setting until dynamic LoRA activation is available",
-        )
+    validate_lora_rank(_value(config, "max_lora_rank"))
     if _value(config, "enable_submodule_offload", False):
         raise ConfigError("unified does not yet support enable_submodule_offload", fix="use an explicit offload policy")
     cache_config = _value(config, "cache_config")
