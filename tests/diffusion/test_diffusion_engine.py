@@ -773,15 +773,15 @@ class TestMixFusionCapability:
 class TestDiffusionCompileConfig:
     pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
-    def test_config_defaults_to_dynamic_regional_compile(self) -> None:
-        config = OmniDiffusionConfig(model="test")
+    def test_config_defaults_to_dynamic_regional_compile(self, tmp_path) -> None:
+        config = OmniDiffusionConfig(model=str(tmp_path))
 
         assert config.diffusion_compile_granularity == "regional"
         assert config.diffusion_compile_dynamic is True
 
-    def test_from_kwargs_preserves_compile_controls(self) -> None:
+    def test_from_kwargs_preserves_compile_controls(self, tmp_path) -> None:
         config = OmniDiffusionConfig.from_kwargs(
-            model="test",
+            model=str(tmp_path),
             diffusion_compile_granularity="full",
             diffusion_compile_dynamic=False,
         )
