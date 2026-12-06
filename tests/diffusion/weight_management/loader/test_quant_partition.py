@@ -359,3 +359,33 @@ def test_partial_catalog_order_empty_owners_and_bounded_failure(tmp_path, fail):
             assert [event[1] for event in result["events"]] == [5.0, 127.0, 8.0]
         assert results[0]["events"][0][2] == results[0]["events"][2][2] == 0
         assert sum(event[2] for result in results.values() for event in result["events"]) == 4108
+
+
+def test_strided_tp_source_reads_rectangles_without_element_indices(tmp_path, monkeypatch):
+    """A row-TP source stays rectangular through compact original-dtype copying."""
+    from tests.diffusion.weight_management.fakes import make_startup_context
+    from vllm_omni.diffusion.model_loader.construct import WeightSource
+    from vllm_omni.diffusion.weight_management.loader import reader as reader_module
+    from vllm_omni.diffusion.weight_management.loader.context import StructureContext
+
+    values = torch.arange(4101 * 48, dtype=torch.float32).reshape(4101, 48) * 0.01234567
+    save_file({"weight": values}, tmp_path / "model.safetensors")
+    with StructureContext() as context:
+        reader = reader_module.NativeReader(make_startup_context(), context.trap)
+        try:
+            reader.streams = (reader.resolve("", WeightSource(str(tmp_path / "model.safetensors"))),)
+            _, source = next(reader.iter_tensors())
+            source = source.narrow(1, 24, 24)
+
+            def forbidden_indices(*args):
+                """Reject hidden element-index allocation for a rectangular source."""
+                raise AssertionError("rectangular TP source allocated element indices")
+
+            monkeypatch.setattr(reader_module, "_source_indices", forbidden_indices)
+            for first, last in ((0, source.numel()), (1, source.numel() - 2), (20, 120), (23, 24), (24, 48)):
+                actual = quant_module.materialize_quant_input(
+                    [quant_module.QuantInputWrite(0, source)], [(first, last)], torch.bfloat16, torch.device("cpu")
+                )
+                assert torch.equal(actual, values[:, 24:].reshape(-1)[first:last].to(torch.bfloat16))
+        finally:
+            reader.close()

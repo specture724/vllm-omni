@@ -322,7 +322,9 @@ def materialize_quant_input(
     dtype: torch.dtype,
     device: torch.device,
 ) -> torch.Tensor:
-    """Copy only selected source runs into one compact original-dtype allocation."""
+    """Copy source rectangles into one compact allocation without flattening strided views."""
+    from .reader import _interval_selections
+
     values = torch.empty(sum(last - first for first, last in ranges), dtype=dtype, device=device)
     cursor = 0
     for first, last in ranges:
@@ -330,8 +332,16 @@ def materialize_quant_input(
             begin = max(first, write.start)
             end = min(last, write.start + write.source.numel())
             if begin < end:
-                source = write.source.reshape(-1).narrow(0, begin - write.start, end - begin)
-                values.narrow(0, cursor + begin - first, end - begin).copy_(source)
+                regions = (
+                    _interval_selections(begin - write.start, end - write.start, tuple(write.source.shape))
+                    if write.source.ndim
+                    else [((), 1)]
+                )
+                offset = cursor + begin - first
+                for selection, length in regions:
+                    source = write.source[selection]
+                    values.narrow(0, offset, length).view(source.shape).copy_(source)
+                    offset += length
         cursor += last - first
     return values
 
