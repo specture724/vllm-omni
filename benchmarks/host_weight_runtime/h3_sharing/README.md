@@ -51,6 +51,8 @@ A current module-profile config is:
 ```
 
 The launcher derives only `num_gpus`, SP=N/TP1/TE1/DP1 and a fresh deployment ID.
+Workers construct the public configuration first, then assign the trusted internal
+`deployment_id` before runtime launch. The ID is not a constructor keyword.
 It records the resolved config. Private/shared runs otherwise use identical
 config, source, checkpoint, policy, precision, reservation and placement.
 

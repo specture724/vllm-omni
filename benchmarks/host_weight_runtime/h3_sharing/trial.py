@@ -20,7 +20,7 @@ import traceback
 import uuid
 from collections.abc import Mapping, Sequence
 from types import ModuleType
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from multiprocessing.connection import Connection
@@ -29,10 +29,20 @@ if TYPE_CHECKING:
     from torch import Tensor
     from torch.distributed import ProcessGroup
 
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
     from vllm_omni.diffusion.weight_management.offload.transfer import UnitRecord, _Binding
 from pathlib import Path
 
 PRIVATE_REASON = "paired control: memfd capability deliberately unavailable"
+
+
+def make_worker_config(settings: Mapping[str, Any], *, deployment_id: str) -> OmniDiffusionConfig:
+    """Build the actual worker configuration at the public/internal field boundary."""
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+
+    config = OmniDiffusionConfig(**settings)
+    config.deployment_id = deployment_id
+    return config
 
 
 def unit_available(runtime, unit_id: str) -> bool:
@@ -429,7 +439,7 @@ def worker(rank: int, args: argparse.Namespace, conn: Connection) -> None:
         from PIL import Image
 
         import vllm_omni
-        from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
+        from vllm_omni.diffusion.data import DiffusionOutput
         from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
         from vllm_omni.diffusion.request import OmniDiffusionRequest
         from vllm_omni.diffusion.weight_management import startup
@@ -460,7 +470,7 @@ def worker(rank: int, args: argparse.Namespace, conn: Connection) -> None:
         if args.side == "private":
             private_control()
         settings = dict(args.base_config)
-        settings.update(num_gpus=args.producers, deployment_id=args.deployment_id)
+        settings.update(num_gpus=args.producers)
         settings["parallel_config"] = {
             **settings.get("parallel_config", {}),
             "ulysses_degree": args.producers,
@@ -469,7 +479,7 @@ def worker(rank: int, args: argparse.Namespace, conn: Connection) -> None:
             "text_encoder_tp_size": 1,
             "data_parallel_size": 1,
         }
-        config = OmniDiffusionConfig(**settings)
+        config = make_worker_config(settings, deployment_id=args.deployment_id)
         assert config.model_class_name == "MiniMaxH3Pipeline"
         assert config.weight_backend == "unified" and config.quantization_config is not None
         instance = DiffusionWorker(

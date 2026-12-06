@@ -812,3 +812,34 @@ def test_gpu_locality_resolves_uppercase_nvml_buses(tmp_path, monkeypatch, visib
         dict(index=0, uuid="GPU-first", pci_bus_id="0000:7e:00.0", numa_node=0),
         dict(index=1, uuid="GPU-second", pci_bus_id="0000:b1:00.0", numa_node=1),
     ]
+
+
+@pytest.mark.parametrize("stack", ["legacy", "unified"])
+def test_worker_config_assigns_internal_deployment_after_public_construction(stack):
+    """The real public constructor rejects internal kwargs; workers receive the trusted ID afterward."""
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+
+    settings = dict(
+        model_class_name="MiniMaxH3Pipeline",
+        weight_backend=stack,
+        num_gpus=2,
+        parallel_config=dict(
+            ulysses_degree=2,
+            sequence_parallel_size=2,
+            tensor_parallel_size=1,
+            text_encoder_tp_size=1,
+            data_parallel_size=1,
+        ),
+        pin_cpu_memory=True,
+        enforce_eager=True,
+    )
+    deployment = "a" * 32
+    with pytest.raises(TypeError, match="deployment_id"):
+        OmniDiffusionConfig(**settings, deployment_id=deployment)
+    config = benchmark.make_worker_config(settings, deployment_id=deployment)
+    assert isinstance(config, OmniDiffusionConfig)
+    assert config.deployment_id == deployment
+    assert config.weight_backend == stack and config.pin_cpu_memory
+    assert config.num_gpus == config.parallel_config.sequence_parallel_size == 2
+    assert config.parallel_config.tensor_parallel_size == config.parallel_config.text_encoder_tp_size == 1
+    assert "deployment_id" not in settings
