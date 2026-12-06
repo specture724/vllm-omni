@@ -613,7 +613,7 @@ def worker(rank: int, args: argparse.Namespace, conn: Connection) -> None:
             else:
                 assert all(file["resident_pages"] == 0 for file in residency), ("checkpoint not cold", residency)
             emit("checkpoint_cache_control_completed", files=residency, identities=files)
-        gpu_uuid = str(torch.cuda.get_device_properties(rank).uuid)
+        gpu_uuid = "GPU-" + str(torch.cuda.get_device_properties(rank).uuid).removeprefix("GPU-")
         assert gpu_uuid == args.gpu_locality[rank]["uuid"]
         emit(
             "ready",
