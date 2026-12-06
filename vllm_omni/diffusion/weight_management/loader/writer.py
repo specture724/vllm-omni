@@ -33,6 +33,7 @@ from vllm_omni.diffusion.weight_management.loader.quant import QuantizationPlan,
 from vllm_omni.diffusion.weight_management.loader.reader import Preflight
 from vllm_omni.diffusion.weight_management.loader.rules.types import Initializer
 from vllm_omni.diffusion.weight_management.loader.transient import WriteTransientPeak
+from vllm_omni.diffusion.weight_management.observability import log_event
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.weight_management.loader.finalize import FinalizationPlan
@@ -831,11 +832,12 @@ class NativeWriter:
             self._written = True
             if self._transients is not None:
                 for component, peak in self._transients.peaks.items():
-                    logger.info(
-                        "write_transient_peak component=%s peak_bytes=%d quant_layer_bytes=%d",
-                        component,
-                        peak,
-                        self._quant_layer_bytes,
+                    log_event(
+                        logger,
+                        "write_transient_peak",
+                        component=component,
+                        peak_bytes=peak,
+                        quant_layer_bytes=self._quant_layer_bytes,
                     )
                 self._transients = None
         except BaseException as exc:

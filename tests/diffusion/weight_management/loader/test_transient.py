@@ -221,3 +221,26 @@ def test_component_events_include_zero_and_actual_output_scratch_beyond_preweigh
         )
         assert int(events["left"]["peak_bytes"]) > 24
         assert int(events["right"]["peak_bytes"]) < int(events["left"]["peak_bytes"])
+
+
+def test_peak_writer_uses_bound_standard_startup_context(quant_loader, monkeypatch, caplog):
+    """The real writer emits the required fields with the standard bound worker prefix."""
+    from vllm_omni.diffusion.weight_management import observability as obs
+
+    monkeypatch.setattr(obs, "_context", obs._context)
+    monkeypatch.setattr(obs, "_started", obs._started)
+    obs.bind_context(7, 1, 2)
+    caplog.set_level(logging.INFO, logger="vllm_omni.diffusion.weight_management.loader")
+    model, catalog = quant_loader.build_structure()
+    preflight = quant_loader.preflight(catalog, None)
+    storage = fixtures.Storage(
+        preflight.expected_manifest, {entry.name for entry in preflight.expected_manifest.entries}
+    )
+    quant_loader.write(model, storage, fixtures.Transaction(storage))
+    quant_loader.finalize(model, storage)
+    (event,) = _events(caplog)
+    (record,) = [record for record in caplog.records if "write_transient_peak " in record.getMessage()]
+    assert record.getMessage() == (
+        "[weight-stack][stage 7][rank 1/2][startup] write_transient_peak "
+        f"component=dit peak_bytes={event['peak_bytes']} quant_layer_bytes=24"
+    )
