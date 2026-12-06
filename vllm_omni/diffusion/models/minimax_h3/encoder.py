@@ -1526,7 +1526,6 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
             return video_mask, deepstack_video_embeds
         return None, None
 
-    @torch.inference_mode()
     def encode_ids(
         self,
         input_ids: torch.Tensor,
@@ -1536,6 +1535,7 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         pixel_values_videos: torch.Tensor | None = None,
         video_grid_thw: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        """Preserve unified caller modes while retaining legacy inference execution."""
         if not self.is_loaded:
             raise RuntimeError("MiniMax H3 text encoder is only loaded on the encoder TP ranks")
         if input_ids.ndim != 1:
@@ -1549,15 +1549,17 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
 
         cudnn_sdp_enabled = torch.backends.cuda.cudnn_sdp_enabled()
         torch.backends.cuda.enable_cudnn_sdp(self.cudnn_sdp)
+        mode = torch.no_grad() if self._unified_weights else torch.inference_mode()
         try:
-            hidden = self._encode(
-                input_ids,
-                pixel_values=pixel_values,
-                image_grid_thw=image_grid_thw,
-                pixel_values_videos=pixel_values_videos,
-                video_grid_thw=video_grid_thw,
-            )
-            return hidden.cpu()
+            with mode:
+                hidden = self._encode(
+                    input_ids,
+                    pixel_values=pixel_values,
+                    image_grid_thw=image_grid_thw,
+                    pixel_values_videos=pixel_values_videos,
+                    video_grid_thw=video_grid_thw,
+                )
+                return hidden.cpu()
         finally:
             torch.backends.cuda.enable_cudnn_sdp(cudnn_sdp_enabled)
 
