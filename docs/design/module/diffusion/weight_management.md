@@ -1282,6 +1282,7 @@ and existing graph-decode/denoise graph options retain their meanings.
 
 Unified immediate helpers and first lazy invocation reject missing residency
 registration. Constructing a compile_callable wrapper before commit is allowed.
+That registration requirement survives a startup abort clearing the process selector.
 Mode resolution considers all component roots equal to, above, or below any
 requested module; every involved component must be resident for graph modes.
 No related component counts as resident. Nonresident reduce-overhead,

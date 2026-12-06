@@ -27,7 +27,7 @@ def unified(monkeypatch):
     set_process_weight_stack(WeightStack.UNIFIED, owner=owner)
     monkeypatch.setattr(compilation, "_component_residency", WeakKeyDictionary(), raising=False)
     try:
-        yield
+        yield owner
     finally:
         clear_process_weight_stack(owner=owner)
 
@@ -213,3 +213,19 @@ def test_legacy_new_helpers_compile_immediately_without_residency(monkeypatch):
     assert fn is original and calls == [(original, {"mode": "reduce-overhead"})]
     compilation.compile_module_forward(block, dynamic=True)
     assert len(calls) == 2 and calls[1][1] == {"dynamic": True}
+
+
+def test_unified_lazy_wrapper_still_rejects_uncommitted_invocation_after_owner_abort(unified, monkeypatch):
+    calls = []
+
+    def compile_fn(fn, **kwargs):
+        calls.append(fn)
+        return fn
+
+    monkeypatch.setattr(compilation.torch, "compile", compile_fn)
+    module = nn.Linear(2, 2)
+    invoke = compilation.compile_callable(module.forward, reads=(module,))
+    clear_process_weight_stack(owner=unified)
+    with pytest.raises(LifecycleError, match="committed.*residency"):
+        invoke(torch.ones(1, 2))
+    assert calls == []

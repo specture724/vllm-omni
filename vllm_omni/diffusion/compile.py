@@ -161,6 +161,7 @@ def compile_callable(
         """Resolve committed read residency once before compiling and invoking compute."""
         nonlocal compiled
         if compiled is None:
+            _involved_components(reads)
             resolved, _ = resolve_compile_mode(reads, compile_kwargs)
             compiled = torch.compile(fn, **resolved)
         return compiled(*args, **kwargs)
