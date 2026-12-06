@@ -613,7 +613,8 @@ def worker(rank: int, args: argparse.Namespace, conn: Connection) -> None:
             else:
                 assert all(file["resident_pages"] == 0 for file in residency), ("checkpoint not cold", residency)
             emit("checkpoint_cache_control_completed", files=residency, identities=files)
-        assert platform.get_device_uuid(rank) == args.gpu_locality[rank]["uuid"]
+        gpu_uuid = str(torch.cuda.get_device_properties(rank).uuid)
+        assert gpu_uuid == args.gpu_locality[rank]["uuid"]
         emit(
             "ready",
             local_record=dataclasses.asdict(local),
@@ -621,7 +622,7 @@ def worker(rank: int, args: argparse.Namespace, conn: Connection) -> None:
             locality=locality,
             torch_version=torch.__version__,
             accelerator_version=torch.version.cuda,
-            gpu_uuid=platform.get_device_uuid(rank),
+            gpu_uuid=gpu_uuid,
             resolved_config=config.to_dict() if hasattr(config, "to_dict") else settings,
         )
         conn.send(
@@ -630,7 +631,7 @@ def worker(rank: int, args: argparse.Namespace, conn: Connection) -> None:
                 rank=rank,
                 pid=os.getpid(),
                 identity=list(local.local_key.memory_cgroup),
-                gpu_uuid=platform.get_device_uuid(rank),
+                gpu_uuid=gpu_uuid,
                 locality=locality,
                 container_cgroup=Path("/proc/self/cgroup").read_text(),
                 container_mountinfo=Path("/proc/self/mountinfo").read_text(),
