@@ -76,7 +76,7 @@ def summarize(root: Path) -> dict:
                 for key in ("anon", "file", "shmem", "kernel", "file_without_shmem", "anon_plus_shmem")
             }
             row["common_unit_transfer_windows"] = [
-                dict(window, completed_bytes_per_second=window["completed_bytes"] / window["seconds"])
+                dict(window, h2d_completed_bytes_per_second=window["h2d_completed_bytes"] / window["seconds"])
                 for window in value["common_unit_transfer_windows"]
             ]
             ranks = []
@@ -159,7 +159,8 @@ def summarize(root: Path) -> dict:
             "File includes shmem; field maxima are not simultaneous and must not be added.",
             "Shared RSS/PSS is never summed as independent weight copies.",
             "CUDA-event intervals include staging gaps; they are not hardware active-DMA counters.",
-            "Only aggregate completed bytes in the same common Unit window; never add per-rank rates.",
+            "H2D rates use actual copied bytes completed in the same common Unit window; never add per-rank rates.",
+            "Requested Unit payload can already be resident or prefetched; it is not the window's H2D volume.",
             "Warmup/profiling work is excluded; five cold pairs and matching raw outputs are required.",
         ],
     )

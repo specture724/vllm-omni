@@ -35,6 +35,14 @@ from pathlib import Path
 PRIVATE_REASON = "paired control: memfd capability deliberately unavailable"
 
 
+def unit_available(runtime, unit_id: str) -> bool:
+    """Observe a resident allocation or prefetched ring position without loading it."""
+    unit = runtime._plan.units[unit_id]
+    if unit.trigger.value == "ring":
+        return runtime._rings[unit.transport].position(unit_id) is not None
+    return runtime._transfer.resident(unit_id)
+
+
 def write_json(path: Path, value: object) -> None:
     """Write complete rank/trial JSON outside timed load windows."""
     path.write_text(json.dumps(value, indent=2, default=str) + "\n")
@@ -745,6 +753,7 @@ def worker(rank: int, args: argparse.Namespace, conn: Connection) -> None:
                 for unit_id, state in transfer._units.items():
                     assert conn.recv() == "load:" + unit_id
                     torch.accelerator.synchronize()
+                    available_before_enter = unit_available(runtime, unit_id)
                     begin = time.monotonic_ns()
                     runtime.enter_unit(unit_id, state.unit.roots[0])
                     torch.accelerator.synchronize()
@@ -763,6 +772,7 @@ def worker(rank: int, args: argparse.Namespace, conn: Connection) -> None:
                         end_ns=end,
                         transport=state.unit.transport.value,
                         trigger=state.unit.trigger.value,
+                        available_before_enter=available_before_enter,
                         cuda_events=intervals,
                     )
                     conn.send(
@@ -772,6 +782,7 @@ def worker(rank: int, args: argparse.Namespace, conn: Connection) -> None:
                             bytes=count,
                             cuda_events=intervals,
                             h2d_completed_bytes=sum(item["h2d_bytes"] for item in intervals),
+                            available_before_enter=available_before_enter,
                         )
                     )
                     assert conn.recv() == "validate"
@@ -1031,7 +1042,7 @@ def main() -> None:
                             "start_ns": unit_begin,
                             "end_ns": unit_end,
                             "seconds": (unit_end - unit_begin) / 1e9,
-                            "completed_bytes": sum(item["bytes"] for item in loaded),
+                            "requested_unit_bytes": sum(item["bytes"] for item in loaded),
                             "h2d_completed_bytes": sum(item["h2d_completed_bytes"] for item in loaded),
                             "ranks": loaded,
                         }

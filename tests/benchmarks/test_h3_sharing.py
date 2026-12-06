@@ -18,6 +18,7 @@ from tests.diffusion.weight_management.fakes import make_startup_context
 from tests.diffusion.weight_management.host.test_layout import Entry, request
 from tests.diffusion.weight_management.host.test_local_storage import final_manifest
 from tests.diffusion.weight_management.host.test_record import host as _host
+from tests.diffusion.weight_management.offload.test_fixed_transaction import fixed_case as _fixed_case
 from tests.diffusion.weight_management.offload.test_module_runtime import module_runtime as _module_runtime
 from vllm_omni.diffusion.weight_management.host import HostWeightManagerImpl
 from vllm_omni.diffusion.weight_management.host.local_storage import PrivateHostStorage
@@ -28,6 +29,7 @@ from vllm_omni.diffusion.weight_management.loader import ExpectedManifest
 
 host = _host
 module_runtime = _module_runtime
+fixed_case = _fixed_case
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
 
@@ -104,8 +106,10 @@ def test_private_capability_control_keeps_capacity_and_uses_real_storage(host, m
 
 def test_real_runtime_unit_entry_copies_and_releases(module_runtime):
     case = module_runtime
+    assert not benchmark.unit_available(case.runtime, "dit/module")
     with case.runtime.execution(), case.runtime.grad_mode():
         case.runtime.enter_unit("dit/module", "audit_transfer_probe")
+        assert benchmark.unit_available(case.runtime, "dit/module")
         case.runtime.exit_unit("dit/module")
     assert torch.equal(case.model.dit.weight, case.values["dit.weight"])
     transfer = case.runtime._transfer
@@ -411,7 +415,11 @@ def summary_trial(root, index, side, *, full=True, request=True):
         memory_stat_samples=[
             dict(monotonic_ns=50, anon=1, file=2, shmem=1, kernel=None, file_without_shmem=1, anon_plus_shmem=2)
         ],
-        common_unit_transfer_windows=[dict(completed_bytes=140, seconds=1)],
+        common_unit_transfer_windows=[
+            dict(
+                requested_unit_bytes=140, h2d_completed_bytes=140, seconds=1, ranks=[dict(available_before_enter=False)]
+            )
+        ],
     )
     (directory / "result.json").write_text(json.dumps(value))
     events = [
@@ -730,3 +738,56 @@ def test_summary_rejects_missing_quant_work_proof(tmp_path):
     path.write_text("\n".join(map(json.dumps, events)))
     with pytest.raises(KeyError, match="quant_work_proof"):
         summary.summarize(tmp_path)
+
+
+def test_real_ring_window_rates_use_copies_including_prefetch_and_zero_copy(fixed_case, monkeypatch, tmp_path):
+    """Unequal cyclic prefetch and a repeated resident Unit retain actual copy volume."""
+    from tests.diffusion.weight_management.offload.test_ring_rank_local import configure_case
+
+    case = configure_case(fixed_case, monkeypatch)
+    transfer = case.runtime._transfer
+    copied = []
+    original = transfer.copy_into
+
+    def copy(unit_id, destination, *, stream=None):
+        copied.append(unit_id)
+        return original(unit_id, destination, stream=stream)
+
+    monkeypatch.setattr(transfer, "copy_into", copy)
+    keys = tuple(case.plan.units)
+    windows = []
+    try:
+        with case.runtime.execution(), case.runtime.grad_mode():
+            for key in (*keys, keys[-1]):
+                copied.clear()
+                state = transfer.record(key)
+                available = benchmark.unit_available(case.runtime, key)
+                case.runtime.enter_unit(key, state.unit.roots[0])
+                payload = benchmark.validate_destination(state, transfer._bindings)
+                copied_bytes = sum(
+                    source.numel() * source.element_size()
+                    for copied_key in copied
+                    for source in transfer.record(copied_key).sources
+                )
+                windows.append(
+                    dict(
+                        requested_unit_bytes=payload,
+                        h2d_completed_bytes=copied_bytes,
+                        seconds=1,
+                        ranks=[dict(available_before_enter=available)],
+                    )
+                )
+                case.runtime.exit_unit(key)
+        assert [window["requested_unit_bytes"] for window in windows] == [12, 320, 520, 520]
+        assert [window["h2d_completed_bytes"] for window in windows] == [332, 520, 12, 0]
+        assert [window["ranks"][0]["available_before_enter"] for window in windows] == [False, True, True, True]
+        directory = summary_trial(tmp_path, 0, "private")
+        path = directory / "result.json"
+        record = json.loads(path.read_text())
+        record["common_unit_transfer_windows"] = windows
+        path.write_text(json.dumps(record))
+        actual = summary.summarize(tmp_path)["trials"][0]["common_unit_transfer_windows"]
+        assert all("completed_bytes_per_second" not in window for window in actual), actual
+        assert [window["h2d_completed_bytes_per_second"] for window in actual] == [332, 520, 12, 0]
+    finally:
+        case.runtime.close()

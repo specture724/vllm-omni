@@ -174,8 +174,17 @@ and paired ratios. `launch_to_ready` includes worker process spawn, imports and
 groups; `startup` is the common pure-load window after preparation. The separate
 step-launch clock also includes container/provenance controls. First-request
 rank and common wall times are distinct. CUDA-event copy brackets and completed
-common Unit walls remain separate; event brackets include staging gaps and are
-not hardware active-DMA counters. Do not add rates from different windows.
+common Unit walls remain separate. Each common window keeps the requested
+logical payload in `requested_unit_bytes`, which the following validation checks.
+The window's `h2d_completed_bytes` counts actual copy events completed in that
+window, including successor prefetch. The summary derives
+`h2d_completed_bytes_per_second` only from that copy count and the common wall.
+Per-rank `available_before_enter` identifies a resident or prefetched Unit after
+preceding device work completes. Such a Unit can require zero H2D bytes in its
+own window. Request-first probes can retain warm ring contents; probe-first
+probes can prefetch later Units. Neither resets the production ring.
+CUDA event brackets include staging gaps and are not hardware active-DMA
+counters. Do not add rates from different windows.
 
 `memory.current` maxima are sampled lower bounds. Kernel `memory.peak`, when
 available, PSS, VmHWM, anon/file/shmem and CUDA allocator peaks are separate
