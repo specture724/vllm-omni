@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Overlay structure and stable slot lifecycle contracts."""
 
 from types import SimpleNamespace
 

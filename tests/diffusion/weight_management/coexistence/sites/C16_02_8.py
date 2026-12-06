@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Register fixed-slot dynamic LoRA and its disabled-request guard."""
 
 ROW = "C16"
 PR = "02-8"

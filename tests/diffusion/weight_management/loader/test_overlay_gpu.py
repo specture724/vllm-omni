@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Single-CUDA resident transaction binds permanent real dynamic LoRA slots."""
 
 from dataclasses import replace
 from types import SimpleNamespace
@@ -28,7 +27,6 @@ native_config = _native_config
 
 
 def test_cuda_commit_activation_padding_and_addresses(tmp_path, monkeypatch, native_config):
-    """Exercise actual CUDA allocation, commit binding, factor uploads and forwards."""
     device = current_omni_platform.get_torch_device(0)
     save_file({"first.weight": torch.zeros(4, 3)}, tmp_path / "base.safetensors")
     path4, a4, b4 = adapter(tmp_path, "rank4", 4)
@@ -61,8 +59,6 @@ def test_cuda_commit_activation_padding_and_addresses(tmp_path, monkeypatch, nat
         plan.bind_groups({})
         preflight = loader.preflight(catalog, plan)
         assert all("lora_" not in entry.name for entry in preflight.expected_manifest.entries)
-        # The resident stack has no HWM allocations. This double supplies only
-        # the empty HostStorage lifecycle; all device allocation and copies are real.
         storage = FakeHostStorage()
         transaction = offloader.prepare_materialization(model, plan, storage)
         loader.write(model, storage, transaction)

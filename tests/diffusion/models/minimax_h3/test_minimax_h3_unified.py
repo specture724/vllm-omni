@@ -86,7 +86,6 @@ def test_native_profile_keeps_legacy_options_untouched():
 
 
 def test_native_profile_defers_dynamic_peft_headers_to_loader(unified):
-    """The real overlay producer owns rank/target checks before any payload read."""
     with StructureContext() as context:
         validate_native_profile(_config(lora_path="unopened.safetensors", max_lora_rank=8))
         context.check_violations()
