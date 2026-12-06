@@ -91,13 +91,6 @@ def validate_native_profile(config: OmniDiffusionConfig, *, decoder: bool = Fals
         unsupported.append("cache_backend")
     if not decoder:
         cache = config.cache_config or {}
-        enabled = (
-            cache.get("minimax_h3_adaln_cache", True)
-            if isinstance(cache, Mapping)
-            else getattr(cache, "minimax_h3_adaln_cache", True)
-        )
-        if enabled is not False:
-            unsupported.append("exact AdaLN cache (set minimax_h3_adaln_cache=False)")
         offload = (
             cache.get("minimax_h3_adaln_offload", False)
             if isinstance(cache, Mapping)

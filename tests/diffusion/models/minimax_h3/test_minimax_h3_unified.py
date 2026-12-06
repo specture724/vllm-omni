@@ -67,7 +67,6 @@ def _config(**overrides):
         ({"additional_config": {"video_vae_decoder": "unopened.safetensors"}}, "video_vae_decoder"),
         ({"additional_config": {"lightvae_decoder_path": "unopened.safetensors"}}, "lightvae_decoder_path"),
         ({"quantization_config": object()}, "quantization_config"),
-        ({"cache_config": {}}, "minimax_h3_adaln_cache=False"),
         ({"cache_config": {"minimax_h3_adaln_cache": False, "minimax_h3_adaln_offload": True}}, "adaln_offload"),
         ({"task_type": "ref2va"}, "select fl2va"),
     ],
@@ -76,6 +75,22 @@ def test_native_profile_rejects_unsupported_options_before_tensor_reads(unified,
     with StructureContext() as context:
         with pytest.raises(ConstructionError, match=match):
             validate_native_profile(_config(**overrides))
+        context.check_violations()
+
+
+@pytest.mark.parametrize(
+    "cache_config",
+    [
+        None,
+        {},
+        {"minimax_h3_adaln_cache": True},
+        {"minimax_h3_adaln_cache": False},
+        SimpleNamespace(minimax_h3_adaln_cache=True),
+    ],
+)
+def test_native_profile_accepts_in_memory_adaln_cache_without_payload_reads(unified, cache_config):
+    with StructureContext() as context:
+        validate_native_profile(_config(cache_config=cache_config))
         context.check_violations()
 
 
@@ -392,7 +407,7 @@ def test_encoder_weight_structure_preserves_execution_ownership(
         model=str(root),
         task_type="fl2va",
         enforce_eager=enforce_eager,
-        cache_config={"minimax_h3_adaln_cache": False},
+        cache_config={},
         weight_backend=stack,
         additional_config=additional_config,
         parallel_config={"text_encoder_tp_size": tp_size},

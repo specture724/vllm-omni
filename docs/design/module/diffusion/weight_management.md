@@ -134,7 +134,8 @@ The generic memory-format rules select by module type/path, configuration and
 execution platform, and preserve their strides through allocation and writing.
 Wan-specific rule tables and fast-path layout/restoration changes remain part
 of the excluded Wan model migration. This scope migrates only native H3 video;
-its optional cache guards remain until those producers exist.
+its in-memory AdaLN cache uses the committed generation binding below.
+External cache files and explicit AdaLN staging retain their profile guards.
 Dynamic LoRA now has a structure producer in `loader/overlay.py`. It resolves
 declared module roots through ordinary objects, discovers supported linears within
 each selected root, and preserves registered and declared aliases during wrapper
@@ -1320,8 +1321,8 @@ helper/regional decisions retain their original eager setup behavior.
 
 Native H3 video permits generic postcommit DiT compilation. Its dense video VAE
 remains eager during unified construction, while the legacy VAE compile decision
-is unchanged. Independent native cache, backend and quantization gates remain in force. Other model C12 migrations and weight-keyed caches are separate
-work. CPU eager-backend tests establish helper behavior and argument validity;
+is unchanged. Native external cache, backend and quantization gates remain in
+force. Other model C12 migrations are separate work. CPU eager-backend tests establish helper behavior and argument validity;
 real native H3 compiler and accelerator validation require a matching frozen
 source revision.
 
@@ -1348,3 +1349,23 @@ Torch ZIP `.pth`/`.bin` checkpoints, nesting, prefix filtering, misleading suffi
 metadata-only construction, source changes, dense host/device targets, resident
 placement and the native upscale method against the legacy numerical result.
 These CPU fixtures do not establish full-size native checkpoint or CUDA behavior.
+
+## Committed exact projection caches
+
+Commit inspects ordinary module attribute values for passive Python generation
+binders, including the native H3 DiT's AdaLN cache and aliases. It binds the
+existing catalog counter through `partial(weight_generation, model)` without
+importing the cache package. HOOKS cleanup rebinds zero on abort or close,
+releasing the callback's model ownership. Discovery does not evaluate opaque
+proxy attributes or descriptors.
+
+Exact projection signatures delegate to the byte-preserved legacy signature in
+legacy mode. Unified signatures use module/quant-method identity, active LoRA
+slices, generation, and named parameter/buffer/stacked-slot object identities.
+Neither placeholder shapes nor storage views affect these identities. H3 seed
+and runtime projection share this signature; binding generation zero preserves
+no-slot eval-seeded results through commit and automatic eviction/refill.
+Dynamic slot object replacements at first commit invalidate precommit entries;
+postcommit hits survive eviction/refill until real manager copies bump generation.
+See [exact cache identity](../cache_management.md#exact-projection-weight-identity)
+for the cache contract and retained hook exclusions.

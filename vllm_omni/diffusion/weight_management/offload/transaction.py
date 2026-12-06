@@ -9,13 +9,15 @@ import logging
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from functools import partial
+from inspect import getattr_static
 from operator import attrgetter
+from types import FunctionType
 from typing import Protocol
 
 import torch
 from torch import nn
 
-from vllm_omni.diffusion.weight_management.components import pipeline_of
+from vllm_omni.diffusion.weight_management.components import ComponentCatalog, pipeline_of, weight_generation
 from vllm_omni.diffusion.weight_management.errors import (
     CommitError,
     DeviceCapacityError,
@@ -33,6 +35,30 @@ from vllm_omni.diffusion.weight_management.startup import ResourceKind, Resource
 from vllm_omni.platforms import current_omni_platform
 
 logger = logging.getLogger(__name__)
+
+
+def _bind_cache_generations(catalog: ComponentCatalog, ledger: ResourceLedger) -> None:
+    """Bind passive Python cache methods and release their model ownership during HOOKS cleanup."""
+    model = pipeline_of(catalog)
+    roots = [
+        model,
+        *(attrgetter(path)(model) if path else model for entry in catalog.entries.values() for path in entry.roots),
+    ]
+    modules = dict.fromkeys(module for root in roots for module in root.modules())
+    generation = partial(weight_generation, model)
+    seen: set[int] = set()
+    for module in modules:
+        for value in tuple(vars(module).values()):
+            if id(value) in seen:
+                continue
+            method = getattr_static(type(value), "bind_weight_generation", None)
+            if type(method) is not FunctionType:
+                continue
+            seen.add(id(value))
+            bind = method.__get__(value, type(value))
+            cleanup = partial(bind, lambda: 0)
+            ledger.register(cleanup, ResourceKind.HOOKS, cleanup)
+            bind(generation)
 
 
 class _FinalEntry(Protocol):
@@ -484,6 +510,7 @@ class UnifiedLoadTransaction:
             from vllm_omni.diffusion.weight_management.offload.compile_setup import register_residency
 
             register_residency(self._plan._catalog, self._ledger)
+            _bind_cache_generations(self._plan._catalog, self._ledger)
             self._owned = ()
             runtime._ledger = self._ledger.transfer()
             from vllm_omni.diffusion.weight_management.observability import record_device_resources
