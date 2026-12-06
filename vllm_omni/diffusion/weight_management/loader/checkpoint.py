@@ -56,11 +56,14 @@ def detect_format(path: Path) -> Literal["safetensors", "torch"]:
 
 
 def load_torch(path: Path, *, weights_only: bool) -> object:
-    """Load a declared Torch container with mmap, retaining no file descriptor."""
+    """Load a declared Torch container with mmap, retaining no file descriptor.
+
+    Torch 2.14 dispatches the .safetensors suffix before inspecting archive bytes.
+    An open descriptor path keeps Torch containers with that suffix on the Torch loader.
+    """
     with ExitStack() as stack:
         filename = path
         if path.suffix == ".safetensors":
-            # Torch 2.14 dispatches this suffix before inspecting the archive bytes.
             handle = stack.enter_context(path.open("rb"))
             filename = Path(f"/proc/self/fd/{handle.fileno()}")
         return torch.load(filename, map_location="cpu", mmap=True, weights_only=weights_only)

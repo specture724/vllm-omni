@@ -47,11 +47,13 @@ def _fp8(adapter: Any, values: Iterable[tuple[str, torch.Tensor]]) -> Iterable[t
     original = adapter._dequantize_weight
 
     def dequantize(name: str, weight: torch.Tensor, state: _AdaptState, dtype: torch.dtype) -> torch.Tensor:
+        """Defer an FP8 output with its captured scale; reject missing scale metadata."""
         scale_name = adapter._get_weight_scale_name(name)
         if scale_name not in state.scale_tensors:
             raise PreflightError("missing checkpoint weight scale", where=name)
 
         def operation(weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+            """Dequantize selected values using the captured output name and dtype."""
             return original(name, weight, _AdaptState(scale_tensors={scale_name: scale}), dtype)
 
         return lazy_transform(operation, (weight, state.scale_tensors[scale_name]))

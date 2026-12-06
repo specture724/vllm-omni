@@ -1444,7 +1444,10 @@ class NativeReader:
         header = TensorHeader(name, name, tuple(meta.shape), meta.dtype)
 
         def read(plan: _SlicePlan) -> torch.Tensor:
+            """Apply configured fusion when this output selection is materialized."""
+
             def source(selected: _SlicePlan) -> torch.Tensor:
+                """Compose the selected view with the captured lazy source before reading."""
                 return value._read(
                     replace(
                         selected,
