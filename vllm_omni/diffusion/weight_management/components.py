@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from operator import attrgetter
 from types import MappingProxyType
 from typing import Literal
 from weakref import WeakKeyDictionary
@@ -184,6 +185,7 @@ class ComponentCatalog:
             for name in (tensor.name, *tensor.aliases)
         }
         self._discovered_blocks: dict[str, tuple[str, ...]] = {}
+        self._weight_generation = 0
         self._bound_overlay_slots: dict[str, torch.Tensor] = {}
         self._slot_decls = {slot.name: slot for slot in overlay_slots}
         if len(self._slot_decls) != len(overlay_slots):
@@ -276,6 +278,8 @@ def declare_components(pipeline: nn.Module, decls: Sequence[ComponentDecl]) -> N
 
 def catalog(pipeline: nn.Module) -> ComponentCatalog:
     """Return the registered pipeline catalog, or raise LifecycleError if absent."""
+    if not is_unified_stack():
+        raise LifecycleError("catalog is unavailable in legacy mode")
     try:
         return _CATALOGS[pipeline]
     except KeyError as exc:
@@ -316,3 +320,66 @@ def repeated_block_paths(
         return registered.discovered_blocks[component]
     except KeyError as exc:
         raise LifecycleError("repeated blocks have not been planned", component=component) from exc
+
+
+def component_paths(pipeline: nn.Module, role: Role, *, legacy: Callable[[], Sequence[str]]) -> tuple[str, ...]:
+    """Return canonical role roots in declaration order, or the lazy legacy result."""
+    if not is_unified_stack():
+        return tuple(legacy())
+    registered = catalog(pipeline)
+    return tuple(
+        root
+        for name in registered.declaration_order
+        if registered.entries[name].decl.role == role
+        for root in registered.entries[name].roots
+    )
+
+
+def lora_target_paths(pipeline: nn.Module, *, legacy: Callable[[], Sequence[str]]) -> tuple[str, ...]:
+    """Combine canonical DiT roots with owned extra LoRA modules, preserving order."""
+    if not is_unified_stack():
+        return tuple(legacy())
+    registered = catalog(pipeline)
+    paths = list(component_paths(pipeline, "dit", legacy=legacy))
+    for path in getattr(pipeline, "_lora_components", ()) or ():
+        if path not in registered._module_owners:
+            continue
+        entry = registered.entries[registered.module_owner(path)]
+        target = attrgetter(path)(pipeline) if path else pipeline
+        for root in entry.roots:
+            module = attrgetter(root)(pipeline) if root else pipeline
+            for relative, child in module.named_modules():
+                if child is target:
+                    paths.append(".".join(part for part in (root, relative) if part))
+                    break
+            else:
+                continue
+            break
+    return tuple(dict.fromkeys(paths))
+
+
+def fully_resident(pipeline: nn.Module, component: str, *, legacy: Callable[[], bool]) -> bool:
+    """Read committed residency, rejecting a component queried before commit."""
+    if not is_unified_stack():
+        return legacy()
+    value = catalog(pipeline)._entry(component).fully_resident
+    if value is None:
+        raise LifecycleError("component residency has not been committed", component=component)
+    return value
+
+
+def execution_device() -> torch.device:
+    """Return the distributed rank's execution device through the existing resolver."""
+    from vllm_omni.diffusion.distributed.utils import get_local_device
+
+    return get_local_device()
+
+
+def weight_generation(pipeline: nn.Module) -> int:
+    """Return this catalog's write generation, initially zero across startup commit."""
+    return catalog(pipeline)._weight_generation
+
+
+def bump_weight_generation(pipeline: nn.Module) -> None:
+    """Advance generation once after a dynamic manager finishes a slot write."""
+    catalog(pipeline)._weight_generation += 1

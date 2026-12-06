@@ -7,6 +7,7 @@ from collections import OrderedDict
 from collections.abc import Iterator
 from contextlib import contextmanager
 from enum import Enum
+from operator import attrgetter
 from typing import Any, Protocol, get_args
 
 import torch
@@ -25,6 +26,7 @@ from vllm.lora.utils import (
 )
 from vllm.model_executor.layers.linear import MergedColumnParallelLinear, QKVParallelLinear
 
+from vllm_omni.diffusion.weight_management.components import lora_target_paths
 from vllm_omni.lora.binding import (
     MOE_LORA_UNAVAILABLE_ERROR,
     _expand_expected_modules_for_packed_layers,
@@ -955,28 +957,29 @@ class LoRAManager:
         denoiser is not scanned, adapters can load while applying to zero
         layers and produce base-identical output.
         """
-        if self._merged_spec is not None:
-            for component_name in self._merged_spec.components:
-                if component_name == "":
-                    yield "", self.pipeline
-                elif hasattr(self.pipeline, component_name):
-                    component = getattr(self.pipeline, component_name)
-                    if isinstance(component, nn.Module):
-                        yield component_name, component
-            return
-        default_components = (
-            "transformer",
-            "transformer_2",
-            "unet",
-        )
-        declared_components = tuple(getattr(self.pipeline, "_dit_modules", ()) or ())
-        extra_components = tuple(getattr(self.pipeline, "_lora_components", ()) or ())
-        for component_name in dict.fromkeys((*default_components, *declared_components, *extra_components)):
-            if not hasattr(self.pipeline, component_name):
-                continue
-            component = getattr(self.pipeline, component_name)
-            if isinstance(component, nn.Module):
-                yield component_name, component
+
+        def legacy_paths() -> tuple[str, ...]:
+            """Keep AR merged targets and diffusion's original defaults and filters."""
+            if self._merged_spec is not None:
+                names = self._merged_spec.components
+            else:
+                names = tuple(
+                    dict.fromkeys(
+                        (
+                            "transformer",
+                            "transformer_2",
+                            "unet",
+                            *(getattr(self.pipeline, "_dit_modules", ()) or ()),
+                            *(getattr(self.pipeline, "_lora_components", ()) or ()),
+                        )
+                    )
+                )
+            return tuple(
+                name for name in names if name == "" or isinstance(getattr(self.pipeline, name, None), nn.Module)
+            )
+
+        for name in lora_target_paths(self.pipeline, legacy=legacy_paths):
+            yield name, attrgetter(name)(self.pipeline) if name else self.pipeline
 
     def _get_lora_name_aliases(self, full_module_name: str) -> list[str]:
         name_aliases = (

@@ -22,6 +22,7 @@ from vllm_omni.diffusion.cache.cachedit.config import (
     CacheDiTConfig,
 )
 from vllm_omni.diffusion.data import DiffusionCacheConfig
+from vllm_omni.diffusion.weight_management.components import component_paths
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.models.interface import SupportsComponentDiscovery
@@ -88,6 +89,11 @@ CUSTOM_DIT_ENABLERS: dict[str, CacheDiTEnabler] = {}
 
 def _dit_module_names(pipeline: SupportsComponentDiscovery) -> tuple[str, ...]:
     """Return the pipeline DiT attributes that are present at runtime."""
+    return component_paths(cast(nn.Module, pipeline), "dit", legacy=lambda: _legacy_dit_module_names(pipeline))
+
+
+def _legacy_dit_module_names(pipeline: SupportsComponentDiscovery) -> tuple[str, ...]:
+    """Preserve legacy declared/default discovery and absent-module filtering."""
     names = getattr(pipeline, "_dit_modules", None)
     if not isinstance(names, (list, tuple)):
         names = ("transformer",)
@@ -110,7 +116,7 @@ def cache_summary(pipeline: SupportsComponentDiscovery, details: bool = True) ->
 
     targets = getattr(pipeline, "_cache_dit_targets", None)
     if targets is None:
-        targets = tuple(attrgetter(name)(pipeline) for name in _dit_module_names(pipeline))
+        targets = tuple(attrgetter(name)(pipeline) if name else pipeline for name in _dit_module_names(pipeline))
     for target in targets:
         if not BlockAdapter.is_cached(target):
             continue
@@ -174,7 +180,8 @@ def _make_pipeline_transformer_getter(
     def get_pipeline_transformer(
         pipeline: SupportsComponentDiscovery,
     ) -> nn.Module:
-        return cast(nn.Module, attrgetter(name)(pipeline))
+        """Resolve a selected nested DiT root, including the pipeline itself."""
+        return cast(nn.Module, attrgetter(name)(pipeline) if name else pipeline)
 
     return get_pipeline_transformer
 
@@ -379,7 +386,9 @@ class CacheDiTBackend(CacheBackend):
                 # intentionally wrap a subset out of the target list.
                 self._cache_targets = [
                     transformer
-                    for transformer in (attrgetter(name)(pipeline) for name in _dit_module_names(pipeline))
+                    for transformer in (
+                        attrgetter(name)(pipeline) if name else pipeline for name in _dit_module_names(pipeline)
+                    )
                     if BlockAdapter.is_cached(transformer)
                 ]
         else:
@@ -401,10 +410,10 @@ class CacheDiTBackend(CacheBackend):
             if not self._refresh_funcs:
                 raise ValueError(f"Pipeline {pipeline_name} has no declared DiT modules for Cache-DiT")
 
-        pipeline._cache_dit_targets = tuple(self._cache_targets)
+        setattr(pipeline, "_cache_dit_targets", tuple(self._cache_targets))
         # Under CFG parallel, Cache-DiT counts one transformer call per rank as one denoise step
         # (resolve_has_separate_cfg), so CFGParallelMixin must not run two branches on one rank.
-        pipeline._cache_dit_one_call_per_cfg_rank = _cfg_parallel_world_size() > 1
+        setattr(pipeline, "_cache_dit_one_call_per_cfg_rank", _cfg_parallel_world_size() > 1)
 
         self.enabled = True
         logger.info("Cache-dit enabled successfully on %s", pipeline_name)
@@ -428,7 +437,7 @@ class CacheDiTBackend(CacheBackend):
             self._cache_targets = []
             if hasattr(pipeline, "_cache_dit_targets"):
                 del pipeline._cache_dit_targets
-            pipeline._cache_dit_one_call_per_cfg_rank = False
+            setattr(pipeline, "_cache_dit_one_call_per_cfg_rank", False)
             if hasattr(pipeline, "_cache_dit_refresh_for_schedule"):
                 del pipeline._cache_dit_refresh_for_schedule
             self.enabled = False

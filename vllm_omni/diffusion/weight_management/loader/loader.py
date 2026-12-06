@@ -209,13 +209,16 @@ class UnifiedLoader:
         self._catalog: ComponentCatalog | None = None
         self._writer: NativeWriter | None = None
         self._quantization: QuantizationPlan | None = None
+        self._registry_settings_pending = False
 
     def _construct(self) -> nn.Module:
         """Invoke existing native/custom constructors without device or sleep pools."""
         if self.ctx.load_format == "default":
             from vllm_omni.diffusion.registry import initialize_model
 
-            return initialize_model(self.ctx.od_config)
+            model = initialize_model(self.ctx.od_config)
+            self._registry_settings_pending = True
+            return model
         if self.ctx.load_format == "custom_pipeline":
             from vllm_omni.diffusion.config import set_current_diffusion_config
             from vllm_omni.diffusion.model_loader.diffusers_loader import _resolve_custom_pipeline_cls
@@ -293,6 +296,12 @@ class UnifiedLoader:
                 ),
                 tensor_replacements=quantization.catalog_outputs(sources),
             )
+            if self._registry_settings_pending:
+                from vllm_omni.diffusion.registry import _configure_model
+
+                _configure_model(model, self.ctx.od_config)
+                self._registry_settings_pending = False
+                context.check_violations()
             context.seal()
             self._catalog = catalog
             return model, catalog

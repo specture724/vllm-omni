@@ -46,12 +46,13 @@ def load(tmp_path, monkeypatch):
     set_process_weight_stack(WeightStack.UNIFIED, owner=owner)
     loaders = []
 
-    def build(table, state, factory, *, dtype=torch.bfloat16, writer=None, later=None, source=None):
+    def build(table, state, factory, *, dtype=torch.bfloat16, writer=None, later=None, source=None, config=None):
         save_file(state, tmp_path / "model.safetensors")
         if later is not None:
             save_file(later, tmp_path / "later.safetensors")
         ctx = context_for(tmp_path)
         ctx.od_config.dtype = dtype
+        vars(ctx.od_config).update(config or {})
         loader = UnifiedLoader(ctx)
         loaders.append(loader)
 
@@ -625,3 +626,41 @@ def test_indivisible_transforms_do_not_retain_multiple_target_payloads(load):
     assert all(reference() is None for reference in _TRANSFORM_OUTPUTS)
     assert torch.equal(model.part.first, torch.full((3,), 2, dtype=torch.bfloat16))
     assert torch.equal(model.part.second, torch.full((3,), 6, dtype=torch.bfloat16))
+
+
+@pytest.mark.parametrize("layout", ["channels_last", "channels_last_3d"])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_memory_format_conditions_preserve_written_values_and_catalog_strides(load, layout, enabled):
+    dims = 2 if layout == "channels_last" else 3
+    shape = (3, 2, *((2,) * dims))
+    table = replace(
+        TABLE,
+        memory_format=(
+            MemoryFormatRule(
+                "conv",
+                layout,
+                module_type=f"torch.nn.Conv{dims}d",
+                config=(("vae_fast_path", "channels_last"),),
+                platforms=("cpu",),
+            ),
+        ),
+    )
+
+    def factory():
+        module = nn.Module()
+        module.conv = getattr(nn, f"Conv{dims}d")(2, 3, 2, bias=False)
+        return module
+
+    state = {"conv.weight": torch.arange(torch.tensor(shape).prod()).reshape(shape).float()}
+    loader, model, storage, preflight = load(
+        table, state, factory, config={"vae_fast_path": "channels_last" if enabled else "off"}
+    )
+    expected = state["conv.weight"].bfloat16()
+    if enabled:
+        expected = expected.contiguous(memory_format=getattr(torch, layout))
+    assert model.part.conv.weight.stride() == expected.stride()
+    assert preflight.expected_manifest.entries[0].stride == expected.stride()
+    loader.write(model, storage, Transaction(storage))
+    loader.finalize(model, storage)
+    assert model.part.conv.weight.stride() == expected.stride()
+    torch.testing.assert_close(model.part.conv.weight, expected, rtol=0, atol=0)

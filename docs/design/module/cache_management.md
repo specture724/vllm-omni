@@ -61,3 +61,8 @@ reset, eviction, or teardown behavior.
 ## Safe-change guide
 
 Test hit, miss, invalidation, disabled, concurrent-request, and teardown paths.
+
+Cache-DiT discovers unified DiT roots through `component_paths` in declaration
+order. Its legacy attribute discovery remains a lazy callback with the original
+fallback and missing-module filtering. Query/consumer equivalence is covered by
+`tests/diffusion/weight_management/loader/test_query_api.py`.

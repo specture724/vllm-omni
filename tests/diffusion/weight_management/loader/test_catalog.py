@@ -311,7 +311,8 @@ def test_fixed_adapter_wildcards_and_registered_format():
     build_catalog(model).require_complete()
 
 
-def test_weak_catalog_table_has_no_pipeline_state_and_rejects_unknown():
+def test_weak_catalog_table_has_no_pipeline_state_and_rejects_unknown(monkeypatch):
+    monkeypatch.setattr("vllm_omni.diffusion.weight_management.components.is_unified_stack", lambda: True)
     model = pipeline(transformer=linear())
     before = set(vars(model))
     result = build_catalog(model)

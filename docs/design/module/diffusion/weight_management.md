@@ -76,7 +76,8 @@ preserves an active original error.
 `weight_management/components.py` defines model declarations and catalog
 metadata without importing a concrete Loader, host manager, or Offloader.
 `loader/catalog.py` assembles that metadata after structure construction.
-These APIs do not change legacy discovery consumers.
+Shared discovery consumers use mode-aware queries while retaining lazy legacy
+expressions with their original defaults and filtering.
 
 `declare_components()` records declarations once per pipeline instance in a
 weak table. Explicit declarations replace discovery inference, including an
@@ -110,8 +111,31 @@ single-assignment. Overlay bindings require the declared shape and dtype.
 
 `tests/diffusion/weight_management/loader/test_catalog.py` exercises these
 contracts on CPU and meta tensors. Rule execution populates table identities and final dtype/layout metadata.
-Tensor output declarations, overlays, and the later consumer query migration
-populate the remaining catalog metadata in their own RFC units.
+Tensor output declarations and overlays populate the remaining catalog metadata
+in their own RFC units.
+
+`component_paths` returns canonical roots by role in declaration order, excluding
+components with no catalog tensors on this rank. `lora_target_paths` adds owned
+`_lora_components`, canonicalizes aliases and retains selection order. Residency
+queries read committed booleans, including false for nonresident HSDP entries,
+and reject precommit reads. `execution_device` delegates to the distributed
+device resolver. Each catalog owns a generation counter starting at zero;
+only dynamic slot writers advance it through `bump_weight_generation`.
+
+Cache-DiT and the concrete shared LoRA manager use these queries for target
+discovery. Native registry construction defers its settings until Loader has
+registered the catalog, then applies VAE settings to every selected VAE and SP
+hooks to every selected DiT before sealing construction. Legacy registry setup
+runs immediately. AR merged-LoRA discovery retains its original target list.
+The existing repeated-block query and role query provide the compile-selection
+seam; postcommit compile setup belongs to RFC 04-8.
+
+The generic memory-format rules select by module type/path, configuration and
+execution platform, and preserve their strides through allocation and writing.
+Wan-specific rule tables and fast-path layout/restoration changes remain part
+of the excluded Wan model migration. This scope migrates only native H3 video;
+its optional cache and dynamic-LoRA guards remain until those producers exist.
+`loader/test_query_api.py` covers the query contracts and both consumer modes.
 
 ## Structure construction boundary
 

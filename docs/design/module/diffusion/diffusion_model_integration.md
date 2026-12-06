@@ -334,3 +334,9 @@ It does not reduce weight residency or cancel layerwise prefetch. A future
 integration that skips weight transfers must coordinate with `OffloadPlan`
 before prefetch and provide a safe miss path; moving weight storage currently
 causes conservative cache invalidation.
+
+Native unified construction registers its component catalog before applying
+registry VAE settings and sequence-parallel hooks. Slicing, tiling and VAE
+parallel settings apply to every selected VAE root. Legacy initialization keeps
+its immediate setup and conventional `vae` lookup. Both modes are covered by
+`tests/diffusion/weight_management/loader/test_query_api.py`.
