@@ -21,18 +21,24 @@ pytestmark = [
 ]
 
 
-def nccl_worker(rank, rendezvous, pin):
+def nccl_worker(rank, rendezvous, pin, world_size=2):
+    """Exercise real shard reconstruction with queued compute on every rank."""
     torch.set_num_threads(1)
     torch.accelerator.set_device_index(rank)
     device = current_omni_platform.get_torch_device(rank)
     dist.init_process_group(
-        "nccl", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=30), device_id=device
+        "nccl",
+        init_method=rendezvous,
+        rank=rank,
+        world_size=world_size,
+        timeout=timedelta(seconds=30),
+        device_id=device,
     )
     case = None
     try:
         with pytest.MonkeyPatch.context() as monkeypatch:
             case = make_case(
-                monkeypatch, rank, 2, dist.group.WORLD, device=device, platform=current_omni_platform, pin=pin
+                monkeypatch, rank, world_size, dist.group.WORLD, device=device, platform=current_omni_platform, pin=pin
             )
             resources = case.transfer
             ring = resources.ring(Transport.ALLGATHER)
@@ -103,11 +109,9 @@ def nccl_worker(rank, rendezvous, pin):
         dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("pin", [False, True], ids=["pageable", "pinned"])
-def test_real_nccl_shards_keep_queued_compute_bytes_and_fixed_addresses(tmp_path, pin):
-    if not current_omni_platform.is_cuda() or current_omni_platform.get_device_count() < 2:
-        pytest.skip("requires two allocated CUDA devices")
-    context = torch.multiprocessing.spawn(nccl_worker, args=(f"file://{tmp_path / 'nccl'}", pin), nprocs=2, join=False)
+def spawn_nccl(worker, rendezvous, pin, world_size):
+    """Bound every NCCL child and reap it even if a peer fails."""
+    context = torch.multiprocessing.spawn(worker, args=(rendezvous, pin, world_size), nprocs=world_size, join=False)
     deadline = time.monotonic() + 180
     try:
         while not context.join(timeout=5):
@@ -117,3 +121,10 @@ def test_real_nccl_shards_keep_queued_compute_bytes_and_fixed_addresses(tmp_path
             if process.is_alive():
                 process.terminate()
             process.join(timeout=10)
+
+
+@pytest.mark.parametrize("pin", [False, True], ids=["pageable", "pinned"])
+def test_real_nccl_shards_keep_queued_compute_bytes_and_fixed_addresses(tmp_path, pin):
+    if not current_omni_platform.is_cuda() or current_omni_platform.get_device_count() < 2:
+        pytest.skip("requires two allocated CUDA devices")
+    spawn_nccl(nccl_worker, f"file://{tmp_path / 'nccl'}", pin, 2)
