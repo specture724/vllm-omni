@@ -1496,3 +1496,14 @@ Dynamic slot object replacements at first commit invalidate precommit entries;
 postcommit hits survive eviction/refill until real manager copies bump generation.
 See [exact cache identity](../cache_management.md#exact-projection-weight-identity)
 for the cache contract and retained hook exclusions.
+
+### Performance measurement harness
+
+`benchmarks/host_weight_runtime/h3_sharing` freezes committed source and external
+runtime/config/checkpoint identities before native H3 private/shared trials.
+Its CPU self-checks live in `tests/benchmarks/test_h3_sharing.py`. Real trials
+require Slurm compute, matching output/reconstruction gates, complete actual
+writes and bounded payload checks. The README supplies N2 validation and
+N1/2/4/8 plus NUMA commands. Sampled host peaks, per-rank PSS/VmHWM, unique
+sealed inodes and CUDA allocator peaks remain separate measurements. Harness
+preparation and prior correctness jobs establish no final-head performance.
