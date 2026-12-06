@@ -107,6 +107,39 @@ def test_migration_guidance_precedes_old_host_validation(factory_name, options):
     assert "not used" in error.value.what
 
 
+@pytest.mark.parametrize("stack", [None, "legacy", "unified"])
+@pytest.mark.parametrize(
+    "value,legacy_error,message",
+    [
+        (
+            {"mode": "module", "components": "dit"},
+            TypeError,
+            "diffusion_offload_config.components must be a non-empty list of component names",
+        ),
+        (["dit"], TypeError, "diffusion_offload_config must be a mapping, got list"),
+        (
+            {"mode": "module", "components": ["dit"], "pin_memory": "yes"},
+            TypeError,
+            "diffusion_offload_config.pin_memory must be a bool",
+        ),
+        ({"mode": "module", "components": []}, ValueError, "offload components must not be empty"),
+    ],
+)
+def test_projection_legacy_schema_error_contract(stack, value, legacy_error, message):
+    from vllm_omni.config.omni_config import _DiffusionConfigProjection
+
+    expected = ConfigError if stack == "unified" else legacy_error
+    with pytest.raises(expected) as error:
+        _DiffusionConfigProjection.from_kwargs(weight_backend=stack, diffusion_offload_config=value, stage_id=7)
+    assert type(error.value) is expected
+    if stack == "unified":
+        assert error.value.what == message
+        assert error.value.stage_id == 7
+        assert error.value.rank is None and error.value.world_size is None
+    else:
+        assert str(error.value) == message
+
+
 @pytest.mark.parametrize("backend", ["tea_cache", "sea_cache", "cache_dit", "mag_cache", "step_cache"])
 @pytest.mark.parametrize("dimension", ["data_parallel_size", "cfg_parallel_size", "ulysses_degree"])
 def test_allgather_cache_checks_use_resolved_topology(backend, dimension):
