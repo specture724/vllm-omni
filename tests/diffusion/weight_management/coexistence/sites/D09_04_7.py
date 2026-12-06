@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Register terminal AllGather failure propagation and process quarantine."""
 
 from tests.diffusion.weight_management.coexistence.registry import CoexistenceRow
 

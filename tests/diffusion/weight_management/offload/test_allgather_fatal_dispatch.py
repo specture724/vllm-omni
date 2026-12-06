@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Actual dispatcher fatal paths preserve the original collective failure."""
 
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -22,7 +21,6 @@ executor = inline_tests.executor
 
 @pytest.fixture(autouse=True)
 def healthy_process(monkeypatch):
-    """Isolate terminal process state without adding a production reset path."""
     monkeypatch.setattr(startup, "_runtime_failure", None)
     monkeypatch.setattr(startup, "_device_quarantine", [])
     yield

@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Real Gloo reconstruction through committed shard storage and runtime hooks."""
 
 import time
 from contextlib import nullcontext
@@ -38,8 +37,6 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu, py
 
 
 class Stream:
-    """Synchronous CPU stream double recording dependency boundaries."""
-
     def __init__(self):
         self.actions = []
 
@@ -51,8 +48,6 @@ class Stream:
 
 
 class Event:
-    """CPU completion double whose query can model uncertain assembly."""
-
     def __init__(self):
         self.actions = []
         self.complete = True
@@ -81,7 +76,6 @@ def make_case(
     extras=False,
     pin=False,
 ):
-    """Commit actual owned shards without substituting rank-local reconstruction."""
     model = nn.Module()
     groups = {"dit": (AllGatherGroup("dit", tuple(range(world_size)), group),)} if groups is None else groups
     declarations = []
@@ -204,7 +198,6 @@ def make_case(
 
 
 def check_forwards(case, orders=((0, 2, 1), (0, 1, 2), (2, 0, 2, 1)), *, component="dit"):
-    """Check real hooked reads, byte padding and repeated first-Unit assembly."""
     backing = case.transfer.ring(Transport.ALLGATHER).buffer
     address, size = backing.data_ptr(), backing.numel()
     for order in orders:
@@ -237,7 +230,6 @@ def check_forwards(case, orders=((0, 2, 1), (0, 1, 2), (2, 0, 2, 1)), *, compone
 
 
 def worker(rank, world_size, rendezvous, scenario):
-    """Use genuine distributed groups and rank-owned mmap shards in each child."""
     torch.set_num_threads(1)
     dist.init_process_group(
         "gloo", init_method=rendezvous, rank=rank, world_size=world_size, timeout=timedelta(seconds=20)
@@ -303,7 +295,6 @@ def worker(rank, world_size, rendezvous, scenario):
 
 @pytest.mark.parametrize("world_size,scenario", [(2, "bytes"), (4, "bytes"), (4, "overlap"), (2, "mismatch")])
 def test_real_gloo_shards_reconstruct_repeated_skipped_and_mispredicted_units(tmp_path, world_size, scenario):
-    """Prove exact bytes, real component groups, and cross-component order rejection."""
     context = torch.multiprocessing.spawn(
         worker, args=(world_size, f"file://{tmp_path / 'rendezvous'}", scenario), nprocs=world_size, join=False
     )

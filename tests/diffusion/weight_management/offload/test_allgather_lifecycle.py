@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Collective scheduling doubles and terminal cleanup through the real ledger."""
 
 import ctypes
 import gc
@@ -34,7 +33,6 @@ def release_test_quarantine():
 
 @pytest.fixture
 def allgather_case(shard_case, monkeypatch):
-    """Use actual shard ownership while replacing only stream/collective scheduling."""
     case = shard_case
     monkeypatch.setattr(startup, "_runtime_failure", None)
     monkeypatch.setattr(startup, "_device_quarantine", [])
@@ -66,7 +64,6 @@ def allgather_case(shard_case, monkeypatch):
 
 
 def enter(case, index=0):
-    """Submit a real runtime entry without claiming mock payload byte correctness."""
     key = tuple(case.plan.units)[index]
     case.runtime.enter_unit(key, case.plan.units[key].roots[0])
     case.runtime.exit_unit(key)
@@ -175,7 +172,6 @@ def test_partial_collective_launch_and_cancellation_preserve_original(allgather_
 
 
 def test_quarantine_keeps_actual_native_free_callback_from_running(allgather_case, monkeypatch):
-    """Run the pinned native callback as the release control, without touching CUDA."""
     from vllm.device_allocator.cumem import CuMemAllocator
 
     case = allgather_case

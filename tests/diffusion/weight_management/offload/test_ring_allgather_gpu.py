@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Real NCCL shard bytes and queued compute using fixed prepared allocations."""
 
 import time
 from datetime import timedelta
@@ -23,7 +22,6 @@ pytestmark = [
 
 
 def nccl_worker(rank, rendezvous, pin):
-    """Snapshot all dtype groups while an outer Unit protects queued reads."""
     torch.set_num_threads(1)
     torch.accelerator.set_device_index(rank)
     device = current_omni_platform.get_torch_device(rank)
