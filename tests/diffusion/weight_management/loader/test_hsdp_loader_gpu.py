@@ -124,9 +124,16 @@ def worker(rank, root, strategy, quantized):
             with set_default_torch_dtype(torch.bfloat16), torch.device(device):
                 baseline = Pipeline(root, quantized)
             values = load_file(root / "model.safetensors")
+            if quantized:
+                original_weight = baseline.transformer.block.weight
+                baseline.transformer.block.weight = nn.Parameter(
+                    values["block.weight"].to(device), requires_grad=original_weight.requires_grad
+                )
+                baseline.transformer.block.weight.__dict__.update(original_weight.__dict__)
             targets = dict(baseline.transformer.named_parameters()) | dict(baseline.transformer.named_buffers())
             for name, value in values.items():
                 default_weight_loader(targets[name], value)
+            assert all(not parameter.is_meta and parameter.device == device for parameter in baseline.parameters())
             if quantized:
                 baseline.transformer.block.quant_method.process_weights_after_loading(baseline.transformer.block)
             expected_parameters = {
