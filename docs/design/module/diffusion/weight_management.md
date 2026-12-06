@@ -1251,6 +1251,10 @@ Weight Manager, Offloader, or Torch. The runner binds stage and rank context
 before startup and logs a summary before `IN_SERVICE`. Producer events use the
 same escaped single-line format.
 
+Native Reader events retain component identity and actual materialization bytes.
+Header-only preparation emits zero; ordinary meta copies do not read payloads.
+Explicit materialization despite a meta destination reports the bytes actually read.
+
 Host mapping records contain address, length, and kind metadata. Tensor aliases
 share one record. Closing a storage owner forgets its mappings even when live
 tensor exporters retain the underlying pages. Offloader commit records merged

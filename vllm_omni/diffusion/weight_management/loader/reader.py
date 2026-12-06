@@ -42,6 +42,7 @@ from vllm_omni.diffusion.weight_management.loader.checkpoint import (
 from vllm_omni.diffusion.weight_management.loader.context import current_context
 from vllm_omni.diffusion.weight_management.loader.manifest import ExpectedManifest, metadata_digest
 from vllm_omni.diffusion.weight_management.loader.rules.types import RuleTable
+from vllm_omni.diffusion.weight_management.observability import log_event
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.weight_management.interfaces import StartupContext
@@ -1004,7 +1005,7 @@ class NativeReader:
                         self._threaded_files.add(file.path)
         identities = {}
         for component, entry in catalog.entries.items():
-            logger.info("meta_materialized component=%s bytes=0", component)
+            log_event(logger, "meta_materialized", component=component, bytes=0)
             if entry.hsdp_managed:
                 raise PreflightError("native reader does not support HSDP materialization", component=component)
             relevant = [
@@ -1561,10 +1562,11 @@ class NativeReader:
         else:
             result = self._read_sync(file, header, plan)
         if _FOR_META.get():
-            logger.info(
-                "meta_materialized component=%s bytes=%d",
-                self._read_components.get((id(file), header.key), "unknown"),
-                result.numel() * result.element_size(),
+            log_event(
+                logger,
+                "meta_materialized",
+                component=self._read_components.get((id(file), header.key), "unknown"),
+                bytes=result.numel() * result.element_size(),
             )
         return result
 
