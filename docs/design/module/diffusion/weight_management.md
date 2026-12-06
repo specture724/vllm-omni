@@ -353,8 +353,11 @@ reader rejects a changed file stamp before materialization.
 `NativeReader.iter_tensors(binding, pipeline=False)` yields module-relative
 names; `pipeline=True` yields the native pipeline's prefixed stream. For
 AllGather, Loader copies only Unit roots from `PlacementPlan.units` into Reader
-preflight. Across all files and sources of a binding, Reader assigns each
-prefixed name to the longest dot-delimited Unit root, follows planned Unit order,
+preflight. Pipeline streams keep each first dot-delimited checkpoint namespace
+contiguous in first-source order, including its resident remainder and adapter
+assignments, so native component writers receive one complete stream. Within
+each namespace, or across all files and sources of a declared binding, Reader
+assigns each prefixed name to the longest dot-delimited Unit root, follows planned Unit order,
 then natural key order within each Unit, and places unmatched keys last. Declared
 bindings prepend their module path for matching; pipeline names already include
 that path. All streams select later-source winners before ordering final names.
@@ -391,6 +394,10 @@ continues to read no payload.
 verify these contracts. Fake-tensor metadata tests do not prove absent payload
 syscalls or page faults. Passing preflight does not imply
 native H3 inference or CPU offload.
+`loader/test_h3_pipeline_order.py` reproduces the native H3 repeated-source failure
+with real pipeline, DiT QKV and encoder writers under actual two-rank placement,
+then verifies complete streams and exact owned bytes for thin AllGather,
+rank-local and ordinary loading. Native malformed-source rejection stays active.
 
 ## Startup adapter fusion
 

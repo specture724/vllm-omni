@@ -1124,8 +1124,16 @@ class NativeReader:
                 yield name, values[name]
             return
         values = self._values(binding, self.streams, pipeline=pipeline)
+        namespaces = dict.fromkeys(name.partition(".")[0] for name in values)
+        namespace_order = {name: index for index, name in enumerate(namespaces)}
         names = (
-            sorted(values, key=partial(self._order_key, binding))
+            sorted(
+                values,
+                key=lambda name: (
+                    namespace_order[name.partition(".")[0]] if pipeline else 0,
+                    self._order_key(binding, name),
+                ),
+            )
             if self._synchronous
             or self._unit_order
             or (binding, pipeline) in self._natural_bindings
