@@ -39,20 +39,19 @@ def test_real_gauges_zero_missing_bounded_labels_and_removal():
     value = report()
     value["host_bytes"]["unbounded"] = 123
     value["device_slot_bytes"]["request-1"] = 456
-    metrics.set_weight_stack_memory(1, 2, value)
+    metrics.replace_weight_stack_memory({(1, 2): [value]}, {"machine": 0})
     labels = dict(stage=1, replica=2, rank=0)
     assert sample(defs.DIFFUSION_WORKER_PSS_BYTES, model, **labels) == 0
     assert sample(defs.DIFFUSION_HOST_STORAGE_BYTES, model, **labels, kind="shared") == 4096
     assert sample(defs.DIFFUSION_HOST_STORAGE_BYTES, model, **labels, kind="unbounded") is None
     assert sample(defs.DIFFUSION_DEVICE_SLOT_BYTES, model, **labels, slot="request-1") is None
-    metrics.set_weight_stack_memory(1, 2, report(pss=None))
+    metrics.replace_weight_stack_memory({(1, 2): [report(pss=None)]}, {})
     assert sample(defs.DIFFUSION_WORKER_PSS_BYTES, model, **labels) is None
     assert sample(defs.DIFFUSION_STAGING_BYTES, model, **labels) == 16
-    metrics.remove_weight_stack_memory(1, 2, 0)
+    metrics.replace_weight_stack_memory({}, {})
     assert sample(defs.DIFFUSION_HOST_STORAGE_BYTES, model, **labels, kind="shared") is None
     disabled = OmniPrometheusMetrics("weight-memory-disabled", log_stats=False)
-    disabled.set_weight_stack_memory(1, 2, value)
-    disabled.set_weight_stack_machine_pss("machine", 5)
+    disabled.replace_weight_stack_memory({(1, 2): [value]}, {"machine": 5})
     assert sample(defs.DIFFUSION_STAGING_BYTES, "weight-memory-disabled", **labels) is None
     assert sample(defs.DIFFUSION_MACHINE_PSS_BYTES, "weight-memory-disabled", machine="machine") is None
 
@@ -268,5 +267,87 @@ def test_stage_shutdown_cancels_requests_before_draining_memory_rpc():
         finally:
             release.set()
             proc._executor.shutdown(wait=True)
+
+    asyncio.run(run())
+
+
+def test_published_snapshot_is_immutable_and_coherent_across_threads():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    model = "weight-memory-concurrent"
+    metrics = OmniPrometheusMetrics(model)
+    value = report(pss=1)
+    metrics.replace_weight_stack_memory({(0, 0): [value]}, {"machine": 1})
+    value["pss_bytes"] = 999
+    value["host_bytes"]["shared"] = 999
+    assert sample(defs.DIFFUSION_WORKER_PSS_BYTES, model, stage=0, replica=0, rank=0) == 1
+    assert sample(defs.DIFFUSION_HOST_STORAGE_BYTES, model, stage=0, replica=0, rank=0, kind="shared") == 4096
+    started = Event()
+    stop = Event()
+
+    def publish():
+        """Replace complete worker and machine values while the other thread scrapes."""
+        started.set()
+        value = 0
+        while not stop.is_set():
+            value += 1
+            metrics.replace_weight_stack_memory({(0, 0): [report(pss=value)]}, {"machine": value})
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(publish)
+        assert started.wait(timeout=5)
+        try:
+            for _ in range(100):
+                rows = [
+                    s for family in REGISTRY.collect() for s in family.samples if s.labels.get("model_name") == model
+                ]
+                worker = [s.value for s in rows if s.name == defs.DIFFUSION_WORKER_PSS_BYTES]
+                machine = [s.value for s in rows if s.name == defs.DIFFUSION_MACHINE_PSS_BYTES]
+                assert worker == machine
+        finally:
+            stop.set()
+        future.result(timeout=5)
+    metrics.replace_weight_stack_memory({}, {})
+
+
+@pytest.mark.parametrize("close_error", [False, True])
+def test_shared_shutdown_clears_weight_snapshot_even_if_close_fails(mocker, close_error):
+    from vllm.v1.engine.exceptions import EngineDeadError
+
+    from vllm_omni.distributed.weight_sharing.runtime import SharingRuntime
+    from vllm_omni.engine.orchestrator import Orchestrator
+
+    async def run():
+        """Drive the shared-runtime shutdown branch without loading a model."""
+        model = "weight-memory-shared-shutdown"
+        orch = Orchestrator(
+            request_async_queue=asyncio.Queue(),
+            output_async_queue=asyncio.Queue(),
+            rpc_async_queue=asyncio.Queue(),
+            stage_pools=[],
+            stage_metadata=[],
+            prom_metrics=OmniPrometheusMetrics(model),
+        )
+        orch._update_stage_replica_weight_memory(0, 0, [report(pss=100)])
+        sharing = mocker.Mock(spec=SharingRuntime)
+        sharing.monitor = mocker.AsyncMock()
+        sharing.close = mocker.AsyncMock(side_effect=RuntimeError("close failed") if close_error else None)
+        orch.weight_sharing = sharing
+        queue = mocker.patch("vllm_omni.engine.orchestrator.SharedRequestQueue", autospec=True).return_value
+        queue.pending = {}
+        queue.run = mocker.AsyncMock()
+        mocker.patch.object(orch, "_background_tasks", return_value=[])
+        mocker.patch.object(orch, "_request_handler", side_effect=EngineDeadError())
+        mocker.patch.object(orch, "_orchestration_output_handler", new=mocker.AsyncMock())
+        if close_error:
+            with pytest.raises(RuntimeError, match="close failed"):
+                await orch.run()
+        else:
+            await orch.run()
+        sharing.close.assert_awaited_once()
+        assert not orch._stage_replica_weight_memory
+        assert sample(defs.DIFFUSION_MACHINE_PSS_BYTES, model, machine="machine") is None
+        assert sample(defs.DIFFUSION_STAGING_BYTES, model, stage=0, replica=0, rank=0) is None
 
     asyncio.run(run())

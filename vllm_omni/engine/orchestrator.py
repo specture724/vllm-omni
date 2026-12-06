@@ -545,7 +545,6 @@ class OrchestratorBase:
         self._prom_metrics = prom_metrics
         self._stage_replica_waiting: dict[tuple[int, int], int] = {}
         self._stage_replica_weight_memory: dict[tuple[int, int], list[dict]] = {}
-        self._weight_memory_machines: set[str] = set()
         self._orch_monitor = create_orch_monitor(
             enabled=enable_orch_monitor,
             replica_sampler=self._sample_replica_metrics,
@@ -758,6 +757,9 @@ class OrchestratorBase:
                     # SharingRuntime owns consumer-first termination. Never fall
                     # through to independent pool shutdown after a failed close.
                     self._stages_shutdown = True
+                    self._stage_replica_weight_memory.clear()
+                    if self._prom_metrics is not None:
+                        self._prom_metrics.replace_weight_stack_memory({}, {})
             else:
                 self._shutdown_stages()
 
@@ -2084,12 +2086,7 @@ class OrchestratorBase:
     def _update_stage_replica_weight_memory(self, stage_id: int, replica_id: int, reports: list[dict]) -> None:
         """Replace rank snapshots and recompute deployment machine PSS."""
         key = stage_id, replica_id
-        previous = self._stage_replica_weight_memory.pop(key, [])
-        if self._prom_metrics is not None:
-            for report in previous:
-                self._prom_metrics.remove_weight_stack_memory(stage_id, replica_id, report["rank"])
-            for report in reports:
-                self._prom_metrics.set_weight_stack_memory(stage_id, replica_id, report)
+        self._stage_replica_weight_memory.pop(key, None)
         if reports:
             self._stage_replica_weight_memory[key] = reports
         by_boot: dict[str, tuple[str, int]] = {}
@@ -2102,11 +2099,7 @@ class OrchestratorBase:
         for machine, total in by_boot.values():
             machines[machine] = machines.get(machine, 0) + total
         if self._prom_metrics is not None:
-            for machine in self._weight_memory_machines - machines.keys():
-                self._prom_metrics.set_weight_stack_machine_pss(machine, None)
-            for machine, total in machines.items():
-                self._prom_metrics.set_weight_stack_machine_pss(machine, total)
-        self._weight_memory_machines = set(machines)
+            self._prom_metrics.replace_weight_stack_memory(self._stage_replica_weight_memory, machines)
 
     def _update_stage_replica_waiting(self, stage_id: int, replica_id: int, n_waiting: int) -> None:
         """Update one replica snapshot and expose the stage-wide total."""
@@ -4352,6 +4345,9 @@ class OrchestratorBase:
             return
 
         self._stages_shutdown = True
+        self._stage_replica_weight_memory.clear()
+        if self._prom_metrics is not None:
+            self._prom_metrics.replace_weight_stack_memory({}, {})
         if self._stat_logger is not None:
             for engine_idx in self._stage_replica_to_engine_idx.values():
                 self._stat_logger.remove_stage_post_warmup_memory(engine_idx=engine_idx)

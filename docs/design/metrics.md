@@ -129,7 +129,7 @@ uses the same cadence. Changed snapshots travel as metrics-only outputs under
 `weight_stack_memory`. The orchestrator consumes that key before request routing.
 A collection failure produces one warning and service continues.
 
-All six families are Gauges. Their setters do nothing when log stats are disabled.
+All six families are Gauges. Snapshot publication does nothing when log stats are disabled.
 Worker labels are `model_name`, `stage`, `replica`, and `rank`. Ranks are bounded
 by the replica world size. Machine labels are `model_name` and `machine`, where
 `machine` is the hostname.
@@ -156,11 +156,21 @@ readonly records, and shard relayout replaces the old reservation record.
 Runtime close clears fixed device counters. Removing a replica removes its
 worker series and recomputes machine totals from the remaining latest reports.
 
-Removal applies to the process-local registry. When
-`PROMETHEUS_MULTIPROC_DIR` is active, the Prometheus client retains removed Gauge
-labels in its files. Machine totals update while replicas remain, but removing
-the last replica does not delete the previous machine sample from those files.
-The same storage limitation affects the generation-stage memory families.
+The orchestrator publishes worker values and machine totals as one immutable
+snapshot per model. A locked collector serves that snapshot in the API process,
+including when `PROMETHEUS_MULTIPROC_DIR` is active. Replica death, detachment,
+and shutdown remove worker samples and recompute machine totals. Removing the
+last worker removes the machine sample. No `pid` label is added.
+
+Omni app assembly replaces both inherited metrics routes with one ASGI mount.
+Both `/metrics` and `/metrics/` collect the weight snapshot alongside the existing
+Prometheus registry. In multiprocess mode, the existing multiprocess collector
+continues to serve all other metric families. The snapshot publisher runs in
+the API process's orchestrator thread. A standalone exporter or multiple API
+processes publishing weight snapshots would require a separate transport;
+weight sharing currently rejects multiple API servers. The
+[generation-stage memory storage limitation](#multiprocess-storage-retains-removed-labels)
+still applies to those existing families.
 
 ### Shared State Between Threads
 
