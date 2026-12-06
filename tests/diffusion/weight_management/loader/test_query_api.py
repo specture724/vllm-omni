@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Observable catalog queries and shared legacy/unified discovery consumers."""
 
 import gc
 import weakref

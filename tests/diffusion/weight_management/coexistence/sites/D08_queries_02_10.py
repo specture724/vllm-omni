@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Register the remaining shared component query and native setup selectors."""
 
 ROW = "D08"
 PR = "02-10"

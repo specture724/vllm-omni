@@ -703,7 +703,6 @@ def _configure_vae(vae: nn.Module | None, od_config: OmniDiffusionConfig) -> Non
             vae_pp_size,
             od_config.model_class_name,
         )
-    # Only tile mode distributes the tiled path's tiles; spatial_shard_* decodes the full frame.
     if vae_pp_size > 1 and is_distributed_vae and vae_mode == "tile" and not od_config.vae_use_tiling:
         logger.info(
             "vae_patch_parallel_size=%d in tile mode requires vae_use_tiling; automatically enabling it.",
@@ -711,7 +710,6 @@ def _configure_vae(vae: nn.Module | None, od_config: OmniDiffusionConfig) -> Non
         )
         od_config.vae_use_tiling = True
 
-    # Configure VAE memory optimization settings from config
     if vae is not None and hasattr(vae, "use_slicing"):
         vae.use_slicing = od_config.vae_use_slicing
     if vae is not None and hasattr(vae, "use_tiling"):
