@@ -14,7 +14,7 @@ import traceback
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Any, Literal, NoReturn
+from typing import TYPE_CHECKING, Any, Literal, NoReturn
 
 import torch
 from torch import nn
@@ -29,6 +29,9 @@ from vllm_omni.diffusion.weight_management.loader.manifest import FinalEntry, Fi
 from vllm_omni.diffusion.weight_management.loader.quant import QuantizationPlan, QuantLayer
 from vllm_omni.diffusion.weight_management.loader.reader import Preflight
 from vllm_omni.diffusion.weight_management.loader.rules.types import Initializer
+
+if TYPE_CHECKING:
+    from vllm_omni.diffusion.weight_management.loader.overlay import OverlayPlan
 
 _MAX_INFLIGHT_SHARDED_TENSORS = 2
 
@@ -229,9 +232,12 @@ class NativeWriter:
         model: nn.Module,
         declarations: Mapping[int, WeightDeclaration],
         quantization: QuantizationPlan | None = None,
+        *,
+        overlay: OverlayPlan | None = None,
     ) -> None:
         """Retain the actual native model and ordered construction declarations."""
         self.ctx = ctx
+        self.overlay = overlay
         self.preflight = preflight
         self.model: nn.Module | None = model
         self.declarations = declarations
@@ -255,7 +261,7 @@ class NativeWriter:
                 if entry.kind == "quant_output":
                     self._bind_quant_output(entry, transaction)
                     continue
-                if entry.replaced_at_finalize or entry.kind == "fixed_overlay":
+                if entry.replaced_at_finalize:
                     raise WriteError("native materialization requires fixed dense destinations", where=entry.name)
                 target = transaction.target(entry.name)
                 host = target is not None
@@ -573,6 +579,8 @@ class NativeWriter:
                     if result is not None:
                         for _name in result:
                             pass
+                if self.overlay is not None:
+                    self.overlay.write_fixed(self.preflight.reader_state)
             if self.quantization is not None:
                 missing = [layer.path for layer in self.quantization.layers if not layer.complete]
                 if missing:
@@ -731,6 +739,8 @@ class NativeWriter:
                 storage.seal(manifest)
             seal_guard.verify(complete=False)
             self._verify_bindings(resnapshot=True)
+            if self.overlay is not None:
+                self.overlay.restore_wrappers()
             guard = _WriteCoverage(self.bindings, storage, sealed=True)
             self._eval(guard)
             guard.verify(complete=False)
@@ -789,6 +799,8 @@ class NativeWriter:
         self.bindings.clear()
         self._written = False
         self._tracker = None
+        if self.overlay is not None:
+            self.overlay.restore_wrappers()
 
     def close(self) -> None:
         """Release transient bindings, preserving successfully finalized model tensors."""
@@ -801,4 +813,5 @@ class NativeWriter:
         self._quant_slots.clear()
         self._preweights.clear()
         self.quantization = None
+        self.overlay = None
         self._tracker = None

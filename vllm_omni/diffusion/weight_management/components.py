@@ -244,6 +244,10 @@ class ComponentCatalog:
         slot = self._slot_decls[name]
         if tuple(tensor.shape) != slot.shape or tensor.dtype != slot.dtype:
             raise LifecycleError("overlay slot shape/dtype mismatch", where=name)
+        if self.wrapped_layers:
+            layer = attrgetter(slot.layer)(pipeline_of(self))
+            kind, index = name[len(slot.layer) + 1 :].split(".")
+            layer.bind_lora_slot(kind, int(index), tensor)
         self._bound_overlay_slots[name] = tensor
 
     def set_fully_resident(self, component: str, value: bool) -> None:

@@ -13,7 +13,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from operator import attrgetter
-from typing import Literal, NoReturn
+from typing import TYPE_CHECKING, Literal, NoReturn
 
 import torch
 from torch import nn
@@ -34,6 +34,9 @@ from vllm_omni.diffusion.weight_management.components import (
     TransientNeed,
 )
 from vllm_omni.diffusion.weight_management.errors import ConstructionError
+
+if TYPE_CHECKING:
+    from vllm_omni.diffusion.weight_management.loader.overlay import OverlayPlan
 
 _FALLBACK_DIT_ATTRS = ("transformer", "transformer_2", "dit", "sr_dit", "language_model", "transformer_blocks", "model")
 _FALLBACK_ENCODER_ATTRS = (
@@ -112,6 +115,7 @@ def build_catalog(
     component_facts: Mapping[str, ComponentFacts] | None = None,
     write_transient: TransientNeed = TransientNeed(0, 0),
     tensor_replacements: Mapping[str, tuple[TensorDecl, ...]] | None = None,
+    overlay: OverlayPlan | None = None,
 ) -> ComponentCatalog:
     """Build and register pipeline metadata without allocating or moving model tensors.
 
@@ -125,6 +129,18 @@ def build_catalog(
     sources = sources or {}
     component_facts = component_facts or {}
     tensor_replacements = tensor_replacements or {}
+    wrapped_layers = () if overlay is None else overlay.wrapped_layers
+    wrapper_paths = () if overlay is None else overlay.wrapper_paths
+    wrapper_depths = {} if overlay is None else overlay.wrapper_depths
+
+    def normalize(path: str) -> str:
+        """Canonicalize only recorded overlay wrapper boundaries."""
+        if not wrapped_layers:
+            return path
+        from vllm_omni.diffusion.weight_management.loader.overlay import canonical_name
+
+        return canonical_name(path, wrapper_paths, wrapper_depths)
+
     declarations = _DECLARATIONS.get(pipeline)
     if declarations is None:
         declarations = _infer(pipeline)
@@ -223,10 +239,12 @@ def build_catalog(
 
     component_tensors: dict[str, list[TensorDecl]] = {decl.name: [] for decl in declarations}
     for record in observed.values():
-        if record.module in tensor_replacements:
+        if normalize(record.module) in tensor_replacements:
             continue
         paths = tuple(dict.fromkeys(record.paths))
         source = next((sources[path] for path in paths if path in sources), None)
+        if source is not None and source.startswith("declared:"):
+            source = "declared:" + normalize(source.removeprefix("declared:"))
         if not record.persistent and source is None:
             continue
         owners = {owner for path in paths for owner in candidates[path.rsplit(".", 1)[0] if "." in path else ""]}
@@ -238,10 +256,14 @@ def build_catalog(
         tensor = record.tensor
         component_tensors[owner].append(
             TensorDecl(
-                paths[0],
-                paths[1:],
-                record.module,
-                record.kind if record.persistent else "data",
+                normalize(paths[0]),
+                tuple(dict.fromkeys(normalize(path) for path in paths[1:] if normalize(path) != normalize(paths[0]))),
+                normalize(record.module),
+                "fixed_overlay"
+                if overlay is not None and id(tensor) in overlay.fixed_tensors
+                else record.kind
+                if record.persistent
+                else "data",
                 tuple(tensor.shape),
                 tensor.dtype,
                 tuple(tensor.stride()),
@@ -273,7 +295,9 @@ def build_catalog(
     result = ComponentCatalog(
         entries,
         tuple(decl.name for decl in declarations if decl.name in entries),
-        overlay_slots=overlay_slots,
+        overlay_slots=overlay_slots or (() if overlay is None else overlay.overlay_slots),
+        wrapped_layers=wrapped_layers,
+        dynamic_lora=None if overlay is None else overlay.dynamic_lora,
         ownership_violations=tuple(ownership_violations),
         dtype_violations=dtype_violations,
         write_transient=write_transient,
@@ -307,7 +331,7 @@ class _Tensor:
     persistent: bool
 
 
-_ADAPTER_FORMATS = frozenset(("diffusers", "kohya", "fasth3", "vdn"))
+_ADAPTER_FORMATS = frozenset(("diffusers", "kohya", "fasth3", "vdn", "ltx_phase", "longcat_dmd"))
 _ROLES = frozenset(("dit", "text_encoder", "image_encoder", "audio_encoder", "vae", "other"))
 
 
@@ -445,4 +469,6 @@ def _linear_layer(module: nn.Module) -> bool:
     """Return whether a target is nn.Linear or a vLLM LinearBase subclass."""
     from vllm.model_executor.layers.linear import LinearBase
 
+    while hasattr(module, "base_layer"):
+        module = module.base_layer
     return isinstance(module, (nn.Linear, LinearBase))

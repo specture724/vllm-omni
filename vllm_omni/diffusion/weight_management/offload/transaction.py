@@ -115,10 +115,8 @@ class _HostSlotCleanup:
         module, self.module = self.module, None
         if module is None or not self.owned:
             return
-        tensor = module._parameters.get(self.key)
-        if tensor is None:
-            tensor = module._buffers.get(self.key)
-        if tensor is not None and not tensor.is_meta and tensor.numel():
+        tensor = getattr(module, self.key, None)
+        if isinstance(tensor, torch.Tensor) and not tensor.is_meta and tensor.numel():
             tensor.data = torch.empty(0, dtype=tensor.dtype, device=self.device)
 
 

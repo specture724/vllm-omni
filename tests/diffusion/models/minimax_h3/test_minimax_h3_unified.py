@@ -67,7 +67,6 @@ def _config(**overrides):
         ({"additional_config": {"latent_upscaler_path": "unopened.safetensors"}}, "latent_upscaler_path"),
         ({"additional_config": {"video_vae_decoder": "unopened.safetensors"}}, "video_vae_decoder"),
         ({"additional_config": {"lightvae_decoder_path": "unopened.safetensors"}}, "lightvae_decoder_path"),
-        ({"lora_path": "unopened.safetensors"}, "lora_path"),
         ({"quantization_config": object()}, "quantization_config"),
         ({"cache_config": {}}, "minimax_h3_adaln_cache=False"),
         ({"cache_config": {"minimax_h3_adaln_cache": False, "minimax_h3_adaln_offload": True}}, "adaln_offload"),
@@ -84,6 +83,13 @@ def test_native_profile_rejects_unsupported_options_before_tensor_reads(unified,
 
 def test_native_profile_keeps_legacy_options_untouched():
     validate_native_profile(_config(lora_path="legacy.safetensors", cache_config={}))
+
+
+def test_native_profile_defers_dynamic_peft_headers_to_loader(unified):
+    """The real overlay producer owns rank/target checks before any payload read."""
+    with StructureContext() as context:
+        validate_native_profile(_config(lora_path="unopened.safetensors", max_lora_rank=8))
+        context.check_violations()
 
 
 def test_native_profile_accepts_online_fp8_for_registered_loader_processing(unified):

@@ -9,7 +9,7 @@ Native safetensors preflight retains lazy streams for the subsequent writer.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 import torch
@@ -39,6 +39,7 @@ from vllm_omni.diffusion.weight_management.loader.catalog import (
 )
 from vllm_omni.diffusion.weight_management.loader.context import StructureContext, swap_meta_parameter
 from vllm_omni.diffusion.weight_management.loader.manifest import FinalManifest, expected_manifest
+from vllm_omni.diffusion.weight_management.loader.overlay import OverlayPlan
 from vllm_omni.diffusion.weight_management.loader.quant import QuantizationPlan
 from vllm_omni.diffusion.weight_management.loader.reader import NativeReader, Preflight
 from vllm_omni.diffusion.weight_management.loader.writer import NativeWriter
@@ -213,6 +214,7 @@ class UnifiedLoader:
         self._quantization: QuantizationPlan | None = None
         self._registry_settings_pending = False
         self._adapters: PreparedAdapters | None = None
+        self._overlay: OverlayPlan | None = None
 
     def _construct(self) -> nn.Module:
         """Invoke existing native/custom constructors without device or sleep pools."""
@@ -238,16 +240,6 @@ class UnifiedLoader:
     def _structure_facts(self, model: nn.Module) -> StructureFacts:
         """Request later rule/quant/overlay producers only when the model needs them."""
         assert self.context is not None
-        declarations = _DECLARATIONS.get(model, ())
-        unsupported = bool(getattr(self.ctx.od_config, "max_lora_rank", None)) or any(
-            adapter.apply == "overlay" for declaration in declarations for adapter in declaration.fixed_adapters
-        )
-        if unsupported:
-            raise StackUnavailableError(
-                "dynamic adapter and fixed overlay construction producers are unavailable",
-                phase="build_structure",
-                fix="use --weight-backend legacy",
-            )
         if any(value.rules is not None for value in self.context.declarations.values()):
             from vllm_omni.diffusion.weight_management.loader.rules.execution import construction_facts
 
@@ -276,13 +268,23 @@ class UnifiedLoader:
             from vllm_omni.platforms import current_omni_platform
 
             current_omni_platform.empty_cache()
-            modules = _modules(model)
             facts = self._structure_facts(model)
-            sources, data_ids = _sources(modules, context.declarations)
+            modules = _modules(model)
+            base_sources, data_ids = _sources(modules, context.declarations)
             excluded = {id(modules[path]) for path in facts.no_quantization}
             quantization = self._quantization = QuantizationPlan(
                 {path: module for path, module in modules.items() if id(module) not in excluded}
             )
+            _postcheck(modules, data_ids, facts)
+            self._overlay = OverlayPlan(model, self.ctx.od_config)
+            modules = _modules(model)
+            facts = replace(
+                facts,
+                final_dtypes={},
+                overlay_slots=facts.overlay_slots + self._overlay.overlay_slots,
+                overlay_tensors=facts.overlay_tensors + self._overlay.overlay_tensors,
+            )
+            sources, data_ids = _sources(modules, context.declarations)
             _postcheck(modules, data_ids, facts)
             context.check_violations()
             catalog = build_catalog(
@@ -295,7 +297,8 @@ class UnifiedLoader:
                     facts.write_transient.adapter_delta_bytes,
                     max(facts.write_transient.quant_layer_bytes, quantization.transient_bytes),
                 ),
-                tensor_replacements=quantization.catalog_outputs(sources),
+                tensor_replacements=quantization.catalog_outputs(base_sources),
+                overlay=self._overlay,
             )
             if self._registry_settings_pending:
                 from vllm_omni.diffusion.registry import _configure_model
@@ -337,6 +340,8 @@ class UnifiedLoader:
         reader = NativeReader(self.ctx, self.context.trap, adapters=self._adapters)
         try:
             model = pipeline_of(catalog)
+            assert self._overlay is not None
+            self._overlay.expose_bases()
             manifest = expected_manifest(
                 catalog, write_groups=() if self._quantization is None else self._quantization.write_groups
             )
@@ -353,6 +358,14 @@ class UnifiedLoader:
                     if unit.transport.value == "allgather"
                 ),
             )
+            from vllm_omni.diffusion.weight_management.loader.manifest import metadata_digest
+
+            identities = {
+                name: metadata_digest({"base": identity, "fixed_overlays": overlays})
+                if (overlays := self._overlay.content_metadata(name))
+                else identity
+                for name, identity in identities.items()
+            }
             self.context.check_violations()
             sharded_names = frozenset(
                 name
@@ -365,6 +378,9 @@ class UnifiedLoader:
         except BaseException:
             reader.close()
             raise
+        finally:
+            if self._overlay is not None:
+                self._overlay.restore_wrappers()
 
     def write(self, model: nn.Module, storage: HostStorage, transaction: LoadTransaction) -> None:
         """Bind final destinations and stream the native model's real writers once."""
@@ -383,7 +399,11 @@ class UnifiedLoader:
             raise LifecycleError("Loader write requires its own constructed model")
         self.context.set_operation("write")
         self.context.check_violations()
-        self._writer = NativeWriter(self.ctx, self._preflight, model, self.context.declarations, self._quantization)
+        assert self._overlay is not None
+        self._overlay.expose_bases()
+        self._writer = NativeWriter(
+            self.ctx, self._preflight, model, self.context.declarations, self._quantization, overlay=self._overlay
+        )
         self._writer.write(storage, transaction)
 
     def finalize(self, model: nn.Module, storage: HostStorage) -> FinalManifest:
@@ -409,3 +429,6 @@ class UnifiedLoader:
                 self.context.close()
             self._quantization = None
             self._adapters = None
+            if self._overlay is not None:
+                self._overlay.restore_wrappers()
+            self._overlay = None

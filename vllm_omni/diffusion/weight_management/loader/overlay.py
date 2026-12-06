@@ -1,0 +1,488 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""Structure-time overlays and reversible native-writer layer exposure."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import replace
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+import torch
+from torch import nn
+from vllm.lora.layers import BaseLayerWithLoRA
+from vllm.lora.peft_helper import PEFTHelper
+from vllm.lora.utils import get_adapter_absolute_path, replace_submodule
+
+from vllm_omni.diffusion.weight_management.components import (
+    _DECLARATIONS,
+    DynamicLoraSpec,
+    OverlaySlotDecl,
+)
+from vllm_omni.diffusion.weight_management.errors import ConstructionError
+from vllm_omni.diffusion.weight_management.loader.catalog import _infer, _matches, _resolve, build_catalog
+from vllm_omni.lora.binding import from_layer_diffusion
+from vllm_omni.lora.manager import LoRAManager
+
+if TYPE_CHECKING:
+    from vllm_omni.diffusion.weight_management.loader.adapters.types import AdapterEntry, AdapterManifest, LowRank
+    from vllm_omni.diffusion.weight_management.loader.reader import NativeReader
+
+
+def canonical_name(path: str, wrapped_layers: tuple[str, ...], depths: Mapping[str, int] | None = None) -> str:
+    """Remove base-layer segments only directly below recorded wrapper paths."""
+    limits = dict.fromkeys(wrapped_layers, 1) if depths is None else depths
+    result: list[str] = []
+    removed: dict[str, int] = {}
+    for segment in path.split("."):
+        parent = ".".join(result)
+        count = removed.get(parent, 0)
+        if segment == "base_layer" and count < limits.get(parent, 0):
+            removed[parent] = count + 1
+        else:
+            result.append(segment)
+    return ".".join(result)
+
+
+def dynamic_lora_spec(config: Any, *, startup_fused: bool = False) -> DynamicLoraSpec | None:
+    """Resolve the flag or PEFT startup rank without reading adapter payloads."""
+    path = None if startup_fused else getattr(config, "lora_path", None)
+    peft = getattr(config, "lora_backend", "peft") == "peft"
+    if not peft:
+        path = None
+    if isinstance(path, list):
+        if len(path) != 1:
+            raise ConstructionError("Dynamic PEFT LoRA requires a single startup adapter")
+        path = path[0]
+    rank = getattr(config, "max_lora_rank", None)
+    if rank is not None:
+        return DynamicLoraSpec(LoRAManager._get_smallest_valid_max_rank(rank), True, path if peft else None)
+    if path and peft:
+        absolute = Path(get_adapter_absolute_path(path))
+        if absolute.is_file():
+            from vllm_omni.diffusion.weight_management.loader.reader import _headers
+
+            headers, _, _, _ = _headers(absolute)
+            ranks = [
+                header.shape[0]
+                for key, header in headers.items()
+                if len(header.shape) == 2
+                and key.endswith(
+                    (
+                        ".lora_A.weight",
+                        ".lora_down.weight",
+                        ".lora_A.default.weight",
+                        ".lora_down.default.weight",
+                        ".lora_A",
+                        ".lora_down",
+                        ".lora_A.default",
+                        ".lora_down.default",
+                    )
+                )
+            ]
+            if not ranks:
+                raise ConstructionError("startup PEFT adapter has no rank-bearing A headers", where=path)
+            rank = max(ranks)
+        else:
+            helper = PEFTHelper.from_local_dir(str(absolute), max_position_embeddings=None)
+            rank = helper.r
+        return DynamicLoraSpec(LoRAManager._get_smallest_valid_max_rank(rank), False, path)
+    return None
+
+
+class OverlayPlan:
+    """Own wrapper objects until Loader finishes writing; catalog retains metadata only."""
+
+    def __init__(self, pipeline: nn.Module, config: Any) -> None:
+        """Wrap all discovered replaceable linears using meta A/B tensors."""
+        self.pipeline = pipeline
+        self.dynamic_lora = dynamic_lora_spec(config, startup_fused=bool(getattr(pipeline, "lora_is_fused", False)))
+        self.wrappers: dict[str, nn.Module] = {}
+        self._all_wrappers: dict[str, nn.Module] = {}
+        self.fixed_tensors: set[int] = set()
+        self.fixed_manifests: list[tuple[str, str, AdapterManifest]] = []
+        self.fixed_writes: list[tuple[FixedOverlayLinear, _FixedPiece, tuple[LowRank, AdapterEntry], int]] = []
+        self._exposed = False
+        self.overlay_slots: tuple[OverlaySlotDecl, ...] = ()
+        self.overlay_tensors: tuple[torch.Tensor, ...] = ()
+        if self.dynamic_lora is None:
+            self._fixed(config)
+            return
+        supported = LoRAManager._compute_supported_lora_modules(pipeline)
+        declarations = _DECLARATIONS.get(pipeline)
+        if declarations is None:
+            declarations = _infer(pipeline)
+        roots = [
+            path
+            for declaration in declarations
+            if declaration.role == "dit"
+            for path in ((declaration.path,) if isinstance(declaration.path, str) else declaration.path)
+        ]
+        roots.extend(getattr(pipeline, "_lora_components", ()) or ())
+        config_lora = LoRAManager._lora_config(
+            self.dynamic_lora.slot_rank, max_loras=1, lora_dtype=config.dtype, fully_sharded_loras=False
+        )
+        seen: set[int] = set()
+        aliases: dict[int, nn.Module] = {}
+        slots = []
+        tensors = []
+        for root_path in dict.fromkeys(roots):
+            root = _resolve(pipeline, root_path)
+            if not isinstance(root, nn.Module):
+                continue
+            for name, layer in tuple(root.named_modules(remove_duplicate=False)):
+                path = f"{root_path}.{name}" if root_path and name else root_path or name
+                if id(layer) in seen:
+                    wrapper = aliases.get(id(layer))
+                    if wrapper is not None:
+                        replace_submodule(pipeline, path, wrapper)
+                        self._all_wrappers[path] = wrapper
+                    continue
+                seen.add(id(layer))
+                if path.rsplit(".", 1)[-1] not in supported:
+                    continue
+                packed = LoRAManager._get_packed_modules_list(layer)
+                select = getattr(pipeline, "_get_diffusion_lora_packed_modules", None)
+                if callable(select):
+                    selected = select(path, layer)
+                    if selected is not None:
+                        packed = selected
+                wrapper = from_layer_diffusion(layer, 1, config_lora, packed, model_config=None)
+                if wrapper is layer or not isinstance(wrapper, BaseLayerWithLoRA):
+                    continue
+                self.wrappers[path] = wrapper
+                self._all_wrappers[path] = wrapper
+                aliases[id(layer)] = wrapper
+                replace_submodule(pipeline, path, wrapper)
+                for kind in ("lora_a", "lora_b"):
+                    for index, tensor in enumerate(getattr(wrapper, kind + "_stacked")):
+                        if not tensor.is_meta:
+                            raise ConstructionError("dynamic LoRA construction allocated real slot data", where=path)
+                        tensors.append(tensor)
+                        slots.append(OverlaySlotDecl(f"{path}.{kind}.{index}", path, tuple(tensor.shape), tensor.dtype))
+        self.overlay_slots = tuple(slots)
+        self.overlay_tensors = tuple(tensors)
+        self._fixed(config)
+
+    def _fixed(self, config: Any) -> None:
+        """Resolve registry manifests and install fixed factors as base content."""
+        declarations = _DECLARATIONS.get(self.pipeline, ())
+        if not any(adapter.apply == "overlay" for decl in declarations for adapter in decl.fixed_adapters):
+            return
+        from vllm_omni.diffusion.weight_management.loader.adapters import formats
+        from vllm_omni.diffusion.weight_management.loader.adapters.types import LowRank
+
+        temporary = build_catalog(self.pipeline, overlay=self)
+        for component in temporary.entries.values():
+            for adapter in component.decl.fixed_adapters:
+                if adapter.apply != "overlay":
+                    continue
+                converter = next((value for value in formats() if value.name == adapter.source.format), None)
+                if converter is None or not converter.overlayable:
+                    raise ConstructionError("adapter format does not support fixed overlays", where=adapter.name)
+                manifest = converter.manifest(adapter.source, temporary)
+                qualified = []
+                for entry in manifest.entries:
+                    path = entry.checkpoint_name.removesuffix(".weight")
+                    matches = [
+                        (root, path[len(root) + 1 :] if root and path.startswith(root + ".") else path)
+                        for root in component.roots
+                        if not root or path.startswith(root + ".") or len(component.roots) == 1
+                    ]
+                    if len(matches) != 1:
+                        raise ConstructionError("fixed overlay key needs an unambiguous component", where=path)
+                    root, relative = matches[0]
+                    layer_path = f"{root}.{relative}" if root else relative
+                    index = 0
+                    if _resolve(self.pipeline, layer_path) is None:
+                        for packed, suffix, shard in getattr(
+                            _resolve(self.pipeline, root), "stacked_params_mapping", ()
+                        ):
+                            if suffix in relative:
+                                candidate = relative.replace(suffix, packed)
+                                full = f"{root}.{candidate}" if root else candidate
+                                if _resolve(self.pipeline, full) is not None:
+                                    layer_path = full
+                                    index = {"q": 0, "k": 1, "v": 2}.get(shard, shard)
+                                    break
+                    if not isinstance(index, int) or index < 0:
+                        raise ConstructionError("fixed overlay has an invalid packed slice", where=layer_path)
+                    layer = _resolve(self.pipeline, layer_path)
+                    if not isinstance(layer, nn.Module) or not entry.checkpoint_name.endswith(".weight"):
+                        raise ConstructionError("fixed overlay target is not a supported linear", where=layer_path)
+                    aliases = []
+                    selected = False
+                    declared_roots = component.decl.path
+                    for declared_root in (declared_roots,) if isinstance(declared_roots, str) else declared_roots:
+                        root_module = _resolve(self.pipeline, declared_root)
+                        if not isinstance(root_module, nn.Module):
+                            continue
+                        for relative_path, module in root_module.named_modules(remove_duplicate=False):
+                            if module is layer:
+                                aliases.append(
+                                    f"{declared_root}.{relative_path}"
+                                    if declared_root and relative_path
+                                    else declared_root or relative_path
+                                )
+                                selected |= any(_matches(pattern, relative_path) for pattern in adapter.targets)
+                    if not selected:
+                        raise ConstructionError("fixed overlay key is outside declared targets", where=path)
+                    canonical = next((name for name, value in self.wrappers.items() if value is layer), aliases[0])
+                    for term in entry.terms:
+                        if (
+                            not isinstance(term, LowRank)
+                            or term.layout != "plain"
+                            and not term.layout.startswith("longcat:")
+                        ):
+                            raise ConstructionError(
+                                "fixed overlays require supported low-rank factor pairs", where=layer_path
+                            )
+                        if not isinstance(layer, FixedOverlayLinear):
+                            original = layer.base_layer if isinstance(layer, BaseLayerWithLoRA) else layer
+                            packed = LoRAManager._get_packed_modules_list(original)
+                            wrapper = FixedOverlayLinear(layer, term.a.header.shape[0], config.dtype, packed)
+                            self.wrappers[canonical] = wrapper
+                            aliases.extend(
+                                path
+                                for path, module in self.pipeline.named_modules(remove_duplicate=False)
+                                if module is layer
+                            )
+                            for alias in dict.fromkeys(aliases):
+                                self._all_wrappers[alias] = wrapper
+                                replace_submodule(self.pipeline, alias, wrapper)
+                            layer = wrapper
+                        a = torch.empty(term.a.header.shape, device="meta", dtype=config.dtype)
+                        b = torch.empty(term.b.header.shape, device="meta", dtype=config.dtype)
+                        a, b = self._factor_layout(term, entry, a, b)
+                        piece = layer.add_piece(adapter.name, a, b, index)
+                        self.fixed_tensors.update((id(piece.a), id(piece.b), id(piece.scale)))
+                        self.fixed_writes.append((layer, piece, (term, entry), index))
+                    qualified.append(replace(entry, checkpoint_name=canonical + ".weight"))
+                self.fixed_manifests.append(
+                    (component.decl.name, adapter.name, replace(manifest, entries=tuple(qualified)))
+                )
+
+    def content_metadata(self, component: str) -> list[dict[str, object]]:
+        """Include fixed source headers, names and overlay application in base identity."""
+        if not self.fixed_manifests:
+            return []
+        from vllm_omni.diffusion.weight_management.loader.adapters.types import manifest_identity
+
+        return [
+            dict(manifest_identity(manifest), mode="overlay", name=name)
+            for owner, name, manifest in self.fixed_manifests
+            if owner == component
+        ]
+
+    @staticmethod
+    def _factor_layout(
+        term: LowRank, entry: AdapterEntry, a: torch.Tensor, b: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Express split DMD projections as ordinary full-output low-rank pairs."""
+        from vllm_omni.diffusion.weight_management.loader.adapters.types import LowRank
+
+        if term.layout.startswith("longcat:"):
+            _, index, count = term.layout.split(":")
+            if int(count) > 1:
+                a = a.chunk(int(count), dim=0)[int(index)]
+                start = sum(
+                    value.b.header.shape[0] for value in entry.terms[: int(index)] if isinstance(value, LowRank)
+                )
+                b = torch.nn.functional.pad(b, (0, 0, start, entry.shape[0] - start - b.shape[0]))
+        return a, b
+
+    def write_fixed(self, reader: NativeReader) -> None:
+        """Stream each persistent A/B pair into its already bound final destination."""
+        if not self.fixed_writes:
+            return
+        from vllm_omni.diffusion.weight_management.loader.adapters.types import TensorRef
+
+        for layer, piece, (term, entry), index in self.fixed_writes:
+            device = piece.a.device
+            if piece.a.is_meta:
+                a = torch.empty(term.a.header.shape, dtype=term.a.header.dtype, device=device)
+                b = torch.empty(term.b.header.shape, dtype=term.b.header.dtype, device=device)
+                scale = torch.empty((), dtype=piece.scale.dtype, device=device)
+            else:
+                a = reader.read_adapter(term.a, device)
+                b = reader.read_adapter(term.b, device)
+                if isinstance(term.scale, TensorRef):
+                    scale = reader.read_adapter(term.scale, device).reshape(())
+                    if term.layout == "plain":
+                        scale /= a.shape[0]
+                else:
+                    scale = torch.tensor(term.scale, dtype=piece.scale.dtype, device=device)
+            a, b = self._factor_layout(term, entry, a, b)
+            a, b, _ = layer.slice_factors(a, b, index)
+            piece.a.copy_(a)
+            piece.b.copy_(b)
+            piece.scale.copy_(scale)
+
+    @property
+    def wrapper_depths(self) -> Mapping[str, int]:
+        """Count only Loader-created wrappers, preserving genuine base_layer children."""
+        return {
+            path: 2 if isinstance(wrapper, FixedOverlayLinear) and wrapper.dynamic_lora_layer is not None else 1
+            for path, wrapper in self._all_wrappers.items()
+        }
+
+    @property
+    def wrapper_paths(self) -> tuple[str, ...]:
+        """Return all recorded wrapper aliases for exact name normalization."""
+        return tuple(self._all_wrappers)
+
+    @property
+    def wrapped_layers(self) -> tuple[str, ...]:
+        """Return pre-wrapping canonical paths in structure discovery order."""
+        return tuple(self.wrappers)
+
+    def expose_bases(self) -> None:
+        """Temporarily expose the same original layers to native model writers."""
+        if self._exposed:
+            return
+        for path, wrapper in self._all_wrappers.items():
+            base = wrapper.base_layer
+            if isinstance(wrapper, FixedOverlayLinear):
+                if isinstance(base, BaseLayerWithLoRA):
+                    base = base.base_layer
+                base.add_module("fixed_overlays", wrapper.fixed_overlays)
+            replace_submodule(self.pipeline, path, base)
+        self._exposed = True
+
+    def restore_wrappers(self) -> None:
+        """Restore final structure before eval and runtime hooks observe the model."""
+        if not self._exposed:
+            return
+        for path, wrapper in self._all_wrappers.items():
+            if isinstance(wrapper, FixedOverlayLinear):
+                base = wrapper.base_layer
+                if isinstance(base, BaseLayerWithLoRA):
+                    base = base.base_layer
+                base._modules.pop("fixed_overlays", None)
+            replace_submodule(self.pipeline, path, wrapper)
+        self._exposed = False
+
+
+class _FixedPiece(nn.Module):
+    """One persistent pair and its local output slice, owned by base content."""
+
+    def __init__(self, name: str, a: torch.Tensor, b: torch.Tensor, offset: int) -> None:
+        """Declare only final meta factor layouts; Loader later writes their bytes."""
+        super().__init__()
+        self.name = name
+        self.enabled = False
+        self.offset = offset
+        self.a = nn.Parameter(torch.empty_like(a, device="meta"), requires_grad=False)
+        self.b = nn.Parameter(torch.empty_like(b, device="meta"), requires_grad=False)
+        self.scale = nn.Parameter(torch.empty((), dtype=a.dtype, device="meta"), requires_grad=False)
+
+    def apply(self, x: torch.Tensor, output: torch.Tensor) -> None:
+        """Accumulate this enabled adapter into its rank-local output segment."""
+        if self.enabled:
+            end = self.offset + self.b.shape[0]
+            delta = ((x.to(self.a.dtype) @ self.a.T) @ self.b.T).to(output.dtype)
+            output[..., self.offset : end] += delta * self.scale
+
+
+class FixedOverlayLinear(nn.Module):
+    """Fixed A/B content on nn.Linear or the existing vLLM TP forward path."""
+
+    def __init__(self, base_layer: nn.Module, rank: int, dtype: torch.dtype, packed: list[str]) -> None:
+        """Retain the original base object and reuse its supported TP wrapper."""
+        super().__init__()
+        self.base_layer = base_layer
+        self.fixed_overlays = nn.ModuleList()
+        original = base_layer.base_layer if isinstance(base_layer, BaseLayerWithLoRA) else base_layer
+        if isinstance(original, nn.Linear):
+            kernel = None
+        else:
+            config = LoRAManager._lora_config(
+                LoRAManager._get_smallest_valid_max_rank(rank), max_loras=1, lora_dtype=dtype
+            )
+            kernel = from_layer_diffusion(original, 1, config, packed, model_config=None)
+            if kernel is original or not isinstance(kernel, BaseLayerWithLoRA):
+                raise ConstructionError("fixed overlay requires a supported LinearBase or nn.Linear target")
+            kernel.apply = self._apply
+        object.__setattr__(self, "_kernel", kernel)
+
+    @property
+    def dynamic_lora_layer(self) -> nn.Module | None:
+        """Return the prewrapped dynamic producer, when the target has both kinds."""
+        return self.base_layer if isinstance(self.base_layer, BaseLayerWithLoRA) else None
+
+    def add_piece(self, name: str, a: torch.Tensor, b: torch.Tensor, index: int) -> _FixedPiece:
+        """Use existing TP factor slicing and register persistent final meta factors."""
+        local_a, local_b, offset = self.slice_factors(a, b, index)
+        piece = _FixedPiece(name, local_a, local_b, offset)
+        self.fixed_overlays.append(piece)
+        return piece
+
+    def slice_factors(self, a: torch.Tensor, b: torch.Tensor, index: int) -> tuple[torch.Tensor, torch.Tensor, int]:
+        """Apply exactly the TP slices used by the existing dynamic linear wrapper."""
+        kernel = self._kernel
+        base = self.base_layer.base_layer if isinstance(self.base_layer, BaseLayerWithLoRA) else self.base_layer
+        input_size = base.in_features if isinstance(base, nn.Linear) else base.input_size
+        if isinstance(base, nn.Linear):
+            output_size = base.out_features
+        elif hasattr(base, "total_num_heads"):
+            output_size = (
+                base.total_num_heads * base.head_size,
+                base.total_num_kv_heads * base.head_size,
+                base.total_num_kv_heads * base.v_head_size,
+            )[index]
+        else:
+            output_size = base.output_sizes[index] if hasattr(base, "output_sizes") else base.output_size
+        if a.ndim != 2 or b.ndim != 2 or a.shape[1] != input_size or b.shape != (output_size, a.shape[0]):
+            raise ConstructionError(f"fixed overlay requires A[rank, {input_size}] and B[{output_size}, rank]")
+        if kernel is None:
+            local_a, local_b, offset = a, b, 0
+        elif kernel.n_slices == 1:
+            local_a = kernel.slice_lora_a(a) if kernel.tp_size > 1 else a
+            local_b = kernel.slice_lora_b(b) if kernel.tp_size > 1 else b
+            offset = 0
+        else:
+            factors_a = [None] * kernel.n_slices
+            factors_b = [None] * kernel.n_slices
+            factors_a[index], factors_b[index] = a, b
+            local_a = kernel.slice_lora_a(factors_a)[index]
+            local_b = kernel.slice_lora_b(factors_b)[index]
+            offset = sum(kernel.output_slices[:index])
+        assert local_a is not None and local_b is not None
+        return local_a, local_b, offset
+
+    def set_enabled(self, name: str, enabled: bool) -> None:
+        """Enable or disable every piece of a named fixed adapter without writes."""
+        pieces = [piece for piece in self.fixed_overlays if piece.name == name]
+        if not pieces:
+            raise KeyError(name)
+        if type(enabled) is not bool:
+            raise TypeError("fixed overlay enablement must be bool")
+        for piece in pieces:
+            piece.enabled = enabled
+
+    def _apply(self, x: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
+        """Add fixed deltas before the base wrapper's TP gather or reduction."""
+        if isinstance(self.base_layer, BaseLayerWithLoRA):
+            output = self.base_layer.apply(x, bias)
+        else:
+            output = self.base_layer.quant_method.apply(self.base_layer, x, bias)
+        for piece in self.fixed_overlays:
+            piece.apply(x, output)
+        return output
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]:
+        """Preserve the target's forward result and TP communication semantics."""
+        if self._kernel is not None:
+            return self._kernel(x)
+        output = self.base_layer(x)
+        for piece in self.fixed_overlays:
+            piece.apply(x, output)
+        return output
+
+    def __getattr__(self, name: str) -> Any:
+        """Forward base attributes, including dynamic slot binding, through this wrapper."""
+        try:
+            return super().__getattr__(name)
+        except AttributeError:
+            return getattr(super().__getattr__("base_layer"), name)

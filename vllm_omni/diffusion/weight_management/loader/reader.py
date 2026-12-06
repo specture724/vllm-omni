@@ -702,7 +702,7 @@ class NativeReader:
                 prefix = binding + "." if binding else ""
                 for tensor_entry in manifest.entries:
                     if sources_by_name.get(tensor_entry.name) == f"declared:{binding}":
-                        if tensor_entry.kind == "quant_output":
+                        if tensor_entry.kind in ("quant_output", "fixed_overlay"):
                             continue
                         relative = tensor_entry.name[len(prefix) :]
                         if table is not None and any(

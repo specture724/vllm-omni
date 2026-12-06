@@ -134,7 +134,24 @@ The generic memory-format rules select by module type/path, configuration and
 execution platform, and preserve their strides through allocation and writing.
 Wan-specific rule tables and fast-path layout/restoration changes remain part
 of the excluded Wan model migration. This scope migrates only native H3 video;
-its optional cache and dynamic-LoRA guards remain until those producers exist.
+its optional cache guards remain until those producers exist.
+Dynamic LoRA now has a structure producer in `loader/overlay.py`. It wraps all
+supported selected linears on meta, records canonical names, and declares slots
+outside the base manifest. Offloader commit binds the permanent slot tensors
+through the catalog's weak pipeline lookup. The shared manager uses those
+wrappers and tensors without rank growth or placement decisions. Adapter cache
+entries stay on CPU, and each activation or upload reset advances catalog weight
+generation once. Oversized or unwrapped adapters fail before slot writes.
+
+Fixed overlays use the same linear TP slicing and forward paths. Their A/B
+parameters and intrinsic scales enter the ordinary manifest, write coverage, content identity and
+target Units. `set_enabled(name, bool)` controls their output. The registry
+provides `ltx_phase` and `longcat_dmd` converters; the LTX and LongCat model
+callsites remain on their legacy paths. Loader temporarily exposes the same
+original base objects for native writes and restores wrappers before eval.
+`loader/test_overlay.py` covers construction, canonical source bindings, actual
+factor bytes and outputs, aliases, fixed enablement, and dynamic tensor/address
+stability. Public rank-option admission remains owned by the configuration task.
 `loader/test_query_api.py` covers the query contracts and both consumer modes.
 
 ## Structure construction boundary

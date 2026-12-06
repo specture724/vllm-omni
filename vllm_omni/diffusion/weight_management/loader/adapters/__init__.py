@@ -32,9 +32,10 @@ logger = init_logger(__name__)
 def formats() -> tuple[AdapterFormat, ...]:
     """Claim native release identities before broader factor signatures."""
     from vllm_omni.diffusion.weight_management.loader.adapters.fasth3 import FastH3Format
+    from vllm_omni.diffusion.weight_management.loader.adapters.fixed import LongcatDmdFormat, LtxPhaseFormat
     from vllm_omni.diffusion.weight_management.loader.adapters.vdn import VDNFormat
 
-    return VDNFormat(), FastH3Format(), KohyaFormat(), DiffusersFormat()
+    return VDNFormat(), FastH3Format(), LtxPhaseFormat(), LongcatDmdFormat(), KohyaFormat(), DiffusersFormat()
 
 
 def prepare_adapters(ctx: StartupContext, model: nn.Module, catalog: ComponentCatalog) -> PreparedAdapters:
@@ -53,6 +54,8 @@ def prepare_adapters(ctx: StartupContext, model: nn.Module, catalog: ComponentCa
     manifests: list[AdapterManifest] = []
     requests: list[tuple[AdapterLocation, CatalogEntry | None, tuple[str, ...], str | None, bool]] = []
     paths = getattr(ctx.od_config, "lora_path", None)
+    if catalog.dynamic_lora is not None and catalog.dynamic_lora.startup_adapter is not None:
+        paths = None
     if paths:
         paths = [paths] if isinstance(paths, str) else list(paths)
         scales = getattr(ctx.od_config, "lora_scale", 1.0)
@@ -89,6 +92,8 @@ def prepare_adapters(ctx: StartupContext, model: nn.Module, catalog: ComponentCa
         )
         if converter is None:
             raise PreflightError("no adapter format claims this source", where=location.location)
+        if not converter.fusable:
+            raise PreflightError("adapter format requires a fixed overlay declaration", where=location.location)
         if not distill and converter.name not in ("fasth3", "vdn"):
             raise PreflightError("ordinary PEFT requires the dynamic adapter producer", where=location.location)
         manifest = converter.manifest(location, catalog)

@@ -88,6 +88,7 @@ from vllm_omni.diffusion.sched.interface import (
     validate_new_request_data_identity,
 )
 from vllm_omni.diffusion.vllm_config import create_diffusion_vllm_config, resolve_diffusion_moe_lora_token_capacity
+from vllm_omni.diffusion.weight_management.components import catalog, is_unified_stack
 from vllm_omni.diffusion.weight_management.startup import (
     clear_process_weight_stack,
     fail_weight_runtime,
@@ -1047,27 +1048,37 @@ class DiffusionWorker:
         pipeline = self.model_runner.pipeline
         if pipeline is None:
             return
+        overlay_catalog = catalog(pipeline) if is_unified_stack() else None
         if self.lora_manager is not None:
             if self.lora_manager.pipeline is pipeline:
                 return
             self.lora_manager.close()
             self.lora_manager = None
+        if overlay_catalog is not None and overlay_catalog.dynamic_lora is None:
+            return
 
         # A release whose weights cannot be expressed as switchable LoRA layers
         # is fused into the checkpoint while the pipeline loads. There is then
         # no adapter left to register, and handing the same path to the manager
         # would only fail on a format it does not accept.
-        if getattr(pipeline, "lora_is_fused", False):
+        if overlay_catalog is None and getattr(pipeline, "lora_is_fused", False):
             logger.info("LoRA was fused into the checkpoint at load time; skipping the dynamic LoRA manager.")
             return
 
         lora_path = self.od_config.lora_path
+        if overlay_catalog is not None:
+            assert overlay_catalog.dynamic_lora is not None
+            lora_path = overlay_catalog.dynamic_lora.startup_adapter
         if isinstance(lora_path, list) and len(lora_path) == 1:
             lora_path = lora_path[0]
 
         lora_backend = self.od_config.lora_backend
-        if lora_backend == LoRABackend.PEFT or getattr(pipeline, "diffusion_lora_fixed_adapter", False) is True:
-            lora_scale = self.od_config.lora_scale
+        if (
+            overlay_catalog is not None
+            or lora_backend == LoRABackend.PEFT
+            or getattr(pipeline, "diffusion_lora_fixed_adapter", False) is True
+        ):
+            lora_scale = 1.0 if overlay_catalog is not None and lora_path is None else self.od_config.lora_scale
             if isinstance(lora_scale, list) and len(lora_scale) == 1:
                 lora_scale = lora_scale[0]
             if isinstance(lora_path, list) or isinstance(lora_scale, list):
@@ -1091,6 +1102,7 @@ class DiffusionWorker:
                 lora_scale=lora_scale,
                 max_num_batched_tokens=max_num_batched_tokens,
                 lora_application=self.od_config.lora_application,
+                catalog=overlay_catalog,
             )
         elif lora_backend == LoRABackend.DISTILL:
             if is_unified(self.od_config):
@@ -1355,6 +1367,7 @@ class DiffusionWorker:
         else:
             request = req
 
+        self._require_dynamic_lora(request.sampling_params.lora_request)
         if self.lora_manager is not None:
             try:
                 self.lora_manager.set_request_adapters(
@@ -1389,6 +1402,8 @@ class DiffusionWorker:
         """Batch forward: LoRA activate once, delegate to model runner."""
         assert self.model_runner is not None, "Model runner not initialized"
         # LoRA: same adapter/scale within batch guaranteed by RequestBatchSamplingParamsKey.
+        for new_req in scheduler_output.scheduled_new_reqs:
+            self._require_dynamic_lora(new_req.req.sampling_params.lora_request)
         if self.lora_manager is not None and scheduler_output.scheduled_new_reqs:
             sp = scheduler_output.scheduled_new_reqs[0].req.sampling_params
             try:
@@ -1468,6 +1483,8 @@ class DiffusionWorker:
             )
 
         if self.lora_manager is None:
+            for request_id in scheduler_output.scheduled_request_ids:
+                self._require_dynamic_lora(self._step_lora_state.get(request_id, (None, 1.0))[0])
             return
 
         lora_request: LoRARequest | list[LoRARequest] | None = None
@@ -1493,9 +1510,17 @@ class DiffusionWorker:
     def add_lora(self, lora_request: LoRARequest) -> bool:
         # NOTE (Alex): We have not implemented the API routing
         # for the frontend server yet.
+        self._require_dynamic_lora(lora_request)
         if self.lora_manager is None:
             return False
         return self.lora_manager.add_adapter(lora_request)
+
+    def _require_dynamic_lora(self, request: LoRARequest | list[LoRARequest] | None) -> None:
+        """Reject unified adapter requests when no startup slots were enabled."""
+        if request is not None and self.lora_manager is None and is_unified_stack():
+            raise ValueError(
+                "Enable dynamic LoRA with --max-lora-rank at startup before adding or requesting adapters."
+            )
 
     def submit_interaction(
         self,

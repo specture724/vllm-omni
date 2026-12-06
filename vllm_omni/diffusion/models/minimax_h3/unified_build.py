@@ -58,7 +58,7 @@ def validate_native_profile(config: OmniDiffusionConfig, *, decoder: bool = Fals
         if not isinstance(quant_config, (OnlineQuantizationConfig, ComponentQuantizationConfig)):
             unsupported.append("quantization_config (requires registered online output layouts)")
     lora_path = getattr(config, "lora_path", None)
-    if lora_path:
+    if lora_path and (decoder or getattr(config, "lora_backend", "peft") != "peft"):
         from .fasth3 import (
             _is_fasth3_release,
             _resolve_adapter_file,
@@ -83,7 +83,7 @@ def validate_native_profile(config: OmniDiffusionConfig, *, decoder: bool = Fals
             unsupported.append(
                 "lora_path (requires a released FastH3 or VDN fusion-only artifact on the generation pipeline)"
             )
-    for key in ("max_lora_rank", "controlnet_model_path", "kv_offload_config"):
+    for key in ("controlnet_model_path", "kv_offload_config"):
         if getattr(config, key, None):
             unsupported.append(key)
     if not config.enforce_eager:
