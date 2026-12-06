@@ -9,6 +9,8 @@ import json
 import statistics
 from pathlib import Path
 
+from .observer import validate_quant_work
+
 
 def spread(values: list[float]) -> dict | None:
     """Report variation without inventing an acceptance threshold."""
@@ -87,12 +89,13 @@ def summarize(root: Path) -> dict:
                     assert load["unit"] == check["unit"] and load["bytes"] == check["validated_bytes"]
                     assert check["validation"] == "full_dense_payload_bytes"
                 service = next(item for item in events if item["event"] == "in_service")
-                assert service["work"]["reader_calls"] > 0
+                assert service["quant_work_proof"]["status"] == "complete"
                 ranks.append(
                     dict(
                         rank=loads[0]["rank"],
                         bytes=sum(item["bytes"] for item in loads),
                         work=service["work"],
+                        quant_work_proof=service["quant_work_proof"],
                         backend=service["backend"],
                         resources=service["resources"],
                         cuda_peak_allocated=service["cuda_peak_allocated"],
@@ -104,7 +107,9 @@ def summarize(root: Path) -> dict:
                     )
                 )
             assert len(ranks) == value["configuration"]["producers"]
-            assert sum(item["work"]["real_quant_layers"] for item in ranks) > 0
+            validate_quant_work(
+                [dict(layer, rank=item["rank"]) for item in ranks for layer in item["quant_work_proof"]["layers"]]
+            )
             row["ranks"] = ranks
         trials.append(row)
     pairs = []

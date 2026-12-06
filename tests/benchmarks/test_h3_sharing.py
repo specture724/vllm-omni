@@ -417,7 +417,22 @@ def summary_trial(root, index, side, *, full=True, request=True):
     events = [
         dict(
             event="in_service",
-            work=dict(reader_calls=1, real_quant_layers=1, dummy_quant_layers=0),
+            work=dict(reader_calls=1, quant_kernel_elements=1),
+            quant_work_proof=dict(
+                status="complete",
+                layers=[
+                    dict(
+                        layer="fixture",
+                        mode="complete",
+                        complete=True,
+                        logical_weight_elements=1,
+                        quant_kernel_elements=1,
+                        quant_kernel_calls=1,
+                        native_tp_collective=False,
+                        native_tp_group_ranks=None,
+                    )
+                ],
+            ),
             backend={"storage_class": "PrivateHostStorage"},
             resources={},
             cuda_peak_allocated=1,
@@ -456,7 +471,7 @@ def test_summary_requires_five_matching_pairs_and_rejects_output_change(tmp_path
     result = summary.summarize(tmp_path)
     assert result["verdict"] == "ready_for_interpretation" and len(result["pairs"]) == 5
     assert result["distributions"]["pure_load_seconds"]["shared"]["median"] == 1
-    assert result["trials"][0]["ranks"][0]["work"]["dummy_quant_layers"] == 0
+    assert result["trials"][0]["ranks"][0]["work"]["quant_kernel_elements"] == 1
     path = tmp_path / "trial-09-shared/result.json"
     value = json.loads(path.read_text())
     value["outputs"]["video"]["sha256"] = "corruption"
@@ -583,3 +598,135 @@ def test_added_frozen_source_file_is_rejected(tmp_path):
     (Path(proof["source"]) / "injected.py").write_text("injected = True")
     with pytest.raises(AssertionError, match="unexpected frozen source"):
         host_tools.verify_source(proof)
+
+
+@pytest.mark.parametrize("mode,elements", [("owned", 5), ("owned", 0), ("complete", 8), ("dummy", 8)])
+@pytest.mark.parametrize("tp_collective", [False, True])
+def test_quant_work_counts_actual_inputs_and_empty_owners(monkeypatch, mode, elements, tp_collective):
+    """Logical metadata never substitutes for compact allocation or native kernel work."""
+    from vllm import _custom_ops as ops
+
+    from vllm_omni.diffusion.weight_management.loader import quant
+    from vllm_omni.diffusion.weight_management.loader.reader import NativeReader
+    from vllm_omni.diffusion.weight_management.loader.writer import NativeWriter
+
+    events = []
+    weight_sources, bias_sources = [object()], [object()]
+    layer = SimpleNamespace(
+        path="part.linear",
+        parameters={"weight": torch.empty(8, dtype=torch.bfloat16, device="meta")},
+        spec=SimpleNamespace(tp_collective=tp_collective),
+        name=lambda name: "part.linear." + name,
+    )
+    writer = SimpleNamespace(
+        _partial_quant=lambda layer: mode == "owned",
+        _quant_producer=lambda layer: mode != "dummy",
+        _partitions={"part.linear.weight": SimpleNamespace(group=object())},
+        _preweights={
+            layer.path: {
+                "weight": SimpleNamespace(sources=weight_sources),
+                "bias": SimpleNamespace(sources=bias_sources),
+            }
+        },
+    )
+
+    def start(writer, layer):
+        if mode == "complete":
+            layer.parameters["weight"] = torch.arange(8, dtype=torch.bfloat16)
+
+    def materialize(writes):
+        return torch.arange(elements if writes is weight_sources else 3, dtype=torch.bfloat16)
+
+    def finish(writer, layer):
+        values = quant.materialize_quant_input(weight_sources) if mode == "owned" else torch.zeros(8)
+        if values.numel():
+            ops.scaled_fp8_quant(values)
+        if mode == "owned":
+            quant.materialize_quant_input(bias_sources)
+
+    def write(writer):
+        NativeWriter._start_quant_layer(writer, layer)
+        NativeReader._read(None, SimpleNamespace(path="fixture"), SimpleNamespace(key="weight"), None)
+        NativeWriter._finish_quant_layer(writer, layer)
+
+    monkeypatch.setattr(NativeWriter, "_start_quant_layer", start)
+    monkeypatch.setattr(NativeWriter, "_finish_quant_layer", finish)
+    monkeypatch.setattr(NativeWriter, "write", write)
+    monkeypatch.setattr(NativeReader, "_read", lambda *args: torch.ones(3, dtype=torch.float32))
+    monkeypatch.setattr(quant, "materialize_quant_input", materialize, raising=False)
+    monkeypatch.setattr(ops, "scaled_fp8_quant", lambda value: value.to(torch.int8))
+    monkeypatch.setattr(torch.distributed, "get_process_group_ranks", lambda group: [0, 1])
+    monkeypatch.setattr("vllm.distributed.get_tp_group", lambda: SimpleNamespace(ranks=[4, 5]))
+    work, verify = observer.observe_quant_work(lambda event, **fields: events.append(dict(event=event, **fields)))
+    NativeWriter.write(writer)
+    proof = verify()
+    (row,) = proof["layers"]
+    assert row["mode"] == mode and row["quant_kernel_elements"] == elements
+    assert row["quant_kernel_calls"] == int(elements > 0)
+    assert row["start_preweight_allocated_bytes"] == (16 if mode == "complete" else 0)
+    assert row["compact_materialized_bytes"] == ((elements + 3) * 2 if mode == "owned" else 0)
+    assert row["shard_group_ranks"] == ([0, 1] if mode == "owned" else None)
+    assert row["native_tp_group_ranks"] == ([4, 5] if tp_collective else None)
+    assert work["reader_returned_bytes"] == 12 and work["quant_kernel_elements"] == elements
+    assert [row["event"] for row in events].count("quant_work_finish") == 1
+    assert [row["event"] for row in events].count("quant_work_proof") == 1
+    assert NativeWriter.write is write and NativeWriter._finish_quant_layer is finish
+    monkeypatch.setattr(ops, "scaled_fp8_quant", lambda value: value)
+    with pytest.raises(AssertionError):
+        verify()
+
+
+def test_quant_work_rejects_absent_kernel_and_unfinished_layers(monkeypatch):
+    """A present callback with no native work cannot certify a successful load."""
+    from vllm import _custom_ops as ops
+
+    from vllm_omni.diffusion.weight_management.loader.reader import NativeReader
+    from vllm_omni.diffusion.weight_management.loader.writer import NativeWriter
+
+    monkeypatch.setattr(NativeWriter, "_start_quant_layer", lambda *args: None)
+    monkeypatch.setattr(NativeWriter, "_finish_quant_layer", lambda *args: None)
+    monkeypatch.setattr(NativeWriter, "write", NativeWriter.write)
+    monkeypatch.setattr(NativeReader, "_read", lambda *args: torch.ones(1))
+    monkeypatch.setattr(ops, "scaled_fp8_quant", lambda value: value)
+    layer = SimpleNamespace(
+        path="missing", parameters={"weight": torch.empty(8, device="meta")}, spec=SimpleNamespace(tp_collective=False)
+    )
+    writer = SimpleNamespace(_quant_producer=lambda layer: True, _preweights={"missing": {}})
+    _, verify = observer.observe_quant_work(lambda *args, **kwargs: None)
+    with pytest.raises(AssertionError, match="incomplete quant instrumentation"):
+        verify()
+    NativeWriter._start_quant_layer(writer, layer)
+    with pytest.raises(AssertionError, match="incomplete quant instrumentation"):
+        verify()
+    with pytest.raises(AssertionError, match="missing/mismatched native quant work"):
+        NativeWriter._finish_quant_layer(writer, layer)
+
+
+def test_quant_work_group_proof_requires_empty_members_and_unique_payload():
+    row = dict(
+        layer="linear",
+        mode="owned",
+        complete=True,
+        native_tp_collective=False,
+        native_tp_group_ranks=None,
+        shard_group_ranks=[0, 1],
+        logical_weight_elements=8,
+        compact_weight_calls=1,
+        start_preweight_allocated_bytes=0,
+    )
+    full = dict(row, rank=0, compact_weight_elements=8, quant_kernel_elements=8, quant_kernel_calls=1)
+    empty = dict(row, rank=1, compact_weight_elements=0, quant_kernel_elements=0, quant_kernel_calls=0)
+    observer.validate_quant_work([full, empty])
+    for rows in ([full], [full, dict(full, rank=1)], [full, dict(empty, compact_weight_calls=0)]):
+        with pytest.raises(AssertionError):
+            observer.validate_quant_work(rows)
+
+
+def test_summary_rejects_missing_quant_work_proof(tmp_path):
+    directory = summary_trial(tmp_path, 0, "private")
+    path = directory / "rank-0.jsonl"
+    events = [json.loads(line) for line in path.read_text().splitlines()]
+    del events[0]["quant_work_proof"]
+    path.write_text("\n".join(map(json.dumps, events)))
+    with pytest.raises(KeyError, match="quant_work_proof"):
+        summary.summarize(tmp_path)

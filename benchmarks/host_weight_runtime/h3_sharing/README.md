@@ -185,3 +185,15 @@ independent copies of shared RSS. CPU affinity, strict memory policy, GPU
 UUID/PCI locality and actual `numa_maps` are retained with raw trials. Profile a
 material regression and name the measured limiter before changing production
 code or accepting a speed claim. No numerical acceptance threshold is invented.
+
+## Quantization work counters
+
+Startup records actual Reader returned bytes, concrete preweight bytes after
+allocation, compact materialization output bytes, and native FP8 kernel input
+elements and bytes. Complete, owned, and dummy paths have separate labels.
+Empty and scalar-only shard owners still produce a completed layer record with
+zero weight kernel inputs. Shard-group membership and native TP statistic-group
+membership are recorded separately. Missing hooks, unfinished layers, or a
+kernel input count that differs from the observed producer fail the trial.
+These counters describe work. They do not measure physical RAM, raw checkpoint
+I/O, or quantization latency.

@@ -243,3 +243,202 @@ def gpu_locality(visible: str) -> list[dict]:
         result.append(dict(index=int(index), uuid=uuid, pci_bus_id=bus, numa_node=node))
     assert len({item["uuid"] for item in result}) == len(result)
     return result
+
+
+def observe_quant_work(emit):
+    """Count returned sources, concrete preweights and actual native kernel inputs."""
+    from contextvars import ContextVar
+
+    import torch.distributed as dist
+    from vllm import _custom_ops as ops
+
+    from vllm_omni.diffusion.weight_management.loader import quant
+    from vllm_omni.diffusion.weight_management.loader.reader import NativeReader
+    from vllm_omni.diffusion.weight_management.loader.writer import NativeWriter
+
+    active: ContextVar[tuple[dict, dict[int, str]] | None] = ContextVar("observed_quant_layer", default=None)
+    rows: dict[tuple[int, str], dict] = {}
+    work = dict(reader_calls=0, reader_returned_bytes=0, quant_kernel_elements=0)
+    start, finish, read = NativeWriter._start_quant_layer, NativeWriter._finish_quant_layer, NativeReader._read
+    write = NativeWriter.write
+    kernel = ops.scaled_fp8_quant
+    materialize = getattr(quant, "materialize_quant_input", None)
+    restored = False
+
+    def started(writer, layer, *args, **kwargs):
+        """Inspect concrete allocations after the real allocation boundary."""
+        partial = callable(getattr(writer, "_partial_quant", None)) and writer._partial_quant(layer)
+        mode = "owned" if partial else "complete" if writer._quant_producer(layer) else "dummy"
+        key = (id(writer), layer.path)
+        assert key not in rows, ("duplicate quant start", layer.path)
+        row: dict = dict(
+            layer=layer.path,
+            mode=mode,
+            logical_weight_elements=layer.parameters["weight"].numel(),
+            native_tp_collective=layer.spec.tp_collective,
+            shard_group_ranks=None,
+            native_tp_group_ranks=None,
+            start_preweight_allocated_bytes=0,
+            compact_weight_elements=0,
+            compact_weight_calls=0,
+            compact_materialized_bytes=0,
+            quant_kernel_calls=0,
+            quant_kernel_elements=0,
+            quant_kernel_input_bytes=0,
+            complete=False,
+        )
+        if partial:
+            assert callable(materialize), "owned quantization has no materialization observer seam"
+            partition = writer._partitions[layer.name("weight")]
+            row["shard_group_ranks"] = dist.get_process_group_ranks(partition.group)
+        if layer.spec.tp_collective:
+            from vllm.distributed import get_tp_group
+
+            row["native_tp_group_ranks"] = list(get_tp_group().ranks)
+        result = start(writer, layer, *args, **kwargs)
+        row["start_preweight_allocated_bytes"] = sum(
+            p.numel() * p.element_size() for p in layer.parameters.values() if not p.is_meta
+        )
+        if partial:
+            assert row["start_preweight_allocated_bytes"] == 0, "owned path allocated full preweights"
+        rows[key] = row
+        work[mode + "_quant_layers"] = work.get(mode + "_quant_layers", 0) + 1
+        emit("quant_work_start", **row)
+        return result
+
+    def finished(writer, layer, *args, **kwargs):
+        """Attribute materialization and kernels to the actual finishing layer."""
+        row = rows[(id(writer), layer.path)]
+        assert not row["complete"], ("duplicate quant finish", layer.path)
+        sources = {
+            id(binding.sources): name
+            for name, binding in writer._preweights[layer.path].items()
+            if getattr(binding, "sources", None) is not None
+        }
+        token = active.set((row, sources))
+        try:
+            result = finish(writer, layer, *args, **kwargs)
+        finally:
+            active.reset(token)
+        expected = row["compact_weight_elements"] if row["mode"] == "owned" else row["logical_weight_elements"]
+        if row["mode"] == "owned":
+            assert row["compact_weight_calls"] == 1, ("missing/duplicate compact weight producer", row)
+        assert row["quant_kernel_elements"] == expected, ("missing/mismatched native quant work", row)
+        assert row["quant_kernel_calls"] == int(expected > 0), ("missing/duplicate native quant kernel", row)
+        row["complete"] = True
+        emit("quant_work_finish", **row)
+        return result
+
+    def compact(writes, *args, **kwargs):
+        """Count allocations returned by the actual compact input producer."""
+        context = active.get()
+        assert context is not None, "compact materialization escaped quant observer"
+        row, sources = context
+        assert id(writes) in sources, "unattributed compact quant source"
+        assert callable(materialize), "compact materialization observer has no producer"
+        value = materialize(writes, *args, **kwargs)
+        assert not value.is_meta, "compact producer returned metadata"
+        row["compact_materialized_bytes"] += value.numel() * value.element_size()
+        if sources[id(writes)] == "weight":
+            row["compact_weight_calls"] += 1
+            row["compact_weight_elements"] += value.numel()
+        emit(
+            "quant_materialization",
+            layer=row["layer"],
+            input=sources[id(writes)],
+            elements=value.numel(),
+            bytes=value.numel() * value.element_size(),
+        )
+        return value
+
+    def quantized(value, *args, **kwargs):
+        """Count only weight inputs that reach the genuine native FP8 operator."""
+        context = active.get()
+        if context is not None:
+            row, _ = context
+            assert not value.is_meta, "native quant kernel received metadata"
+            row["quant_kernel_calls"] += 1
+            row["quant_kernel_elements"] += value.numel()
+            row["quant_kernel_input_bytes"] += value.numel() * value.element_size()
+            work["quant_kernel_elements"] += value.numel()
+        return kernel(value, *args, **kwargs)
+
+    def source(reader, file, header, plan):
+        """Returned bytes describe materialized values, independently of mmap capacity."""
+        value = read(reader, file, header, plan)
+        work["reader_calls"] += 1
+        work["reader_returned_bytes"] += value.numel() * value.element_size()
+        emit(
+            "source_read",
+            file=str(file.path),
+            key=header.key,
+            elements=value.numel(),
+            bytes=value.numel() * value.element_size(),
+            dtype=str(value.dtype),
+            shape=list(value.shape),
+        )
+        return value
+
+    def verify():
+        """Reject missing events or overwritten observer hooks before accepting a trial."""
+        assert NativeWriter._start_quant_layer is (start if restored else started)
+        assert NativeWriter._finish_quant_layer is (finish if restored else finished)
+        assert NativeWriter.write is (write if restored else written)
+        assert NativeReader._read is (read if restored else source)
+        assert ops.scaled_fp8_quant is (kernel if restored else quantized)
+        if callable(materialize):
+            assert getattr(quant, "materialize_quant_input") is (materialize if restored else compact)
+        assert rows and all(row["complete"] for row in rows.values()), "incomplete quant instrumentation"
+        restore()
+        return dict(status="complete", layers=list(rows.values()))
+
+    def restore():
+        """Remove startup instrumentation before compilation or the first request."""
+        nonlocal restored
+        setattr(NativeWriter, "_start_quant_layer", start)
+        setattr(NativeWriter, "_finish_quant_layer", finish)
+        setattr(NativeWriter, "write", write)
+        setattr(NativeReader, "_read", read)
+        setattr(ops, "scaled_fp8_quant", kernel)
+        if callable(materialize):
+            setattr(quant, "materialize_quant_input", materialize)
+        restored = True
+
+    def written(writer, *args, **kwargs):
+        """Require a complete proof even when the audit caller omits explicit verification."""
+        try:
+            result = write(writer, *args, **kwargs)
+            emit("quant_work_proof", **verify())
+            return result
+        finally:
+            restore()
+
+    setattr(NativeWriter, "_start_quant_layer", started)
+    setattr(NativeWriter, "_finish_quant_layer", finished)
+    setattr(NativeWriter, "write", written)
+    setattr(NativeReader, "_read", source)
+    setattr(ops, "scaled_fp8_quant", quantized)
+    if callable(materialize):
+        setattr(quant, "materialize_quant_input", compact)
+    return work, verify
+
+
+def validate_quant_work(rows: Sequence[dict]) -> None:
+    """Require all shard owners, including empty ones, and exactly one logical payload."""
+    assert rows and sum(row["quant_kernel_elements"] for row in rows) > 0, "missing native quant work"
+    groups: dict[tuple[str, tuple[int, ...]], list[dict]] = {}
+    for row in rows:
+        assert row["complete"] and row["mode"] in ("owned", "complete", "dummy")
+        expected = row["compact_weight_elements"] if row["mode"] == "owned" else row["logical_weight_elements"]
+        assert row["quant_kernel_elements"] == expected
+        assert row["quant_kernel_calls"] == int(expected > 0)
+        assert bool(row["native_tp_group_ranks"]) == row["native_tp_collective"]
+        if row["mode"] == "owned":
+            assert row["compact_weight_calls"] == 1 and row["start_preweight_allocated_bytes"] == 0
+            assert row["rank"] in row["shard_group_ranks"]
+            key = (row["layer"], tuple(row["shard_group_ranks"]))
+            groups.setdefault(key, []).append(row)
+    for (_, ranks), members in groups.items():
+        assert sorted(row["rank"] for row in members) == sorted(ranks), "missing empty/scalar-only shard participants"
+        assert len({row["logical_weight_elements"] for row in members}) == 1
+        assert sum(row["compact_weight_elements"] for row in members) == members[0]["logical_weight_elements"]

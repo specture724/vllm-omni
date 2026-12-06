@@ -431,8 +431,6 @@ def worker(rank: int, args: argparse.Namespace, conn: Connection) -> None:
         from vllm_omni.diffusion.weight_management.host.record import read_local_record
         from vllm_omni.diffusion.weight_management.host.storage import CompositeHostStorage
         from vllm_omni.diffusion.weight_management.host.sysapi import SysApi
-        from vllm_omni.diffusion.weight_management.loader.reader import NativeReader
-        from vllm_omni.diffusion.weight_management.loader.writer import NativeWriter
         from vllm_omni.diffusion.weight_management.offload.plan import Transport
         from vllm_omni.diffusion.weight_management.offload.transfer import UnitTransfer
         from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker
@@ -501,34 +499,7 @@ def worker(rank: int, args: argparse.Namespace, conn: Connection) -> None:
                 return result
 
             setattr(startup._Startup, name, phase)
-        work = {"real_quant_layers": 0, "dummy_quant_layers": 0, "reader_calls": 0, "reader_returned_bytes": 0}
-        original_quant = NativeWriter._start_quant_layer
-
-        def start_quant(writer, layer, *a, **kw):
-            """Separate real output owners from dummy meta quantization callbacks."""
-            meta = all(writer.bindings[layer.name(o.name)].tensor.is_meta for o in layer.spec.outputs)
-            work["dummy_quant_layers" if meta else "real_quant_layers"] += 1
-            return original_quant(writer, layer, *a, **kw)
-
-        setattr(NativeWriter, "_start_quant_layer", start_quant)
-        original_read = NativeReader._read
-
-        def read(reader, file, header, plan):
-            """Count actual materialized source bytes independently of notifications."""
-            value = original_read(reader, file, header, plan)
-            work["reader_calls"] += 1
-            work["reader_returned_bytes"] += value.numel() * value.element_size()
-            emit(
-                "source_read",
-                file=str(file.path),
-                key=header.key,
-                shape=list(value.shape),
-                dtype=str(value.dtype),
-                bytes=value.numel() * value.element_size(),
-            )
-            return value
-
-        setattr(NativeReader, "_read", read)
+        work, verify_quant_work = helpers.observe_quant_work(emit)
         original_event = admission.log_event
 
         def admitted(logger, event, **fields):
@@ -656,13 +627,15 @@ def worker(rank: int, args: argparse.Namespace, conn: Connection) -> None:
         assert type(handle.model) is MiniMaxH3Pipeline and handle.model.text_encoder.is_loaded
         runtime = handle.runtime
         assert runtime is not None and runtime._transfer is not None
-        assert work["reader_calls"] > 0 and sealed_write_proof is not None
+        quant_work_proof = verify_quant_work()
+        assert sealed_write_proof is not None
         transfer = runtime._transfer
         resources = dict(zip(("cpu_staging_bytes", "device_resources"), transfer.memory_resources()))
         emit(
             "in_service",
             memory=helpers.proc_memory(),
             work=work,
+            quant_work_proof=quant_work_proof,
             host_write_proof=sealed_write_proof,
             backend=backend,
             resources=resources,
@@ -674,6 +647,7 @@ def worker(rank: int, args: argparse.Namespace, conn: Connection) -> None:
             dict(
                 event="in_service",
                 work=work,
+                quant_work_proof=quant_work_proof,
                 host_write_proof=sealed_write_proof,
                 files=sealed_files,
                 backend=backend,
@@ -1070,7 +1044,14 @@ def main() -> None:
             end = time.monotonic_ns()
             if phase == "startup":
                 result["host_write_coverage"] = validate_host_write_proofs(messages, args.side)
-                assert sum(item["work"]["real_quant_layers"] for item in messages) > 0
+                assert all(item["quant_work_proof"]["status"] == "complete" for item in messages)
+                observer_helpers().validate_quant_work(
+                    [
+                        dict(row, rank=rank)
+                        for rank, item in enumerate(messages)
+                        for row in item["quant_work_proof"]["layers"]
+                    ]
+                )
                 result["physical_weight_inventory"] = physical_inventory(messages)
                 result["launch_to_ready"] = dict(start_ns=launch_ns, end_ns=end, seconds=(end - launch_ns) / 1e9)
                 step = result["slurm_step_launch_ns"]
