@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""L2 resident commit and sleep/wake with the worker's native CuMem pools."""
+"""Native CuMem resident commit, CUDA graph replay and sleep/wake."""
 
 import gc
 import weakref
@@ -25,11 +25,18 @@ from vllm_omni.platforms import current_omni_platform
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, *hardware_marks(res={"cuda": "L4"}, num_cards=1)]
 
 
+class ResidentComponent(nn.Module):
+    """Read both an owned weight and an owned nonpersistent buffer in capture."""
+
+    def forward(self, inputs):
+        return (inputs * self.weight).reshape(4, 4).sum(dim=1) + self.scratch
+
+
 def _exercise_native_resident(worker):
     pools = worker._build_unified_memory_pools()
     ctx = replace(make_startup_context(), device=worker.device, memory_pools=pools, od_config=worker.od_config)
     model = nn.Module()
-    model.component = nn.Module()
+    model.component = ResidentComponent()
     with pools.weights():
         model.component.weight = nn.Parameter(torch.arange(1, 17, device=worker.device, dtype=torch.float32))
     original = torch.arange(41, 45, device=worker.device, dtype=torch.float32)
@@ -50,6 +57,7 @@ def _exercise_native_resident(worker):
     manifest = manifest_for(model, catalog)
     storage.seal(manifest)
     runtime = transaction.commit(manifest)
+    graph = torch.cuda.CUDAGraph()
     try:
         assert torch.equal(model.component.weight.cpu(), torch.arange(1, 17, dtype=torch.float32))
         assert torch.equal(model.component.scratch.cpu(), torch.arange(41, 45, dtype=torch.float32))
@@ -72,6 +80,19 @@ def _exercise_native_resident(worker):
         assert model.component.to_empty(device=worker.device) is model.component
         with runtime.execution(), runtime.grad_mode():
             assert torch.is_inference_mode_enabled()
+        inputs = torch.arange(16, device=worker.device, dtype=torch.float32)
+        stream = current_omni_platform.Stream()
+        stream.wait_stream(current_omni_platform.current_stream())
+        with current_omni_platform.stream(stream), runtime.execution(), runtime.grad_mode():
+            for _ in range(3):
+                model.component(inputs)
+        current_omni_platform.current_stream().wait_stream(stream)
+        with runtime.execution(), runtime.grad_mode():
+            with torch.cuda.graph(graph, stream=stream):
+                captured = model.component(inputs)
+            graph.replay()
+        expected = (inputs.cpu() * snapshots[0][1]).reshape(4, 4).sum(dim=1) + snapshots[1][1]
+        assert torch.equal(captured.cpu(), expected)
         worker.model_runner = SimpleNamespace(pipeline=model, weight_stack=SimpleNamespace(runtime=runtime))
         assert worker.sleep(level=1) > 0
         with pytest.raises(RuntimeFault, match="asleep"):
@@ -80,9 +101,13 @@ def _exercise_native_resident(worker):
         worker.wake_up(tags=[CuMemTag.WEIGHTS.value])
         for tensor, (pointer, content) in zip(managed, snapshots):
             assert tensor.data_ptr() == pointer and torch.equal(tensor.cpu(), content)
-        with runtime.execution():
-            pass
+        inputs.add_(1)
+        with runtime.execution(), runtime.grad_mode():
+            graph.replay()
+        expected = (inputs.cpu() * snapshots[0][1]).reshape(4, 4).sum(dim=1) + snapshots[1][1]
+        assert torch.equal(captured.cpu(), expected)
     finally:
+        graph.reset()
         runtime.close()
         transaction.abort()
         worker.model_runner = None
