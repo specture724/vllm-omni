@@ -1080,6 +1080,12 @@ remainders, root-direct tensors and data stay permanent. Canonical ties merge
 Units; block/outside ties and movable cross-component aliases fail. Container
 modules never become Units, and wrapper subtrees remain atomic.
 
+Native H3 declares the `adaln` group on its transformer component. The group
+matches `blocks.*.adaln_proj.linear` and `final_layer.adaln_proj.linear`, the
+actual linear roots used by MiniMaxH3AdalnProj. A wrapper remains one atomic
+root. Selecting this group leaves token-refiner and other DiT remainder tensors
+resident. Legacy AdaLN construction and staging remain unchanged.
+
 The local role table supplies yielders and hook-only triggers. Only use Units
 without an evictor become permanent; streaming blocks keep their ring placement.
 Use demand is the largest single-DiT sum versus all encoder sums plus the largest

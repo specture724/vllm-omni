@@ -317,7 +317,15 @@ def declare_native_components(pipeline: nn.Module) -> None:
         return
     declarations = []
     if getattr(pipeline, "transformer", None) is not None:
-        declarations.append(ComponentDecl("transformer", "dit", "transformer", repeated_blocks=("blocks",)))
+        declarations.append(
+            ComponentDecl(
+                "transformer",
+                "dit",
+                "transformer",
+                repeated_blocks=("blocks",),
+                unit_groups={"adaln": ("blocks.*.adaln_proj.linear", "final_layer.adaln_proj.linear")},
+            )
+        )
     encoder = getattr(pipeline, "text_encoder", None)
     if encoder is not None:
         group = encoder.encoder_group
