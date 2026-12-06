@@ -3,7 +3,7 @@
 """Enumerate real registry construction results and serialize support evidence.
 
 Resources supply checkpoint-free StartupContexts. Missing resources and failed
-construction remain failed rows; the matrix neither migrates nor enables models.
+construction retain distinct rows; the matrix neither migrates nor enables models.
 """
 
 from __future__ import annotations
@@ -30,7 +30,7 @@ from vllm_omni.diffusion.weight_management.startup import process_weight_stack
 class ConstructionResult:
     """One registry name's construction, diagnostic locations, and catalog facts."""
 
-    status: Literal["success", "failed"]
+    status: Literal["success", "failed", "not_attempted"]
     failure: str | None = None
     error_type: str | None = None
     message: str | None = None
@@ -43,6 +43,9 @@ class ConstructionResult:
 
 def _portable(value: str, ctx: StartupContext) -> str:
     """Remove machine/resource roots from evidence while retaining source locations."""
+    from vllm import __file__ as vllm_source
+
+    value = value.replace(str(Path(vllm_source).resolve().parent) + "/", "vllm/")
     resource = getattr(ctx.od_config, "model", None)
     if isinstance(resource, str) and resource:
         value = value.replace(resource, "<resource>")
@@ -72,7 +75,7 @@ def construction_matrix(
         ctx = resources.get(name)
         if ctx is None:
             result[name] = ConstructionResult(
-                "failed", "missing_resource", message="no checkpoint-free resource config", locations=(name,)
+                "not_attempted", "missing_resource", message="no checkpoint-free resource config", locations=(name,)
             )
             continue
         loader = create_loader(ctx)

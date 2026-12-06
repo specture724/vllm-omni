@@ -971,10 +971,26 @@
     "construction_resource": {
       "constructor_options": {},
       "fixture_dir": null,
-      "metadata_file_count": 79,
-      "metadata_sha256": "755db22917711271065cc67d8f541a6e441cbc545650811aaa7be345801ad9da",
+      "metadata_file_count": 31,
+      "metadata_sha256": "e382071aa5ec34ec69da7b5c6d3d780afca4ca3fb106b75dd99b970ff1c120cc",
       "model_id": "MiniMaxAI/MiniMax-H3",
-      "native_config_sources": [],
+      "native_config_sources": [
+        {
+          "path": "tests/diffusion/models/minimax_h3/test_minimax_h3_unified.py",
+          "selection": "native_metadata_checkpoint",
+          "sha256": "1c791109066489327ff525b07d20bd6d52b5ee1f88b854c124ef62fc233de0f9"
+        },
+        {
+          "path": "vllm_omni/diffusion/models/minimax_h3/unified_build.py",
+          "selection": "native component declarations and profile guards",
+          "sha256": "d381a5079627debd11630db6333c25a5a973a56c6204fbe7a45b093678d905f2"
+        },
+        {
+          "path": "tests/diffusion/weight_management/policy/test_constructed_translation.py",
+          "selection": "native_pipeline_options",
+          "sha256": "e6d3cfa972e0ab95cf12d90cf74df1db870de41caccf17b77cda49aa7a54ca92"
+        }
+      ],
       "revisions": [
         "12253298adb81e36757eabebb81d2ba1c0cc70cc"
       ]
@@ -983,6 +999,28 @@
     "expected_weight_bearing": true,
     "missing_input": "Complete local config/tokenizer/processor bundle and revision pin; candidate helper functions are not evidence of complete pipeline construction.",
     "model_id": "MiniMaxAI/MiniMax-H3",
+    "profile_checks": {
+      "LiteVAE decoder": {
+        "message": "native H3 unified does not support: lightvae_decoder_path",
+        "status": "rejected"
+      },
+      "dense baseline": {
+        "message": null,
+        "status": "accepted"
+      },
+      "external AdaLN sidecar": {
+        "message": "native H3 unified does not support: minimax_h3_adaln_cache_path",
+        "status": "rejected"
+      },
+      "external cache backend": {
+        "message": "native H3 unified does not support: cache_backend",
+        "status": "rejected"
+      },
+      "generic postcommit compile": {
+        "message": null,
+        "status": "accepted"
+      }
+    },
     "resource_dir": null
   },
   "MiniMaxH3ImagePipeline": {
@@ -1025,10 +1063,26 @@
     "construction_resource": {
       "constructor_options": {},
       "fixture_dir": null,
-      "metadata_file_count": 79,
-      "metadata_sha256": "755db22917711271065cc67d8f541a6e441cbc545650811aaa7be345801ad9da",
+      "metadata_file_count": 31,
+      "metadata_sha256": "e382071aa5ec34ec69da7b5c6d3d780afca4ca3fb106b75dd99b970ff1c120cc",
       "model_id": "MiniMaxAI/MiniMax-H3",
-      "native_config_sources": [],
+      "native_config_sources": [
+        {
+          "path": "tests/diffusion/models/minimax_h3/test_minimax_h3_unified.py",
+          "selection": "native_metadata_checkpoint",
+          "sha256": "1c791109066489327ff525b07d20bd6d52b5ee1f88b854c124ef62fc233de0f9"
+        },
+        {
+          "path": "vllm_omni/diffusion/models/minimax_h3/unified_build.py",
+          "selection": "native component declarations and profile guards",
+          "sha256": "d381a5079627debd11630db6333c25a5a973a56c6204fbe7a45b093678d905f2"
+        },
+        {
+          "path": "tests/diffusion/weight_management/policy/test_constructed_translation.py",
+          "selection": "native_pipeline_options",
+          "sha256": "e6d3cfa972e0ab95cf12d90cf74df1db870de41caccf17b77cda49aa7a54ca92"
+        }
+      ],
       "revisions": [
         "12253298adb81e36757eabebb81d2ba1c0cc70cc"
       ]
@@ -1037,6 +1091,40 @@
     "expected_weight_bearing": true,
     "missing_input": "Complete local config/tokenizer/processor bundle and revision pin; candidate helper functions are not evidence of complete pipeline construction.",
     "model_id": "MiniMaxAI/MiniMax-H3",
+    "profile_checks": {
+      "LiteVAE decoder": {
+        "message": "native H3 unified does not support: lightvae_decoder_path",
+        "status": "rejected"
+      },
+      "Ref2VA task": {
+        "message": "native H3 unified does not support: task_type (select fl2va)",
+        "status": "rejected"
+      },
+      "dense baseline": {
+        "message": null,
+        "status": "accepted"
+      },
+      "external AdaLN sidecar": {
+        "message": "native H3 unified does not support: minimax_h3_adaln_cache_path",
+        "status": "rejected"
+      },
+      "external cache backend": {
+        "message": "native H3 unified does not support: cache_backend",
+        "status": "rejected"
+      },
+      "generic postcommit compile": {
+        "message": null,
+        "status": "accepted"
+      },
+      "in-memory AdaLN result cache": {
+        "message": null,
+        "status": "accepted"
+      },
+      "legacy AdaLN weight-offload setting": {
+        "message": "native H3 unified does not support: minimax_h3_adaln_offload",
+        "status": "rejected"
+      }
+    },
     "resource_dir": null
   },
   "Motubrain2Pipeline": {

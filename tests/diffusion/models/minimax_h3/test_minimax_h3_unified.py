@@ -495,9 +495,8 @@ def test_encoder_weight_structure_preserves_execution_ownership(
         clear_process_weight_stack(owner=owner)
 
 
-@pytest.fixture
-def native_checkpoint(tmp_path):
-    """Generate small native safetensors using the pinned checkpoint's real code.
+def _native_metadata_checkpoint(tmp_path):
+    """Copy and shrink the pinned native metadata without creating weight payloads.
 
     MINIMAX_H3_NATIVE_FIXTURE names a local metadata/source-only snapshot's root;
     no network, checkpoint payload or substitute model is used by this test.
@@ -533,6 +532,23 @@ def native_checkpoint(tmp_path):
             metadata["metadata"]["kwargs"]["encoder_rates"] = [2]
             (path / config["source_metadata_path"]).write_text(json.dumps(metadata))
         (path / "config.json").write_text(json.dumps(config))
+    return root
+
+
+@pytest.fixture
+def native_metadata_checkpoint(tmp_path):
+    return _native_metadata_checkpoint(tmp_path)
+
+
+@pytest.fixture
+def native_checkpoint(tmp_path):
+    """Generate tiny native weights from the reusable metadata-only bundle."""
+    root = _native_metadata_checkpoint(tmp_path)
+    for part in ("video_vae", "audio_vae"):
+        path = root / part
+        config = json.loads((path / "config.json").read_text())
+        if part == "video_vae":
+            source = json.loads((path / "source/config.json").read_text())
         wrapper = get_class_from_dynamic_module(config["auto_map"]["AutoModel"], str(path))
         namespace = importlib.import_module(wrapper.__module__)
         if part == "video_vae":

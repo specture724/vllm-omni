@@ -4,7 +4,9 @@
 
 Legacy remains the default. Opt-in unified weight management currently targets
 native MiniMax-H3 video; feature/model tables on this page describe their
-existing paths and do not establish unified combinations. See [migration and
+existing paths and do not establish unified combinations. The [structure support matrix](diffusion/weight_management_support_matrix.md)
+separates actual metadata construction attempts, missing resources and runtime
+validation limits. See [migration and
 limits](diffusion/weight_management_migration.md) and the [offload reference](diffusion/cpu_offload.md#unified-weight-management).
 
 For unified host Units, transfer uses registered host memory when supported

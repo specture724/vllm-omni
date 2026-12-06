@@ -780,7 +780,7 @@
     "error_type": "ConstructionError",
     "failure": "construction",
     "locations": [
-      "vllm_omni/platforms/interface.py:160/get_diffusion_attn_backend_cls"
+      "vllm_omni/platforms/interface.py:184/get_diffusion_attn_backend_cls"
     ],
     "message": "NotImplementedError: ",
     "missing_rules": [],
@@ -823,7 +823,7 @@
     "error_type": "ConstructionError",
     "failure": "construction",
     "locations": [
-      "vllm_omni/platforms/interface.py:160/get_diffusion_attn_backend_cls"
+      "vllm_omni/platforms/interface.py:184/get_diffusion_attn_backend_cls"
     ],
     "message": "NotImplementedError: ",
     "missing_rules": [],
@@ -841,7 +841,7 @@
     "message": "no checkpoint-free resource config",
     "missing_rules": [],
     "ownership_violations": [],
-    "status": "failed"
+    "status": "not_attempted"
   },
   "Cosmos3NanoSimBimanualPipeline": {
     "components": [],
@@ -854,7 +854,7 @@
     "message": "no checkpoint-free resource config",
     "missing_rules": [],
     "ownership_violations": [],
-    "status": "failed"
+    "status": "not_attempted"
   },
   "Cosmos3OmniDiffusersPipeline": {
     "components": [],
@@ -898,10 +898,12 @@
   "DiffusersAdapterPipeline": {
     "components": [],
     "dtype_violations": [],
-    "error_type": "StackUnavailableError",
-    "failure": "unavailable_stage",
-    "locations": [],
-    "message": "structure construction for load_format='diffusers' is unavailable",
+    "error_type": "ConstructionError",
+    "failure": "construction",
+    "locations": [
+      "vllm_omni/diffusion/models/diffusers_adapter/pipeline_diffusers_adapter.py:321/_raise_unsupported_features"
+    ],
+    "message": "NotImplementedError: Eager execution is not supported with the diffusers backend. Use a native pipeline for continuous batching mode.",
     "missing_rules": [],
     "ownership_violations": [],
     "status": "failed"
@@ -958,7 +960,7 @@
     "message": "no checkpoint-free resource config",
     "missing_rules": [],
     "ownership_violations": [],
-    "status": "failed"
+    "status": "not_attempted"
   },
   "Flux3Pipeline": {
     "components": [],
@@ -971,7 +973,7 @@
     "message": "no checkpoint-free resource config",
     "missing_rules": [],
     "ownership_violations": [],
-    "status": "failed"
+    "status": "not_attempted"
   },
   "FluxDMD2Pipeline": {
     "components": [],
@@ -984,7 +986,7 @@
     "message": "no checkpoint-free resource config",
     "missing_rules": [],
     "ownership_violations": [],
-    "status": "failed"
+    "status": "not_attempted"
   },
   "FluxKontextPipeline": {
     "components": [],
@@ -997,7 +999,7 @@
     "message": "no checkpoint-free resource config",
     "missing_rules": [],
     "ownership_violations": [],
-    "status": "failed"
+    "status": "not_attempted"
   },
   "FluxPipeline": {
     "components": [],
@@ -1010,7 +1012,7 @@
     "message": "no checkpoint-free resource config",
     "missing_rules": [],
     "ownership_violations": [],
-    "status": "failed"
+    "status": "not_attempted"
   },
   "GlmImagePipeline": {
     "components": [],
@@ -1070,7 +1072,7 @@
     "error_type": "ConstructionError",
     "failure": "construction",
     "locations": [
-      "vllm_omni/platforms/interface.py:160/get_diffusion_attn_backend_cls"
+      "vllm_omni/platforms/interface.py:184/get_diffusion_attn_backend_cls"
     ],
     "message": "NotImplementedError: ",
     "missing_rules": [],
@@ -1083,7 +1085,7 @@
     "error_type": "ConstructionError",
     "failure": "construction",
     "locations": [
-      ".audit/offloader/vllm-source/vllm/transformers_utils/config.py:478/parse"
+      "vllm/transformers_utils/config.py:478/parse"
     ],
     "message": "OSError: <resource> does not appear to have a file named configuration_hunyuan.py. Checkout 'https://huggingface.co/<resource>/tree/main' for available files.",
     "missing_rules": [],
@@ -1152,7 +1154,7 @@
     "error_type": "ConstructionError",
     "failure": "construction",
     "locations": [
-      "vllm_omni/diffusion/registry.py:706/initialize_model"
+      "vllm_omni/diffusion/registry.py:658/initialize_model"
     ],
     "message": "ValueError: Model class InternVLAA1Pipeline not found in diffusion model registry.",
     "missing_rules": [],
@@ -1170,7 +1172,7 @@
     "message": "no checkpoint-free resource config",
     "missing_rules": [],
     "ownership_violations": [],
-    "status": "failed"
+    "status": "not_attempted"
   },
   "Krea2Pipeline": {
     "components": [],
@@ -1183,7 +1185,7 @@
     "message": "no checkpoint-free resource config",
     "missing_rules": [],
     "ownership_violations": [],
-    "status": "failed"
+    "status": "not_attempted"
   },
   "LTX2DistilledOneStagePipeline": {
     "components": [],
@@ -1311,7 +1313,7 @@
     "error_type": "ConstructionError",
     "failure": "construction",
     "locations": [
-      "vllm_omni/platforms/interface.py:160/get_diffusion_attn_backend_cls"
+      "vllm_omni/platforms/interface.py:184/get_diffusion_attn_backend_cls"
     ],
     "message": "NotImplementedError: ",
     "missing_rules": [],
@@ -1337,11 +1339,11 @@
     "error_type": "ConstructionError",
     "failure": "missing_rule",
     "locations": [
-      "vllm_omni/diffusion/models/lingbot_world/pipeline.py:703/__init__"
+      "vllm_omni/diffusion/models/lingbot_world/pipeline.py:713/__init__"
     ],
-    "message": "missing checked-in rule table for transformers.UMT5EncoderModel",
+    "message": "missing checked-in rule table for vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan.DistributedAutoencoderKLWan",
     "missing_rules": [
-      "transformers.UMT5EncoderModel"
+      "vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan.DistributedAutoencoderKLWan"
     ],
     "ownership_violations": [],
     "status": "failed"
@@ -1462,7 +1464,7 @@
     "error_type": "ConstructionError",
     "failure": "construction",
     "locations": [
-      "vllm_omni/platforms/interface.py:160/get_diffusion_attn_backend_cls"
+      "vllm_omni/platforms/interface.py:184/get_diffusion_attn_backend_cls"
     ],
     "message": "NotImplementedError: ",
     "missing_rules": [],
@@ -1470,17 +1472,24 @@
     "status": "failed"
   },
   "MiniMaxH3DecoderPipeline": {
-    "components": [],
-    "dtype_violations": [],
-    "error_type": "ConstructionError",
-    "failure": "construction",
-    "locations": [
-      "vllm_omni/diffusion/models/minimax_h3/vae.py:143/_check_trust_remote_code"
+    "components": [
+      [
+        "video_vae_decoder",
+        "vae"
+      ],
+      [
+        "audio_vae",
+        "vae"
+      ]
     ],
-    "message": "ValueError: Loading <resource>/FL2VA/video_vae executes the modeling code shipped with the checkpoint (auto_map.AutoModel = minimax_h3_video_vae.MiniMaxH3VideoVAE). Pass --trust-remote-code (or trust_remote_code=True) to allow it.",
+    "dtype_violations": [],
+    "error_type": null,
+    "failure": null,
+    "locations": [],
+    "message": null,
     "missing_rules": [],
     "ownership_violations": [],
-    "status": "failed"
+    "status": "success"
   },
   "MiniMaxH3ImagePipeline": {
     "components": [],
@@ -1488,7 +1497,7 @@
     "error_type": "ConstructionError",
     "failure": "construction",
     "locations": [
-      "vllm_omni/platforms/interface.py:160/get_diffusion_attn_backend_cls"
+      "vllm_omni/platforms/interface.py:184/get_diffusion_attn_backend_cls"
     ],
     "message": "NotImplementedError: ",
     "missing_rules": [],
@@ -1500,26 +1509,43 @@
     "dtype_violations": [],
     "error_type": "ConstructionError",
     "failure": "construction",
-    "locations": [
-      "vllm_omni/platforms/interface.py:160/get_diffusion_attn_backend_cls"
-    ],
-    "message": "NotImplementedError: ",
+    "locations": [],
+    "message": "native H3 unified does not support: task_type (select fl2va)",
     "missing_rules": [],
     "ownership_violations": [],
     "status": "failed"
   },
   "MiniMaxH3Pipeline": {
-    "components": [],
-    "dtype_violations": [],
-    "error_type": "ConstructionError",
-    "failure": "construction",
-    "locations": [
-      "vllm_omni/platforms/interface.py:160/get_diffusion_attn_backend_cls"
+    "components": [
+      [
+        "transformer",
+        "dit"
+      ],
+      [
+        "text_encoder",
+        "text_encoder"
+      ],
+      [
+        "video_vae_encoder",
+        "vae"
+      ],
+      [
+        "video_vae_decoder",
+        "vae"
+      ],
+      [
+        "audio_vae",
+        "vae"
+      ]
     ],
-    "message": "NotImplementedError: ",
+    "dtype_violations": [],
+    "error_type": null,
+    "failure": null,
+    "locations": [],
+    "message": null,
     "missing_rules": [],
     "ownership_violations": [],
-    "status": "failed"
+    "status": "success"
   },
   "Motubrain2Pipeline": {
     "components": [],
@@ -1568,7 +1594,7 @@
     "error_type": "ConstructionError",
     "failure": "construction",
     "locations": [
-      "vllm_omni/platforms/interface.py:160/get_diffusion_attn_backend_cls"
+      "vllm_omni/platforms/interface.py:184/get_diffusion_attn_backend_cls"
     ],
     "message": "NotImplementedError: ",
     "missing_rules": [],
@@ -1581,7 +1607,7 @@
     "error_type": "ConstructionError",
     "failure": "construction",
     "locations": [
-      "vllm_omni/platforms/interface.py:160/get_diffusion_attn_backend_cls"
+      "vllm_omni/platforms/interface.py:184/get_diffusion_attn_backend_cls"
     ],
     "message": "NotImplementedError: ",
     "missing_rules": [],
@@ -1599,7 +1625,7 @@
     "message": "no checkpoint-free resource config",
     "missing_rules": [],
     "ownership_violations": [],
-    "status": "failed"
+    "status": "not_attempted"
   },
   "PAN2ModularPipeline": {
     "components": [],
@@ -1692,7 +1718,7 @@
     "message": "no checkpoint-free resource config",
     "missing_rules": [],
     "ownership_violations": [],
-    "status": "failed"
+    "status": "not_attempted"
   },
   "QwenImage21Pipeline": {
     "components": [],
@@ -1795,7 +1821,7 @@
     "message": "no checkpoint-free resource config",
     "missing_rules": [],
     "ownership_violations": [],
-    "status": "failed"
+    "status": "not_attempted"
   },
   "Sam3Model": {
     "components": [],
@@ -1808,7 +1834,7 @@
     "message": "no checkpoint-free resource config",
     "missing_rules": [],
     "ownership_violations": [],
-    "status": "failed"
+    "status": "not_attempted"
   },
   "Sam3VideoModel": {
     "components": [],
@@ -1821,7 +1847,7 @@
     "message": "no checkpoint-free resource config",
     "missing_rules": [],
     "ownership_violations": [],
-    "status": "failed"
+    "status": "not_attempted"
   },
   "SanaImageToVideoPipeline": {
     "components": [],
@@ -1872,7 +1898,7 @@
     "error_type": "ConstructionError",
     "failure": "construction",
     "locations": [
-      "vllm_omni/platforms/interface.py:160/get_diffusion_attn_backend_cls"
+      "vllm_omni/platforms/interface.py:184/get_diffusion_attn_backend_cls"
     ],
     "message": "NotImplementedError: ",
     "missing_rules": [],
@@ -1885,7 +1911,7 @@
     "error_type": "ConstructionError",
     "failure": "construction",
     "locations": [
-      "vllm_omni/platforms/interface.py:160/get_diffusion_attn_backend_cls"
+      "vllm_omni/platforms/interface.py:184/get_diffusion_attn_backend_cls"
     ],
     "message": "NotImplementedError: ",
     "missing_rules": [],
@@ -1903,7 +1929,7 @@
     "message": "no checkpoint-free resource config",
     "missing_rules": [],
     "ownership_violations": [],
-    "status": "failed"
+    "status": "not_attempted"
   },
   "StableAudioPipeline": {
     "components": [],
@@ -1916,7 +1942,7 @@
     "message": "no checkpoint-free resource config",
     "missing_rules": [],
     "ownership_violations": [],
-    "status": "failed"
+    "status": "not_attempted"
   },
   "StableDiffusion3Pipeline": {
     "components": [],
@@ -1929,7 +1955,7 @@
     "message": "no checkpoint-free resource config",
     "missing_rules": [],
     "ownership_violations": [],
-    "status": "failed"
+    "status": "not_attempted"
   },
   "StableDiffusionXLPipeline": {
     "components": [],
@@ -1951,10 +1977,8 @@
     "dtype_violations": [],
     "error_type": "ConstructionError",
     "failure": "construction",
-    "locations": [
-      "vllm_omni/platforms/interface.py:160/get_diffusion_attn_backend_cls"
-    ],
-    "message": "NotImplementedError: ",
+    "locations": [],
+    "message": "native H3 unified does not support: task_type (select fl2va)",
     "missing_rules": [],
     "ownership_violations": [],
     "status": "failed"
@@ -1981,11 +2005,11 @@
     "error_type": "ConstructionError",
     "failure": "missing_rule",
     "locations": [
-      "vllm_omni/diffusion/models/wan2_2/pipeline_wan2_2.py:597/__init__"
+      "vllm_omni/diffusion/models/wan2_2/pipeline_wan2_2.py:611/__init__"
     ],
-    "message": "missing checked-in rule table for transformers.UMT5EncoderModel",
+    "message": "missing checked-in rule table for vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan.DistributedAutoencoderKLWan",
     "missing_rules": [
-      "transformers.UMT5EncoderModel"
+      "vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan.DistributedAutoencoderKLWan"
     ],
     "ownership_violations": [],
     "status": "failed"
@@ -1996,11 +2020,11 @@
     "error_type": "ConstructionError",
     "failure": "missing_rule",
     "locations": [
-      "vllm_omni/diffusion/models/wan2_2/pipeline_wan2_2_i2v.py:289/__init__"
+      "vllm_omni/diffusion/models/wan2_2/pipeline_wan2_2_i2v.py:319/__init__"
     ],
-    "message": "missing checked-in rule table for transformers.UMT5EncoderModel",
+    "message": "missing checked-in rule table for vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan.DistributedAutoencoderKLWan",
     "missing_rules": [
-      "transformers.UMT5EncoderModel"
+      "vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan.DistributedAutoencoderKLWan"
     ],
     "ownership_violations": [],
     "status": "failed"
@@ -2011,11 +2035,11 @@
     "error_type": "ConstructionError",
     "failure": "missing_rule",
     "locations": [
-      "vllm_omni/diffusion/models/wan2_2/pipeline_wan2_2_i2v.py:289/__init__"
+      "vllm_omni/diffusion/models/wan2_2/pipeline_wan2_2_i2v.py:319/__init__"
     ],
-    "message": "missing checked-in rule table for transformers.UMT5EncoderModel",
+    "message": "missing checked-in rule table for vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan.DistributedAutoencoderKLWan",
     "missing_rules": [
-      "transformers.UMT5EncoderModel"
+      "vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan.DistributedAutoencoderKLWan"
     ],
     "ownership_violations": [],
     "status": "failed"
@@ -2026,11 +2050,11 @@
     "error_type": "ConstructionError",
     "failure": "missing_rule",
     "locations": [
-      "vllm_omni/diffusion/models/wan2_2/pipeline_wan2_2.py:597/__init__"
+      "vllm_omni/diffusion/models/wan2_2/pipeline_wan2_2.py:611/__init__"
     ],
-    "message": "missing checked-in rule table for transformers.UMT5EncoderModel",
+    "message": "missing checked-in rule table for vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan.DistributedAutoencoderKLWan",
     "missing_rules": [
-      "transformers.UMT5EncoderModel"
+      "vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan.DistributedAutoencoderKLWan"
     ],
     "ownership_violations": [],
     "status": "failed"
@@ -2054,11 +2078,11 @@
     "error_type": "ConstructionError",
     "failure": "missing_rule",
     "locations": [
-      "vllm_omni/diffusion/models/wan2_2/pipeline_wan2_2.py:597/__init__"
+      "vllm_omni/diffusion/models/wan2_2/pipeline_wan2_2.py:611/__init__"
     ],
-    "message": "missing checked-in rule table for transformers.UMT5EncoderModel",
+    "message": "missing checked-in rule table for vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan.DistributedAutoencoderKLWan",
     "missing_rules": [
-      "transformers.UMT5EncoderModel"
+      "vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan.DistributedAutoencoderKLWan"
     ],
     "ownership_violations": [],
     "status": "failed"
@@ -2069,11 +2093,11 @@
     "error_type": "ConstructionError",
     "failure": "missing_rule",
     "locations": [
-      "vllm_omni/diffusion/models/wan2_2/pipeline_wan2_2.py:597/__init__"
+      "vllm_omni/diffusion/models/wan2_2/pipeline_wan2_2.py:611/__init__"
     ],
-    "message": "missing checked-in rule table for transformers.UMT5EncoderModel",
+    "message": "missing checked-in rule table for vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan.DistributedAutoencoderKLWan",
     "missing_rules": [
-      "transformers.UMT5EncoderModel"
+      "vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan.DistributedAutoencoderKLWan"
     ],
     "ownership_violations": [],
     "status": "failed"
@@ -2084,7 +2108,7 @@
     "error_type": "ConstructionError",
     "failure": "construction",
     "locations": [
-      "vllm_omni/platforms/interface.py:160/get_diffusion_attn_backend_cls"
+      "vllm_omni/platforms/interface.py:184/get_diffusion_attn_backend_cls"
     ],
     "message": "NotImplementedError: ",
     "missing_rules": [],

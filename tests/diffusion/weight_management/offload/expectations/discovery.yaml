@@ -1,5 +1,5 @@
-# Registry construction status from loader/structure_matrix.json.
-# H3 component tests do not claim full native registry pipeline construction.
+# Discovery checks and construction status from the recorded Loader matrix.
+# Metadata construction does not establish execution support.
 ABotWorldCausalPipeline:
   construction_status: failed
   construction_failure: construction
@@ -33,11 +33,11 @@ CausVidWanPipeline:
   construction_failure: construction
   discovery_status: not_inspected
 Cosmos3MultiviewPipeline:
-  construction_status: failed
+  construction_status: not_attempted
   construction_failure: missing_resource
   discovery_status: not_inspected
 Cosmos3NanoSimBimanualPipeline:
-  construction_status: failed
+  construction_status: not_attempted
   construction_failure: missing_resource
   discovery_status: not_inspected
 Cosmos3OmniDiffusersPipeline:
@@ -54,7 +54,7 @@ DepthAnything3Pipeline:
   discovery_status: not_inspected
 DiffusersAdapterPipeline:
   construction_status: failed
-  construction_failure: unavailable_stage
+  construction_failure: construction
   discovery_status: not_inspected
 DreamZeroPipeline:
   construction_status: failed
@@ -69,23 +69,23 @@ Flux2KleinPipeline:
   construction_failure: missing_rule
   discovery_status: not_inspected
 Flux2Pipeline:
-  construction_status: failed
+  construction_status: not_attempted
   construction_failure: missing_resource
   discovery_status: not_inspected
 Flux3Pipeline:
-  construction_status: failed
+  construction_status: not_attempted
   construction_failure: missing_resource
   discovery_status: not_inspected
 FluxDMD2Pipeline:
-  construction_status: failed
+  construction_status: not_attempted
   construction_failure: missing_resource
   discovery_status: not_inspected
 FluxKontextPipeline:
-  construction_status: failed
+  construction_status: not_attempted
   construction_failure: missing_resource
   discovery_status: not_inspected
 FluxPipeline:
-  construction_status: failed
+  construction_status: not_attempted
   construction_failure: missing_resource
   discovery_status: not_inspected
 GlmImagePipeline:
@@ -133,11 +133,11 @@ InternVLAA1Pipeline:
   construction_failure: construction
   discovery_status: not_inspected
 Kandinsky6TI2VAPipeline:
-  construction_status: failed
+  construction_status: not_attempted
   construction_failure: missing_resource
   discovery_status: not_inspected
 Krea2Pipeline:
-  construction_status: failed
+  construction_status: not_attempted
   construction_failure: missing_resource
   discovery_status: not_inspected
 LTX2DistilledOneStagePipeline:
@@ -221,8 +221,8 @@ MingImagePipeline:
   construction_failure: construction
   discovery_status: not_inspected
 MiniMaxH3DecoderPipeline:
-  construction_status: failed
-  construction_failure: construction
+  construction_status: success
+  construction_failure: null
   discovery_status: h3_components_tested
 MiniMaxH3ImagePipeline:
   construction_status: failed
@@ -233,8 +233,8 @@ MiniMaxH3ModularPipeline:
   construction_failure: construction
   discovery_status: not_inspected
 MiniMaxH3Pipeline:
-  construction_status: failed
-  construction_failure: construction
+  construction_status: success
+  construction_failure: null
   discovery_status: h3_components_tested
 Motubrain2Pipeline:
   construction_status: failed
@@ -257,7 +257,7 @@ OmniVoicePipeline:
   construction_failure: construction
   discovery_status: not_inspected
 OvisImagePipeline:
-  construction_status: failed
+  construction_status: not_attempted
   construction_failure: missing_resource
   discovery_status: not_inspected
 PAN2ModularPipeline:
@@ -285,7 +285,7 @@ Pi0Pipeline:
   construction_failure: construction
   discovery_status: not_inspected
 Praxis1Pipeline:
-  construction_status: failed
+  construction_status: not_attempted
   construction_failure: missing_resource
   discovery_status: not_inspected
 QwenImage21Pipeline:
@@ -313,15 +313,15 @@ QwenImagePipeline:
   construction_failure: missing_rule
   discovery_status: not_inspected
 Sam3DBodyPipeline:
-  construction_status: failed
+  construction_status: not_attempted
   construction_failure: missing_resource
   discovery_status: not_inspected
 Sam3Model:
-  construction_status: failed
+  construction_status: not_attempted
   construction_failure: missing_resource
   discovery_status: not_inspected
 Sam3VideoModel:
-  construction_status: failed
+  construction_status: not_attempted
   construction_failure: missing_resource
   discovery_status: not_inspected
 SanaImageToVideoPipeline:
@@ -345,15 +345,15 @@ SenseNovaU1Pipeline:
   construction_failure: construction
   discovery_status: not_inspected
 StableAudio3Pipeline:
-  construction_status: failed
+  construction_status: not_attempted
   construction_failure: missing_resource
   discovery_status: not_inspected
 StableAudioPipeline:
-  construction_status: failed
+  construction_status: not_attempted
   construction_failure: missing_resource
   discovery_status: not_inspected
 StableDiffusion3Pipeline:
-  construction_status: failed
+  construction_status: not_attempted
   construction_failure: missing_resource
   discovery_status: not_inspected
 StableDiffusionXLPipeline:

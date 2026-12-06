@@ -286,14 +286,11 @@ def test_lifecycle_map_requires_public_explanation_and_vae_recipe(caplog):
         observability.bind_context(*previous)
 
 
-@pytest.fixture
-def native_pipeline(unified, single_rank_tp, native_checkpoint, monkeypatch):
+def _native_pipeline_options(single_rank_tp, native_checkpoint, monkeypatch):
     from transformers import Qwen3VLConfig, Qwen3VLTextConfig, Qwen3VLVisionConfig
-    from vllm.config import VllmConfig, set_current_vllm_config
 
     from vllm_omni.diffusion.data import TransformerConfig
     from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as h3
-    from vllm_omni.diffusion.weight_management.loader.context import StructureContext
     from vllm_omni.platforms import current_omni_platform
 
     root = native_checkpoint
@@ -358,6 +355,22 @@ def native_pipeline(unified, single_rank_tp, native_checkpoint, monkeypatch):
             )
         ),
     )
+    return options
+
+
+@pytest.fixture
+def native_pipeline_options(unified, single_rank_tp, native_checkpoint, monkeypatch):
+    return _native_pipeline_options(single_rank_tp, native_checkpoint, monkeypatch)
+
+
+@pytest.fixture
+def native_pipeline(unified, single_rank_tp, native_checkpoint, monkeypatch):
+    from vllm.config import VllmConfig, set_current_vllm_config
+
+    from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as h3
+    from vllm_omni.diffusion.weight_management.loader.context import StructureContext
+
+    options = _native_pipeline_options(single_rank_tp, native_checkpoint, monkeypatch)
     cls = registry.resolve_diffusion_pipeline_cls(options)
     assert cls is not None
     assert cls is h3.MiniMaxH3Pipeline

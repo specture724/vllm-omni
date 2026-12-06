@@ -85,7 +85,7 @@ def test_real_registry_artifact_and_frozen_unsupported_baseline():
             "missing_rules",
             "components",
         }, name
-        assert row["status"] in ("success", "failed"), name
+        assert row["status"] in ("success", "failed", "not_attempted"), name
         for field in ("locations", "ownership_violations", "dtype_violations", "missing_rules"):
             assert isinstance(row[field], list) and all(isinstance(value, str) for value in row[field]), name
         assert isinstance(row["components"], list), name
@@ -94,7 +94,7 @@ def test_real_registry_artifact_and_frozen_unsupported_baseline():
             assert role in ("dit", "text_encoder", "image_encoder", "audio_encoder", "vae", "other"), name
         resource = manifest[name]["construction_resource"]
         if row["failure"] == "missing_resource":
-            assert row["status"] == "failed" and resource is None, name
+            assert row["status"] == "not_attempted" and resource is None, name
         else:
             assert resource["model_id"] and resource["metadata_file_count"] >= 0, name
             assert len(resource["metadata_sha256"]) == 64, name
@@ -221,5 +221,14 @@ def test_matrix_enumerates_registry_and_records_real_success_and_missing_resourc
     assert set(result) == {"Tiny", "Missing"}
     assert result["Tiny"].status == "success"
     assert result["Tiny"].components == (("dit", "dit"), ("data", "other"))
-    assert result["Missing"].status == "failed"
+    assert result["Missing"].status == "not_attempted"
     assert result["Missing"].failure == "missing_resource"
+
+
+def test_matrix_diagnostic_locations_do_not_expose_the_upstream_install_root():
+    from vllm import __file__ as vllm_source
+
+    from vllm_omni.diffusion.weight_management.loader.matrix import _portable
+
+    location = str(Path(vllm_source).resolve().parent / "transformers_utils/config.py") + ":478/parse"
+    assert _portable(location, make_startup_context()) == "vllm/transformers_utils/config.py:478/parse"

@@ -194,13 +194,23 @@ not establish that a model's native sources and writers are available.
 The five Loader test seams cover context, traps, model-facing APIs, HF entry,
 and registry construction. The support matrix records actual construction,
 failure locations, missing rules, completeness diagnostics, and component roles.
-Missing resource configurations remain failed gate inputs. The matrix adds no
+Missing resources are recorded as `not_attempted` / `missing_resource`; they
+are not runtime support failures. Actual construction failures retain their
+diagnostics. The matrix adds no
 migrated flag and does not imply GPU correctness or output parity.
 
 `loader/matrix.py` accepts explicit resource expectations for cases that must
 construct weight-bearing components. Those expectations detect deferred-only
 constructors without changing Loader's valid tensorless-rank behavior.
-The tracked resource manifest records provenance. A frozen baseline identifies
+The tracked resource manifest records provenance. The [support matrix](../../../user_guide/diffusion/weight_management_support_matrix.md)
+is rendered deterministically from the recorded results and provenance; its
+equality test does not replace actual constructor runs. Native H3 metadata
+preparation is separate from tiny checkpoint payload generation. Available
+metadata resources can be rerun with `OFFLOADER_MATRIX_RESOURCE_ROOT`,
+`MINIMAX_H3_NATIVE_FIXTURE`, and `UPDATE_STRUCTURE_MATRIX=1` through
+`tests/diffusion/weight_management/loader/test_matrix_resources.py`. Then run
+`python tools/weight_management/render_support_matrix.py`.
+ A frozen baseline identifies
 pre-existing registry names with unresolved construction. Registry additions
 must supply checkpoint-free resources and construct successfully. The baseline
 hash prevents adding a new unsupported name through an artifact refresh.
