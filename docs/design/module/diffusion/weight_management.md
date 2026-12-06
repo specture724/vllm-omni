@@ -1320,8 +1320,31 @@ helper/regional decisions retain their original eager setup behavior.
 
 Native H3 video permits generic postcommit DiT compilation. Its dense video VAE
 remains eager during unified construction, while the legacy VAE compile decision
-is unchanged. Independent native cache, backend, quantization and upscaler gates
-remain in force. Other model C12 migrations and weight-keyed caches are separate
+is unchanged. Independent native cache, backend and quantization gates remain in force. Other model C12 migrations and weight-keyed caches are separate
 work. CPU eager-backend tests establish helper behavior and argument validity;
 real native H3 compiler and accelerator validation require a matching frozen
 source revision.
+
+### Native H3 latent upscaler
+
+Native H3 video accepts `latent_upscaler_path` under unified loading. The
+model-facing `inspect_checkpoint` detects the container when `format` is omitted
+and returns immutable shape/dtype metadata. The upscaler selects the optional
+`model` mapping and `upscaler.` prefix from that metadata, then runs the existing
+architecture detector on meta tensors. Construction declares the same meta
+resizer and a source whose format matches the detected container; Reader
+revalidates its construction metadata before reading weights.
+
+`write_native_vae` also supplies strict dense copies for the resizer. Writer
+retains bound parameter objects, aliases, destination addresses and configured
+upscaler dtype. `latent_upscaler` owns `latent_upscaler.resizer` with role `other`
+and remains resident by default through Offloader allocation. Explicit selection
+of this role retains the L04 rejection. Native upscale performs no model-owned
+weight movement. Legacy eager readers and assign-based construction remain
+unchanged.
+
+`loader/test_h3_upscaler.py` covers generated released-layout safetensors and
+Torch ZIP `.pth`/`.bin` checkpoints, nesting, prefix filtering, misleading suffixes,
+metadata-only construction, source changes, dense host/device targets, resident
+placement and the native upscale method against the legacy numerical result.
+These CPU fixtures do not establish full-size native checkpoint or CUDA behavior.

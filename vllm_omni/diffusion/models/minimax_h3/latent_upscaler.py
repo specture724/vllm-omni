@@ -25,6 +25,7 @@ import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import regex as re
 import torch
@@ -34,6 +35,9 @@ from safetensors import safe_open
 from vllm.logger import init_logger
 
 from .unified_build import using_unified_weights
+
+if TYPE_CHECKING:
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
 
 logger = init_logger(__name__)
 
@@ -533,7 +537,7 @@ def load_minimax_h3_latent_upscaler(
 
 
 def resolve_minimax_h3_latent_upscaler(
-    od_config,
+    od_config: OmniDiffusionConfig,
     *,
     device: torch.device,
     latent_stats: Callable[[], tuple[Sequence[float], Sequence[float]]],
@@ -566,7 +570,12 @@ def resolve_minimax_h3_latent_upscaler(
     else:
         dtype = _UPSCALER_DTYPES[str(raw_dtype)]
     latents_mean, latents_std = latent_stats()
-    return load_minimax_h3_latent_upscaler(
+    factory = load_minimax_h3_latent_upscaler
+    if using_unified_weights():
+        from .unified_build import build_latent_upscaler
+
+        factory = build_latent_upscaler
+    return factory(
         path,
         device=device,
         dtype=dtype,

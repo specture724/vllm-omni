@@ -64,7 +64,6 @@ def _config(**overrides):
     "overrides,match",
     [
         ({"additional_config": {"minimax_h3_adaln_cache_path": "unopened.safetensors"}}, "adaln_cache_path"),
-        ({"additional_config": {"latent_upscaler_path": "unopened.safetensors"}}, "latent_upscaler_path"),
         ({"additional_config": {"video_vae_decoder": "unopened.safetensors"}}, "video_vae_decoder"),
         ({"additional_config": {"lightvae_decoder_path": "unopened.safetensors"}}, "lightvae_decoder_path"),
         ({"quantization_config": object()}, "quantization_config"),

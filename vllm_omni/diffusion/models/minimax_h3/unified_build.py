@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import importlib
 import json
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -17,7 +17,7 @@ from transformers.dynamic_module_utils import get_class_from_dynamic_module
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.utils.torch_utils import set_default_torch_dtype
 
-from vllm_omni.diffusion.model_loader.construct import WeightSource, declare_weights
+from vllm_omni.diffusion.model_loader.construct import WeightSource, declare_weights, inspect_checkpoint
 from vllm_omni.diffusion.weight_management.components import ComponentDecl, ShardGroupSpec, declare_components
 from vllm_omni.diffusion.weight_management.errors import ConstructionError
 from vllm_omni.diffusion.weight_management.interfaces import WeightStack
@@ -25,6 +25,8 @@ from vllm_omni.diffusion.weight_management.startup import process_weight_stack
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.data import OmniDiffusionConfig
+
+    from .latent_upscaler import MiniMaxH3LatentUpscaler
 
 
 def using_unified_weights() -> bool:
@@ -45,7 +47,6 @@ def validate_native_profile(config: OmniDiffusionConfig, *, decoder: bool = Fals
             "minimax_h3_ref_adaln_cache_path",
             "video_vae_decoder",
             "lightvae_decoder_path",
-            "latent_upscaler_path",
         )
         if additional.get(key)
     ]
@@ -132,10 +133,10 @@ def write_native_vae(
     *,
     load_dtypes: Mapping[str, torch.dtype] | None = None,
 ) -> set[str]:
-    """Write every native VAE parameter and persistent buffer exactly once.
+    """Copy every dense native VAE or resizer tensor exactly once.
 
     Args:
-        module: Constructed native VAE subtree receiving the checkpoint tensors.
+        module: Constructed native VAE or resizer subtree receiving checkpoint tensors.
         weights: Named source tensors using canonical destination names or released
             ``weight_g``/``weight_v`` names for parametrized convolution weights.
         load_dtypes: Optional rounding dtypes keyed by canonical destination names
@@ -262,8 +263,63 @@ def build_audio_vae(component_path: str, config: dict[str, Any], *, encode_only:
     return wrapper(model.eval())
 
 
+def build_latent_upscaler(
+    path: str | Path,
+    *,
+    device: torch.device,
+    dtype: torch.dtype,
+    latents_mean: Sequence[float],
+    latents_std: Sequence[float],
+    chunk_frames: int = 0,
+    resident: bool = False,
+) -> MiniMaxH3LatentUpscaler:
+    """Infer the released resizer from immutable headers and defer all weight copies."""
+    from .latent_upscaler import (
+        MiniMaxH3LatentResizer3D,
+        MiniMaxH3LatentUpscaler,
+        _resolve_checkpoint_file,
+        detect_minimax_h3_upscaler_arch,
+    )
+
+    file = _resolve_checkpoint_file(path)
+    metadata = inspect_checkpoint(str(file))
+    nested_key = "model" if "model" in metadata.mapping_keys else None
+    if nested_key is not None:
+        metadata = inspect_checkpoint(str(file), format=metadata.format, nested_key=nested_key)
+    prefix = "upscaler." if any(name.startswith("upscaler.") for name in metadata.tensors) else ""
+    headers = {
+        name.removeprefix(prefix): torch.empty(header.shape, dtype=header.dtype, device="meta")
+        for name, header in metadata.tensors.items()
+        if not prefix or name.startswith(prefix)
+    }
+    arch = detect_minimax_h3_upscaler_arch(headers)
+    with torch.device("meta"):
+        resizer = MiniMaxH3LatentResizer3D(arch)
+    model = MiniMaxH3LatentUpscaler(
+        resizer,
+        device=device,
+        dtype=dtype,
+        latents_mean=latents_mean,
+        latents_std=latents_std,
+        chunk_frames=chunk_frames,
+        resident=resident,
+    )
+    declare_weights(
+        resizer,
+        sources=WeightSource(
+            str(file),
+            format=metadata.format,
+            nested_key=nested_key,
+            include=(f"{prefix}*",) if prefix else (),
+            strip_prefix=prefix,
+        ),
+        writer=write_native_vae,
+    )
+    return model
+
+
 def declare_native_components(pipeline: nn.Module) -> None:
-    """Declare real video halves, audio and native DiT/Qwen ownership once."""
+    """Declare native DiT, Qwen, video/audio VAE and optional resizer ownership."""
     if not using_unified_weights():
         return
     declarations = []
@@ -291,4 +347,6 @@ def declare_native_components(pipeline: nn.Module) -> None:
                 declarations.append(ComponentDecl(f"video_vae_{part}", "vae", roots))
     if getattr(pipeline, "audio_vae", None) is not None:
         declarations.append(ComponentDecl("audio_vae", "vae", "audio_vae"))
+    if getattr(pipeline, "latent_upscaler", None) is not None:
+        declarations.append(ComponentDecl("latent_upscaler", "other", "latent_upscaler.resizer"))
     declare_components(pipeline, declarations)

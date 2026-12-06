@@ -22,7 +22,7 @@ from vllm.utils.torch_utils import set_default_torch_dtype
 
 from vllm_omni.diffusion.weight_management.errors import ConstructionError, LifecycleError
 from vllm_omni.diffusion.weight_management.interfaces import WeightStack
-from vllm_omni.diffusion.weight_management.loader.checkpoint import CheckpointMetadata, inspect_file
+from vllm_omni.diffusion.weight_management.loader.checkpoint import CheckpointMetadata, detect_format, inspect_file
 from vllm_omni.diffusion.weight_management.loader.context import StructureContext, current_context
 from vllm_omni.diffusion.weight_management.loader.rules.types import RuleTable
 from vllm_omni.diffusion.weight_management.loader.trap import call_location
@@ -120,16 +120,18 @@ def _require_construct() -> StructureContext:
 def inspect_checkpoint(
     path: str,
     *,
-    format: Literal["safetensors", "torch"],
+    format: Literal["safetensors", "torch"] | None = None,
     weights_only: bool = True,
     nested_key: str | None = None,
 ) -> CheckpointMetadata:
-    """Return immutable layout metadata during construction, without weight values."""
+    """Return immutable layout metadata, detecting the container when format is omitted."""
     context = current_context()
     if context is None or context.phase != "CONSTRUCT":
         raise LifecycleError("checkpoint inspection requires structure construction", where=call_location())
-    if format not in ("safetensors", "torch") or type(weights_only) is not bool:
+    if format not in (None, "safetensors", "torch") or type(weights_only) is not bool:
         raise ConstructionError("invalid checkpoint format/weights_only", where=path)
+    if format is None:
+        format = detect_format(Path(path))
     metadata = inspect_file(
         Path(path), format=format, weights_only=weights_only, nested_key=nested_key, trap=context.trap
     )
