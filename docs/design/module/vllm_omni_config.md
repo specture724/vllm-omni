@@ -145,13 +145,20 @@ retain their existing recursive merge behavior.
 `max_lora_rank` only for diffusion stages. It does not change the inherited
 vLLM AR rank default or global AR LoRA routing. Mixed pipelines can set rank
 through explicit `stage_<id>_max_lora_rank` Python kwargs or stage overrides.
-Parsed policy objects are not stored on config or included in content identity.
+Raw fields remain the serialization contract and are excluded from content
+identity. Terminal unified construction folds prompt-cache environment overrides
+after DP resolution, validates policy combinations, and caches an immutable,
+pickleable `OffloadPolicy | None`. Worker startup and execution facts consume
+that cache or reconstruct it from the raw fields without reading environment.
+Reconstructing a config after an override builds a fresh cache.
 
-Unified `none` and `module` remain available. Custom policies, positive unified
-registration limits, dynamic diffusion LoRA rank, and advanced presets remain
-explicitly rejected until their activation work lands. Legacy keeps its
-existing `none` compatibility and rejects the new active controls. Both pinning
-CLI flags write the existing field in either stack.
+Unified accepts all four presets, custom policies, and registration limits.
+Full compilation excludes nonempty offload policies. Migration diagnostics precede
+legacy host validators; late checks reject pre-sharded HSDP with LoRA or explicit
+or detected quantization. Dynamic diffusion LoRA rank remains rejected until
+RFC 05-4. Runtime support still depends on migrated producers and transports.
+Legacy keeps its existing `none` compatibility, prompt-cache environment helper,
+and pinning precedence. Both pinning CLI flags write the existing field.
 
 ## Promotion gate
 

@@ -477,6 +477,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         load_format: str = "default",
         custom_pipeline_name: str | None = None,
     ) -> None:
+        """Load through the unified startup transaction using frozen policy inputs."""
         from vllm_omni.diffusion.weight_management.errors import LifecycleError
         from vllm_omni.diffusion.weight_management.interfaces import StartupContext
         from vllm_omni.diffusion.weight_management.startup import run_unified_startup
@@ -505,14 +506,23 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             rank, local_rank, world_size = 0, 0, 1
 
         if memory_pools is None:
-            memory_pools = WorkerMemoryPools()
 
-        policy = None
-        preset = getattr(self.od_config, "diffusion_offload", None)
-        if preset is not None:
-            from vllm_omni.diffusion.weight_management.policy import HostPolicy, parse_policy_choice
+            class _NullMemoryPools:
+                """Use ordinary allocation when sleep pools are absent."""
 
-            policy = parse_policy_choice(preset, None, host=HostPolicy(self.od_config.pin_cpu_memory, 0))
+                def weights(self) -> AbstractContextManager[None]:
+                    """Enter an ordinary permanent-weight allocation scope."""
+                    return nullcontext()
+
+                def slots(self) -> AbstractContextManager[None]:
+                    """Enter an ordinary fixed-slot allocation scope."""
+                    return nullcontext()
+
+            memory_pools = _NullMemoryPools()
+
+        from vllm_omni.diffusion.weight_management.policy import startup_policy
+
+        policy = startup_policy(self.od_config, log=(rank == 0))
 
         ctx = StartupContext(
             od_config=self.od_config,

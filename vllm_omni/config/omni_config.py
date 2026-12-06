@@ -1247,9 +1247,22 @@ class _DiffusionConfigProjection(_TrackExplicitConfigFields):
         validate_omni_diffusion_kwargs(normalized, valid_fields)
         normalized = {name: value for name, value in normalized.items() if value is not None}
         validate_weight_backend(normalized)
+        if normalized.get("weight_backend") == "unified":
+            from vllm_omni.diffusion.weight_management.policy import check_migration
+
+            check_migration(normalized)
         # Validate before stage construction while retaining the raw mapping
         # needed by dataclass/config serialization across process boundaries.
-        parse_diffusion_offload_config(normalized.get("diffusion_offload_config"))
+        try:
+            parse_diffusion_offload_config(normalized.get("diffusion_offload_config"))
+        except ValueError as exc:
+            if normalized.get("weight_backend") == "unified":
+                from vllm_omni.diffusion.weight_management.errors import ConfigError
+
+                error = ConfigError(str(exc))
+                error.stage_id = normalized.get("stage_id")
+                raise error from exc
+            raise
         validate_diffusion_policy_options(normalized)
         from vllm_omni.diffusion.kv_offload_config import parse_reference_kv_config, validate_kv_isolate
 
@@ -1261,6 +1274,7 @@ class _DiffusionConfigProjection(_TrackExplicitConfigFields):
         return cls(**{name: value for name, value in normalized.items() if value is not None})
 
     def __post_init__(self) -> None:
+        """Normalize projected diffusion inputs and check migration before host validation."""
         from vllm_omni.diffusion.kv_offload_config import validate_kv_isolate
 
         validate_kv_isolate(self.kv_isolate)
@@ -1373,6 +1387,13 @@ class _DiffusionConfigProjection(_TrackExplicitConfigFields):
             self.max_cpu_loras = 1
         elif self.max_cpu_loras < 1:
             raise ValueError("max_cpu_loras must be >= 1 for diffusion LoRA")
+
+        from vllm_omni.diffusion.weight_management.startup import is_unified
+
+        if is_unified(self):
+            from vllm_omni.diffusion.weight_management.policy import check_migration
+
+            check_migration(self)
 
         validate_host_weight_runtime_options(
             mode=self.host_weight_runtime_mode,

@@ -37,12 +37,10 @@ def test_new_controls_require_unified(factory, setting, value):
 @pytest.mark.parametrize(
     "settings",
     [
-        {"diffusion_offload_policy": {"components": {"dit": {"mode": "module"}}}},
         {"max_lora_rank": 64},
-        {"host_registration_limit_gib": 1.0},
     ],
 )
-def test_advanced_unified_controls_wait_for_activation(factory, settings):
+def test_dynamic_rank_waits_for_activation(factory, settings):
     with pytest.raises(ConfigError, match="unified does not yet support"):
         factory(weight_backend="unified", **settings)
 

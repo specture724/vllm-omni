@@ -90,7 +90,7 @@ def test_legacy_default_and_existing_offload_flag_stay_operational(tmp_path):
         OmniDiffusionConfig(model=str(tmp_path), diffusion_offload="module")
 
 
-@pytest.mark.parametrize("preset", ["layerwise", "distributed-layerwise", "unknown", True])
+@pytest.mark.parametrize("preset", ["unknown", True])
 def test_unavailable_presets_fail_before_model_construction(preset, tmp_path):
     with pytest.raises(ConfigError):
         OmniDiffusionConfig(model=str(tmp_path), weight_backend="unified", diffusion_offload=preset)

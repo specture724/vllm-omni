@@ -349,5 +349,5 @@ def test_cli_keeps_custom_policy_raw_until_validation(serve_parser, tmp_path):
     assert OmniEngineArgs.from_cli_args(args).diffusion_offload_policy == document
     stage = StageConfigFactory.create_default_diffusion(explicit)[0]
     assert stage["engine_args"]["diffusion_offload_policy"] == document
-    with pytest.raises(ConfigError, match="unified does not yet support diffusion_offload_policy"):
-        OmniDiffusionConfig.from_kwargs(**dict(stage["engine_args"]))
+    terminal = OmniDiffusionConfig.from_kwargs(**dict(stage["engine_args"]))
+    assert terminal.diffusion_offload_policy == document

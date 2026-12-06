@@ -946,7 +946,7 @@ shard-slot buffer. It uses final record offsets, preserves live placeholders,
 and leaves readiness and scheduling to its caller. Use-triggered loading reuses
 this primitive before waiting and rebinding its live tensors.
 Rank-local ring scheduling is implemented. AllGather execution remains RFC 04-7
-and fails explicitly; public advanced configuration remains gated.
+and fails explicitly until that runtime dependency lands.
 
 `offload/hooks.py` uses the existing HookRegistry without replacing cache
 `new_forward` implementations. Unit roots and direct tensor owners enter a
@@ -979,9 +979,11 @@ registered copies when supported, with bounded staging fallback. Eligible coloca
 fallback remains available. VAEs stay resident. `none` or an omitted preset keeps weights
 resident. Python, CLI and stage configuration preserve the preset through the
 same engine projection as the stack selector. Legacy remains the default and
-keeps its existing offload options. New module presets require unified; legacy
-offload flags remain rejected in unified. Advanced presets, custom policies,
-shard execution and quantization gates remain outside this profile. Native-extension forks that bypass Python's hooks remain
+keeps its existing offload options. New presets require unified. Unified parsing
+also translates legacy flags and structured policies, rejects conflicting old
+and new selections, and reports obsolete host options with migration guidance.
+Advanced policy activation is described below. Shard execution and unavailable
+quantization producers retain their explicit runtime gates. Native-extension forks that bypass Python's hooks remain
 unsupported.
 
 ## Rank-local Unit runtime
@@ -1098,8 +1100,18 @@ and whole-choice replacement across sources. Both stage projections reconcile
 that pair before applying runtime overrides. Registration limits and diffusion
 LoRA ranks remain separate config values and do not affect content identity.
 
-The currently active unified presets remain `none` and `module`. The additional
-policy, registration, rank and advanced-preset inputs are propagated and
-validated, but stay behind explicit availability errors until the corresponding
-activation steps land. Legacy offloading and its pinning precedence retain
-existing behavior.
+RFC 05-3 accepts `none`, `module`, `layerwise`, `distributed-layerwise`, custom
+policies, and registration limits. It folds prompt-cache environment inputs once
+at terminal construction after DP normalization, then stores an immutable policy
+cache. Startup resolves deferred legacy resident counts by model and emits
+migration hints. Execution facts consume the cached policy without environment
+reads or logs. Raw policy fields remain the worker serialization contract.
+Dynamic diffusion LoRA rank remains gated until RFC 05-4.
+
+Policy validation checks cache/AllGather topology combinations and full
+compilation before startup. Late checks run after quantization parsing and model
+enrichment. At the first point-1 collection, the driver intersects strict unmatched
+keys across ranks and reports L01 before allocation. D20 and D22 register the
+late-enrichment and projection migration checks. Legacy offloading, its default,
+and pinning precedence retain existing behavior. Accepting a policy does not
+remove explicit unsupported producer or AllGather runtime gates.

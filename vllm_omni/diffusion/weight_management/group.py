@@ -275,8 +275,13 @@ def assemble_topology(gathered: Sequence[Point0Payload], ctx: StartupContext) ->
     )
 
 
-def check_unmatched_policy_keys(gathered: Sequence[Point1Payload]) -> None:
-    """Raise L01 PlanningError if any strict policy key matched no component on any rank."""
+def check_unmatched_policy_keys(
+    gathered: Sequence[Point1Payload],
+    *,
+    pipeline: str = "<unknown>",
+    declared: Sequence[tuple[str, str]] | None = None,
+) -> None:
+    """Raise L01 with local catalog facts, or known names for context-free callers."""
     if not gathered:
         return
     unmatched = set(gathered[0].unmatched_policy_keys)
@@ -284,10 +289,15 @@ def check_unmatched_policy_keys(gathered: Sequence[Point1Payload]) -> None:
         unmatched.intersection_update(payload.unmatched_policy_keys)
     if unmatched:
         keys = ", ".join(repr(k) for k in sorted(unmatched))
-        declared = sorted({name for p in gathered for name in p.fingerprints.content_identities})
+        if declared is None:
+            known = sorted({name for payload in gathered for name in payload.fingerprints.content_identities})
+            description = "declared: " + (", ".join(known) or "<none>")
+        else:
+            local = ", ".join(f"{name} ({role})" for name, role in declared) or "<none>"
+            description = f"declared on this rank: {local}"
         raise PlanningError(
-            f"offload policy key(s) {keys} match no component on any rank; declared: {', '.join(declared) or '<none>'}",
-            fix="remove the key(s) or use a declared component name or role",
+            f"offload policy key(s) {keys} match no component of {pipeline} on any rank; {description}",
+            fix="remove the key(s), or use one of the declared component names or roles",
         )
 
 

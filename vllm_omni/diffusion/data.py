@@ -111,7 +111,7 @@ def _move_diffusion_alias(
     normalized[canonical_name] = legacy_value
 
 
-_UNIFIED_UNSUPPORTED_FLAGS = (
+_UNIFIED_BOOLEAN_FLAGS = (
     "enable_cpu_offload",
     "enable_submodule_offload",
     "enable_prompt_embed_cache",
@@ -131,116 +131,53 @@ def _as_bool(value: object) -> bool:
 
 
 def validate_weight_backend(config: object) -> str:
-    """Return the selected stack after validating raw or terminal config values.
-
-    Raises ConfigError for invalid limits, same-source policy pairs, new active
-    fields under legacy, and currently unsupported unified settings.
-    """
+    """Validate raw stack/policy choices before terminal topology resolution."""
     from vllm_omni.diffusion.weight_management.errors import ConfigError
+    from vllm_omni.diffusion.weight_management.policy import (
+        HostPolicy,
+        merge_offload_pair,
+        parse_policy_choice,
+        registration_limit,
+        reject_unified_only_fields,
+    )
     from vllm_omni.diffusion.weight_management.startup import WeightStack, parse_weight_stack
 
     values = config if isinstance(config, Mapping) else vars(config)
-    limit = values.get("host_registration_limit_gib", 0)
-    if limit is None:
-        limit = 0
-    if isinstance(limit, bool) or not isinstance(limit, (int, float)) or not math.isfinite(limit) or limit < 0:
-        raise ConfigError("host_registration_limit_gib must be finite and >= 0")
-    stack = parse_weight_stack(values.get("weight_backend"))
-    preset = values.get("diffusion_offload")
-    from vllm_omni.diffusion.weight_management.policy import merge_offload_pair
-
-    merge_offload_pair({}, values)
-    if stack is WeightStack.LEGACY:
-        for name in ("diffusion_offload_policy", "max_lora_rank"):
-            if values.get(name) is not None:
-                raise ConfigError(
-                    f"{name} requires --weight-backend unified",
-                    fix=f"pass --weight-backend unified, or remove {name}",
-                )
-        if limit > 0:
-            raise ConfigError(
-                "host_registration_limit_gib requires --weight-backend unified",
-                fix="pass --weight-backend unified, or remove host_registration_limit_gib",
-            )
-    if preset is not None:
-        from vllm_omni.diffusion.weight_management.policy import HostPolicy, parse_policy_choice
-
-        if stack is WeightStack.LEGACY and preset != "none":
-            raise ConfigError(
-                "diffusion_offload requires --weight-backend unified",
-                fix="select unified, or use the existing legacy offload options",
-            )
-        parse_policy_choice(preset, None, host=HostPolicy(_as_bool(values.get("pin_cpu_memory", True)), 0))
-        if preset not in ("none", "module"):
-            raise ConfigError(
-                f"--diffusion-offload preset {preset!r} is not available; "
-                "only module and none are supported by unified CPU offload"
-            )
-    if stack is WeightStack.UNIFIED:
-        unsupported = [
-            name
-            for name in (
-                "enable_cpu_offload",
-                "enable_prompt_embed_cache",
-                "enable_layerwise_offload",
-                "enable_distributed_layerwise_offload",
-                "enable_submodule_offload",
-            )
-            if _as_bool(values.get(name, False))
-        ]
+    try:
+        limit = values.get("host_registration_limit_gib", 0)
+        registration_limit(0 if limit is None else limit)
+        stack = parse_weight_stack(values.get("weight_backend"))
+        merge_offload_pair({}, values)
         additional = values.get("additional_config")
-        if isinstance(additional, Mapping) and additional.get("minimax_h3_file_backed_offload"):
-            unsupported.append("minimax_h3_file_backed_offload")
-        if values.get("diffusion_offload_config", None) is not None:
-            unsupported.append("diffusion_offload_config")
-        limit = values.get("dlo_host_registration_limit_gib", 0)
-        if limit is not None:
-            try:
-                if float(limit) > 0:
-                    unsupported.append("dlo_host_registration_limit_gib")
-            except (TypeError, ValueError) as exc:
-                raise ConfigError(
-                    f"dlo_host_registration_limit_gib must be a number, got {limit!r}",
-                    fix="use --weight-backend legacy",
-                ) from exc
-        if values.get("host_weight_runtime_mode", "disabled") != "disabled":
-            unsupported.append("host_weight_runtime_mode")
-        if values.get("host_weight_runtime_root", None) is not None:
-            unsupported.append("host_weight_runtime_root")
-        unsupported.extend(
-            name
-            for name in ("OMNI_DIFFUSION_PROMPT_EMBED_CACHE", "OMNI_DIFFUSION_PROMPT_EMBED_CACHE_SIZE")
-            if name in os.environ
-        )
-        if unsupported:
-            raise ConfigError(
-                f"unified does not yet support {', '.join(unsupported)}",
-                fix="use --weight-backend legacy",
-            )
-    return stack.value
+        if stack is WeightStack.LEGACY:
+            reject_unified_only_fields(config)
+        elif isinstance(additional, Mapping) and additional.get("minimax_h3_file_backed_offload"):
+            raise ConfigError("minimax_h3_file_backed_offload requires --weight-backend legacy")
+        if values.get("diffusion_offload") is not None:
+            parse_policy_choice(values["diffusion_offload"], None, host=HostPolicy(True, 0))
+        return stack.value
+    except ConfigError as exc:
+        exc.stage_id = values.get("stage_id")
+        raise
 
 
 def validate_diffusion_policy_options(config: object) -> None:
-    """Parse raw policy documents and reject controls awaiting unified activation.
-
-    Called after the existing legacy parser. ConfigError reports malformed
-    policies and temporarily unavailable custom policy, registration or rank
-    controls; this function never stores a parsed policy on config.
-    """
+    """Validate raw documents and retain the deferred dynamic-rank activation gate."""
     from vllm_omni.diffusion.weight_management.errors import ConfigError
     from vllm_omni.diffusion.weight_management.policy import parse_policy_document
 
     values = config if isinstance(config, Mapping) else vars(config)
     document = values.get("diffusion_offload_policy")
     if document is not None:
-        parse_policy_document(document)
-    unsupported = [name for name in ("diffusion_offload_policy", "max_lora_rank") if values.get(name) is not None]
-    if float(values.get("host_registration_limit_gib", 0) or 0) > 0:
-        unsupported.append("host_registration_limit_gib")
-    if values.get("weight_backend") == "unified" and unsupported:
+        try:
+            parse_policy_document(document)
+        except ConfigError as exc:
+            exc.stage_id = values.get("stage_id")
+            raise
+    if values.get("weight_backend") == "unified" and values.get("max_lora_rank") is not None:
         raise ConfigError(
-            f"unified does not yet support {', '.join(unsupported)}",
-            fix="remove these settings until unified policy activation is available",
+            "unified does not yet support max_lora_rank",
+            fix="remove this setting until dynamic LoRA activation is available",
         )
 
 
@@ -1618,8 +1555,8 @@ class OmniDiffusionConfig:
         """
         self.weight_backend = validate_weight_backend(self)
         if self.weight_backend == "unified":
-            for name in _UNIFIED_UNSUPPORTED_FLAGS:
-                setattr(self, name, False)
+            for name in _UNIFIED_BOOLEAN_FLAGS:
+                setattr(self, name, _as_bool(getattr(self, name)))
         from vllm_omni.diffusion.kv_offload_config import parse_reference_kv_config, validate_kv_isolate
 
         if type(self.dlo_chunk_size_mb) is not int or self.dlo_chunk_size_mb <= 0:
@@ -1788,9 +1725,15 @@ class OmniDiffusionConfig:
             )
         # Resolve offload only after DP/SP normalization so cached policy
         # validation observes the actual execution topology.
+        from vllm_omni.diffusion.weight_management.policy import parse_unified_config
         from vllm_omni.diffusion.weight_management.startup import is_unified
 
-        offload_strategy = OffloadStrategy.NONE if is_unified(self) else materialize_legacy_offload_flags(self)
+        unified_policy = None
+        if is_unified(self):
+            unified_policy = parse_unified_config(self)
+            offload_strategy = OffloadStrategy.NONE
+        else:
+            offload_strategy = materialize_legacy_offload_flags(self)
         validate_diffusion_policy_options(self)
         # Parsed before the 'full' check, which needs the normalized value: a schedule without
         # profiles parses to None.
@@ -1812,16 +1755,24 @@ class OmniDiffusionConfig:
                         OffloadStrategy.SUBMODULE: "submodule offload",
                     }[offload_strategy]
                 )
+            if unified_policy is not None:
+                incompatible_features.append("diffusion offload")
             if self.diffusion_attention_schedule is not None:
                 # The scheduled_attention op and its eager fallback are tested only under
                 # regional compilation.
                 incompatible_features.append("diffusion_attention_schedule profiles")
             if incompatible_features:
                 features = ", ".join(incompatible_features)
-                raise ValueError(
+                from vllm_omni.diffusion.weight_management.errors import ConfigError
+
+                error_type = ConfigError if is_unified(self) else ValueError
+                error = error_type(
                     "diffusion_compile_granularity='full' is incompatible with "
                     f"{features}; use 'regional' compilation instead"
                 )
+                if isinstance(error, ConfigError):
+                    error.stage_id = self.stage_id
+                raise error
 
         # Convert string dtype to torch.dtype if needed
         if isinstance(self.dtype, str):
@@ -1921,7 +1872,7 @@ class OmniDiffusionConfig:
                 raise ValueError("Merged LoRA requires lora_backend='peft'")
             if self.quantization_config is not None or self.parallel_config.use_hsdp:
                 raise ValueError("Merged LoRA requires unquantized weights without HSDP")
-            if offload_strategy is not OffloadStrategy.NONE:
+            if offload_strategy is not OffloadStrategy.NONE or unified_policy is not None:
                 raise ValueError("Merged LoRA does not support inference weight offloading")
             if self.is_moe:
                 raise ValueError("Merged LoRA does not support MoE adapters")
@@ -1947,6 +1898,11 @@ class OmniDiffusionConfig:
             use_allgather=self.dlo_use_allgather,
             hwr_mode=self.host_weight_runtime_mode,
         )
+
+        if is_unified(self):
+            from vllm_omni.diffusion.weight_management.policy import check_late
+
+            check_late(self)
 
         if self.diffusion_load_format != "diffusers" and (self.diffusers_load_kwargs or self.diffusers_call_kwargs):
             raise ValueError(
@@ -2088,6 +2044,16 @@ class OmniDiffusionConfig:
         return base in {"Lance_3B", "Lance_3B_Video"}
 
     def enrich_config(self) -> None:
+        """Resolve model metadata and validate late unified feature combinations."""
+        self._enrich_config()
+        from vllm_omni.diffusion.weight_management.startup import is_unified
+
+        if is_unified(self):
+            from vllm_omni.diffusion.weight_management.policy import check_late
+
+            check_late(self)
+
+    def _enrich_config(self) -> None:
         """Load model metadata from HuggingFace and populate config fields.
 
         Diffusers-style models expose a pipeline index with ``_class_name``.

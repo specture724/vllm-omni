@@ -112,11 +112,10 @@ def is_unified(config: object) -> bool:
 def execution_offload_facts(config: object) -> ExecutionOffloadFacts:
     """Return engine/executor offload facts for legacy or unified configuration."""
     if is_unified(config):
-        return ExecutionOffloadFacts(
-            weight_collectives=False,
-            text_encoder_allgather=False,
-            whole_component_offload=getattr(config, "diffusion_offload", None) == "module",
-        )
+        from vllm_omni.diffusion.weight_management.policy import cached_policy
+
+        policy = cached_policy(config)
+        return policy.execution_facts() if policy is not None else ExecutionOffloadFacts(False, False, False)
     from vllm_omni.diffusion.offloader.config import (
         TEXT_ENCODER_COMPONENT,
         OffloadStrategy,
@@ -726,6 +725,7 @@ class _Startup:
         self.enter(LoadState.SOURCES_PREPARED)
 
     def confirm_admission(self) -> None:
+        """Confirm strict selector matches and replica admission before allocation."""
         from vllm_omni.diffusion.weight_management.group import (
             Point1Payload,
             check_collective_parts,
@@ -744,7 +744,13 @@ class _Startup:
         )
         all_fps = tuple(p.fingerprints for p in gathered)
         try:
-            check_unmatched_policy_keys(gathered)
+            check_unmatched_policy_keys(
+                gathered,
+                pipeline=self.ctx.custom_pipeline_name
+                or getattr(self.ctx.od_config, "model_class_name", None)
+                or "<unknown>",
+                declared=tuple((name, entry.decl.role) for name, entry in getattr(self.catalog, "entries", {}).items()),
+            )
             check_collective_parts(all_fps)
             groups = create_allgather_groups(all_fps, gathered)
         except Exception as exc:
