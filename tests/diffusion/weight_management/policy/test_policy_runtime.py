@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""A public layerwise preset drives real CPU weight binding and forwards."""
 
 from dataclasses import replace
 

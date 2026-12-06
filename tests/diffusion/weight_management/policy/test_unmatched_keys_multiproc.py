@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Strict selector intersection through the real startup driver and Gloo rounds."""
 
 from dataclasses import replace
 from datetime import timedelta
@@ -33,8 +32,6 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu, py
 
 
 class _Loader(FakeLoader):
-    """Declare real catalog metadata while using tiny CPU weight producers."""
-
     def build_structure(self):
         model, _ = super().build_structure()
         name = "vae" if self.ctx.rank == 1 else "dit"
@@ -47,8 +44,6 @@ class _Loader(FakeLoader):
 
 
 class _Offloader(FakeOffloader):
-    """Use the public resolver and pass its strict misses unchanged to the driver."""
-
     def plan(self, catalog, topology, policy):
         selection = resolve_selection(
             policy,
@@ -59,8 +54,6 @@ class _Offloader(FakeOffloader):
 
 
 class _Factory:
-    """Retain fake host state to prove failure occurs before allocation."""
-
     def create(self, ctx):
         events: list[str] = []
         self.hwm = FakeHostWeightManager(ctx, events)

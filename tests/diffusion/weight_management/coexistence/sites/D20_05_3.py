@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Register late model-enrichment policy checks."""
 
 from tests.diffusion.weight_management.coexistence.registry import CoexistenceRow
 

@@ -675,7 +675,7 @@ def check_migration(config: object) -> None:
     try:
         positive = float(value or 0) > 0
     except (ValueError, TypeError):
-        positive = False  # The retained legacy validator owns malformed old limits.
+        positive = False
     if positive:
         error = ConfigError(
             "--dlo-host-registration-limit-gib is not used by --weight-backend unified",
