@@ -791,3 +791,24 @@ def test_real_ring_window_rates_use_copies_including_prefetch_and_zero_copy(fixe
         assert [window["h2d_completed_bytes_per_second"] for window in actual] == [332, 520, 12, 0]
     finally:
         case.runtime.close()
+
+
+@pytest.mark.parametrize("visible", ["0,1", "GPU-first,GPU-second"])
+@pytest.mark.parametrize("domain", ["0000", "00000000"])
+def test_gpu_locality_resolves_uppercase_nvml_buses(tmp_path, monkeypatch, visible, domain):
+    for bus, node in (("0000:7e:00.0", 0), ("0000:b1:00.0", 1)):
+        directory = tmp_path / bus
+        directory.mkdir()
+        (directory / "numa_node").write_text(str(node))
+
+    def sysfs_path(*parts):
+        return tmp_path / Path(*parts).relative_to("/sys/bus/pci/devices")
+
+    output = f"0, GPU-first, {domain}:7E:00.0\n1, GPU-second, {domain}:B1:00.0\n"
+    monkeypatch.setattr(subprocess, "check_output", lambda command: output.encode())
+    monkeypatch.setattr(observer, "Path", sysfs_path)
+    result = observer.gpu_locality(visible)
+    assert result == [
+        dict(index=0, uuid="GPU-first", pci_bus_id="0000:7e:00.0", numa_node=0),
+        dict(index=1, uuid="GPU-second", pci_bus_id="0000:b1:00.0", numa_node=1),
+    ]

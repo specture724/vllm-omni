@@ -237,7 +237,7 @@ def gpu_locality(visible: str) -> list[dict]:
         assert len(matches) == 1, ("allocated GPU cannot be resolved", token, devices)
         index, uuid, bus = matches[0]
         domain, rest = bus.split(":", 1)
-        bus = domain[-4:] + ":" + rest
+        bus = (domain[-4:] + ":" + rest).lower()
         node = int(Path("/sys/bus/pci/devices", bus, "numa_node").read_text())
         assert node >= 0, ("GPU NUMA node unavailable", uuid, bus)
         result.append(dict(index=int(index), uuid=uuid, pci_bus_id=bus, numa_node=node))
