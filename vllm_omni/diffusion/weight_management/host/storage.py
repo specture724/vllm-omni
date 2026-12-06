@@ -309,6 +309,14 @@ class CompositeHostStorage:
         except KeyError as error:
             raise WriteError("unknown host tensor", where=tensor_key) from error
 
+    def owned_interval(self, tensor_key: str) -> tuple[int, int] | None:
+        """Delegate thin ownership without exposing mapping internals to Loader."""
+        self._require_writable()
+        if tensor_key in self._shard_names:
+            assert self._shards is not None
+            return self._shards.owned_interval(tensor_key)
+        return None
+
     def note_written(self, tensor_key: str) -> None:
         """Record Loader-verified coverage without granting another owner's target."""
         self.view(tensor_key)

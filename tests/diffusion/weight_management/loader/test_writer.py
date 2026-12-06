@@ -224,6 +224,10 @@ class Storage:
             )
             offset += entry.nbytes
 
+    def owned_interval(self, name):
+        """Ordinary storage owns complete outputs."""
+        return None
+
     def note_written(self, name):
         assert name not in self.notes
         self.notes.append(name)
@@ -245,6 +249,10 @@ class Transaction:
 
     def target(self, name):
         return self.storage.views.get(name)
+
+    def write_partition(self, name):
+        """Use complete outputs in the existing storage double."""
+        return None
 
 
 @pytest.fixture

@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -12,7 +12,8 @@ import torch
 from torch import nn
 
 from vllm_omni.diffusion.weight_management.components import ComponentCatalog, TensorDecl
-from vllm_omni.diffusion.weight_management.errors import ConstructionError
+from vllm_omni.diffusion.weight_management.errors import ConstructionError, WriteError
+from vllm_omni.diffusion.weight_management.interfaces import WritePartition
 from vllm_omni.diffusion.weight_management.loader.manifest import WriteGroup
 
 
@@ -27,6 +28,27 @@ class QuantOutputSpec:
 
 
 @dataclass(frozen=True)
+class QuantInputWrite:
+    """One original loader's validated contiguous destination and lazy source."""
+
+    start: int
+    source: torch.Tensor
+
+
+class PartialQuantizer(Protocol):
+    """Produce only owned physical outputs from original lazy loader writes."""
+
+    def __call__(
+        self,
+        layer: QuantLayer,
+        inputs: Mapping[str, Sequence[QuantInputWrite]],
+        partitions: Mapping[str, WritePartition],
+        device: torch.device,
+    ) -> Mapping[str, torch.Tensor]:
+        """Preserve the registered method's exact statistics, bytes and runtime state."""
+
+
+@dataclass(frozen=True)
 class QuantizationSpec:
     """Original loader inputs and jointly produced final outputs for one method."""
 
@@ -35,6 +57,7 @@ class QuantizationSpec:
     identity: str
     tp_collective: bool = False
     kernel: str | None = None
+    partial: PartialQuantizer | None = None
 
 
 class QuantMethod(Protocol):
@@ -83,6 +106,7 @@ def _per_tensor_fp8(layer: nn.Module) -> QuantizationSpec:
         "fp8-per-tensor-static-amax-v1",
         collective,
         f"{type(method.fp8_linear).__module__}.{type(method.fp8_linear).__qualname__}",
+        partial=_partial_per_tensor_fp8,
     )
 
 
@@ -257,3 +281,108 @@ class QuantizationPlan:
                 }
             )
         return result
+
+
+@dataclass(frozen=True)
+class _WeightRun:
+    """A contiguous unpadded input rectangle and its owned padded output offset."""
+
+    start: int
+    stop: int
+    output: int
+    rows: int
+    width: int
+
+
+def _owned_weight_runs(n: int, k: int, padded_k: int, first: int, last: int) -> tuple[_WeightRun, ...]:
+    """Invert a physical padded interval using at most two boundary rows and one rectangle."""
+    if first == last:
+        return ()
+    runs = []
+    first_row, first_col = divmod(first, padded_k)
+    last_row, last_col = divmod(last, padded_k)
+    if first_col and first_row < n:
+        stop_col = min(k, last_col if last_row == first_row else padded_k)
+        if first_col < stop_col:
+            runs.append(_WeightRun(first_row * k + first_col, first_row * k + stop_col, 0, 1, stop_col - first_col))
+    begin = first_row + bool(first_col)
+    end = min(last_row, n)
+    if begin < end:
+        runs.append(_WeightRun(begin * k, end * k, begin * padded_k - first, end - begin, k))
+    if last_col and last_row < n and (last_row != first_row or not first_col):
+        width = min(last_col, k)
+        if width:
+            runs.append(_WeightRun(last_row * k, last_row * k + width, last_row * padded_k - first, 1, width))
+    return tuple(runs)
+
+
+def materialize_quant_input(
+    writes: Sequence[QuantInputWrite],
+    ranges: Sequence[tuple[int, int]],
+    dtype: torch.dtype,
+    device: torch.device,
+) -> torch.Tensor:
+    """Copy only selected source runs into one compact original-dtype allocation."""
+    values = torch.empty(sum(last - first for first, last in ranges), dtype=dtype, device=device)
+    cursor = 0
+    for first, last in ranges:
+        for write in writes:
+            begin = max(first, write.start)
+            end = min(last, write.start + write.source.numel())
+            if begin < end:
+                source = write.source.reshape(-1).narrow(0, begin - write.start, end - begin)
+                values.narrow(0, cursor + begin - first, end - begin).copy_(source)
+        cursor += last - first
+    return values
+
+
+def _partial_per_tensor_fp8(
+    layer: QuantLayer,
+    inputs: Mapping[str, Sequence[QuantInputWrite]],
+    partitions: Mapping[str, WritePartition],
+    device: torch.device,
+) -> Mapping[str, torch.Tensor]:
+    """Apply the registered native FP8 recipe to disjoint compact preweights."""
+    from vllm import _custom_ops as ops
+    from vllm.model_executor.layers.quantization.online.fp8 import _fp8_scale
+    from vllm.model_executor.layers.quantization.utils.quant_utils import amax_for_tp_weight_quant, weight_amax
+    from vllm.model_executor.utils import weights_already_processed
+
+    weight = layer.parameters["weight"]
+    n, k = weight.shape
+    output = next(output for output in layer.spec.outputs if output.name == "weight")
+    padded_k = output.shape[0]
+    partition = partitions["weight"]
+    first, last = partition.start // output.dtype.itemsize, partition.stop // output.dtype.itemsize
+    runs = _owned_weight_runs(n, k, padded_k, first, last)
+    values = materialize_quant_input(inputs["weight"], [(run.start, run.stop) for run in runs], weight.dtype, device)
+    amax = weight_amax(values).reshape(1) if values.numel() else torch.zeros(1, dtype=weight.dtype, device=device)
+    torch.distributed.all_reduce(amax, op=torch.distributed.ReduceOp.MAX, group=partition.group)
+    amax = amax_for_tp_weight_quant(amax, layer.spec.tp_collective)
+    scale = _fp8_scale(amax)
+    owned = torch.zeros(last - first, dtype=output.dtype, device=device)
+    if values.numel():
+        quantized, _ = ops.scaled_fp8_quant(values.reshape(1, -1), scale=scale)
+        cursor = 0
+        for run in runs:
+            target = owned.as_strided((run.rows, run.width), (padded_k, 1), run.output)
+            target.copy_(quantized.reshape(-1).narrow(0, cursor, run.stop - run.start).reshape(run.rows, run.width))
+            cursor += run.stop - run.start
+    result = {"weight": owned}
+    for output in layer.spec.outputs:
+        partition = partitions[output.name]
+        first, last = partition.start // output.dtype.itemsize, partition.stop // output.dtype.itemsize
+        if output.name == "weight_scale":
+            result[output.name] = scale.narrow(0, first, last - first)
+        elif output.name == "bias":
+            parameter = layer.parameters[output.name]
+            result[output.name] = materialize_quant_input(inputs[output.name], [(first, last)], parameter.dtype, device)
+        elif output.name != "weight":
+            raise WriteError("unsupported partial FP8 output", where=layer.name(output.name))
+    with weights_already_processed():
+        layer.method.process_weights_after_loading(layer.module)
+    layer.module.processed_weight_dims = (0, 1)
+    layer.module.quant_method.fp8_linear.logical_output_size = n
+    if padded_k != k or (n + 15) // 16 * 16 != n:
+        layer.parameters["weight"].weight_loader = layer.module.quant_method.fp8_linear.padded_weight_loader
+    return result

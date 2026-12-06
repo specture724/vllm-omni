@@ -627,14 +627,29 @@ producer flags and processing order on the actual TP CPU group before reading
 payloads. Mixed local-host/independent output groups fail preflight. Crossed
 independent elections that leave no complete producing TP cohort fail closed;
 cohort election needs further integration. Planned sharded output groups may
-mix real and meta host targets across dtype groups. A layer with any real output
-reads its actual preweights and processes once, copying each result only into
-its own target. Entirely meta sharded groups retain no-read dummy processing.
-Every output in a mixed group must be a planned host shard; partial plans and
-mixed local shared groups fail before payload reads. Actual TP groups compare
-the same any-real producer flags, without promoting entirely meta peers.
-Full H3 sharded inference needs further integration. The generic AllGather
-runtime is described below.
+mix real and meta host targets across dtype groups. Every output in a mixed
+group must be a planned host shard; partial plans and mixed local shared groups
+fail before payload reads.
+
+For thin shards, the registered native FP8/Cutlass producer captures original
+loader copies into meta preweights and processes layers in catalog order.
+Storage supplies authoritative tensor-relative physical ownership; the load
+transaction pairs it with the confirmed AllGather group. A full local interval
+and an empty interval both participate in the same partial protocol.
+Loader inverts transpose and static padding using at most two boundary rows
+and one rectangular source range, then retains only compact owned preweights.
+Shard MAX statistics precede the native conditional TP MAX, scale calculation
+and quantization operations. Only owned weight, scale, bias and padding bytes
+are written. Native preprocessed initialization preserves runtime dimensions,
+logical output width and the padded reload loader. Aliases and original
+packed/TP loaders retain their ordinary coverage and validation.
+
+Complete local, resident, HSDP and full-then-trim producers retain the complete
+method. Their real outputs require full preweights; entirely meta outputs use
+no-read dummy processing. Quantization work events distinguish owned processing
+from complete processing. Process-group timeouts and the existing startup
+confirmation bound peer failures; local abort and close add no collectives.
+The generic AllGather runtime is described below.
 
 `TransientNeed.quant_layer_bytes` describes preweights only. The native method
 also allocates FP8 output and possible padded output while preweights are live;
@@ -656,7 +671,9 @@ lifetimes, nested reads, meta consumers and component events.
 `loader/test_quant_multiproc.py` uses real Gloo TP groups to check statistics,
 order and read elision. `loader/test_quant_gpu.py` compares native FP8 bytes and
 runtime attributes for host/resident targets and checks native storage expiry
-across multiple layers while Loader remains alive. These tests do not establish
+across multiple layers while Loader remains alive. `loader/test_quant_partition.py`
+counts actual source, allocation and quantizer elements across thin owners and
+checks physical padding inversion without per-element index allocations. These tests do not establish
 full-model shared quantized inference or performance.
 
 ## Local host observations

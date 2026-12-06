@@ -215,11 +215,23 @@ class Offloader(Protocol):
         """Configure compilation targets after commit (step 12)."""
 
 
+@dataclass(frozen=True)
+class WritePartition:
+    """A thin tensor's owned physical byte interval and confirmed shard group."""
+
+    start: int
+    stop: int
+    group: ProcessGroup
+
+
 class LoadTransaction(Protocol):
     """Owner of the host storage and of every runtime resource until commit."""
 
     def target(self, tensor_key: str) -> torch.Tensor | None:
         """Write target for a host-resident tensor; None for device-resident or HSDP-managed tensors."""
+
+    def write_partition(self, tensor_key: str) -> WritePartition | None:
+        """Return thin shard ownership, including empty ownership; None means complete writes."""
 
     def commit(self, final_manifest: FinalManifest) -> OffloadRuntime:
         """Hand every resource over to the returned runtime; on failure resources stay here."""
@@ -277,6 +289,9 @@ class HostStorage(Protocol):
 
     def view(self, tensor_key: str) -> torch.Tensor:
         """Write target (or read-only view) for a tensor key."""
+
+    def owned_interval(self, tensor_key: str) -> tuple[int, int] | None:
+        """Return the thin tensor-relative byte interval, or None for complete writes."""
 
     def ranges(self, unit: Unit) -> list[MemoryRange]:
         """Byte ranges of one Unit in this process."""

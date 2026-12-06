@@ -26,10 +26,15 @@ from torch.utils._pytree import tree_flatten
 
 from vllm_omni.diffusion.model_loader.construct import BufferSource, WeightDeclaration
 from vllm_omni.diffusion.weight_management.errors import FinalizeError, LifecycleError, WeightStackError, WriteError
-from vllm_omni.diffusion.weight_management.interfaces import HostStorage, LoadTransaction, StartupContext
+from vllm_omni.diffusion.weight_management.interfaces import (
+    HostStorage,
+    LoadTransaction,
+    StartupContext,
+    WritePartition,
+)
 from vllm_omni.diffusion.weight_management.loader.catalog import _resolve
 from vllm_omni.diffusion.weight_management.loader.manifest import FinalEntry, FinalManifest, ManifestEntry
-from vllm_omni.diffusion.weight_management.loader.quant import QuantizationPlan, QuantLayer
+from vllm_omni.diffusion.weight_management.loader.quant import QuantInputWrite, QuantizationPlan, QuantLayer
 from vllm_omni.diffusion.weight_management.loader.reader import Preflight
 from vllm_omni.diffusion.weight_management.loader.rules.types import Initializer
 from vllm_omni.diffusion.weight_management.loader.transient import WriteTransientPeak
@@ -88,11 +93,20 @@ class _Binding:
     regions: list[tuple[int, int]] = field(default_factory=list)
     written: int = 0
     unallocated: bool = False
+    partition: WritePartition | None = None
+    sources: list[QuantInputWrite] | None = None
 
     @property
     def elements(self) -> int:
         """Return semantic elements, excluding gaps in strided storage."""
         return math.prod(self.entry.shape)
+
+    @property
+    def required_elements(self) -> int:
+        """Count physical owned writes or ordinary complete logical coverage."""
+        if self.partition is None:
+            return self.elements
+        return (self.partition.stop - self.partition.start) // self.tensor.element_size()
 
 
 class _WriteCoverage(TorchDispatchMode):
@@ -156,6 +170,14 @@ class _WriteCoverage(TorchDispatchMode):
                 continue
             if tensor.dtype != binding.entry.dtype:
                 self._fail("write changes the destination element dtype", binding.entry.name)
+            if binding.partition is not None:
+                first = (offset - begin) // tensor.element_size()
+                last = first + tensor.numel()
+                lower = binding.partition.start // tensor.element_size()
+                upper = binding.partition.stop // tensor.element_size()
+                if not tensor.is_contiguous() or first < lower or last > upper:
+                    self._fail("write escapes owned physical shard interval", binding.entry.name)
+                return binding, first, last
             if offset == begin and _layout(tensor) == _layout(binding.tensor):
                 return binding, 0, binding.elements
             if not tensor.is_contiguous() or not binding.tensor.is_contiguous():
@@ -200,6 +222,15 @@ class _WriteCoverage(TorchDispatchMode):
                 f"native writer supports at most {_MAX_INFLIGHT_SHARDED_TENSORS} in-flight sharded tensors",
                 ", ".join(sorted(inflight)),
             )
+        for binding, begin, end in regions:
+            if binding.sources is not None:
+                source = args[1] if len(args) > 1 else kwargs.get("src")
+                if (
+                    str(func) != "aten.copy_.default"
+                    or not isinstance(source, torch.Tensor)
+                    or source.numel() != end - begin
+                ):
+                    self._fail("partial quantization requires contiguous source copies", binding.entry.name)
         try:
             result = func(*args, **kwargs)
         except BaseException as exc:
@@ -209,15 +240,18 @@ class _WriteCoverage(TorchDispatchMode):
                 self.violations.append(error)
             raise
         for binding, begin, end in regions:
+            if binding.sources is not None:
+                source = args[1] if len(args) > 1 else kwargs["src"]
+                binding.sources.append(QuantInputWrite(begin, source))
             binding.regions.append((begin, end))
             binding.written += end - begin
             name = binding.entry.name
             if name in inflight:
-                if binding.written < binding.elements:
+                if binding.written < binding.required_elements:
                     self._incomplete_shards.add(name)
                 else:
                     self._incomplete_shards.discard(name)
-            if binding.written == binding.elements and binding.elements and binding.host:
+            if binding.written == binding.required_elements and binding.required_elements and binding.host:
                 self.storage.note_written(binding.entry.name)
         return result
 
@@ -321,7 +355,9 @@ class _WriteCoverage(TorchDispatchMode):
         if self.violations:
             raise self.violations[0]
         if complete:
-            missing = [binding.entry.name for binding in self.bindings.values() if binding.written != binding.elements]
+            missing = [
+                binding.entry.name for binding in self.bindings.values() if binding.written != binding.required_elements
+            ]
             if missing:
                 raise WriteError("incomplete native tensor writes: " + ", ".join(missing), where=", ".join(missing))
 
@@ -363,6 +399,7 @@ class NativeWriter:
         self._transients: WriteTransientPeak | None = None
         self._quant_slots: list[tuple[nn.Module, str, nn.Parameter | None]] = []
         self._preweights: dict[str, dict[str, _Binding]] = {}
+        self._partitions: dict[str, WritePartition] = {}
         self._tracker: _WriteCoverage | None = None
 
     def _bind(self, transaction: LoadTransaction, storage: HostStorage) -> None:
@@ -493,6 +530,21 @@ class NativeWriter:
         if host and target.is_meta:
             provenance = "out_of_range" if entry.name in self.preflight.sharded_names else "shared"
         self.bindings[entry.name] = _Binding(entry, target, host, _storage(target), provenance)
+        partition = transaction.write_partition(entry.name)
+        if partition is not None:
+            if not host or entry.name not in self.preflight.sharded_names:
+                raise WriteError("partial quantization requires planned host shards", where=entry.name)
+            if not 0 <= partition.start <= partition.stop <= entry.nbytes or any(
+                value % entry.dtype.itemsize for value in (partition.start, partition.stop)
+            ):
+                raise WriteError("invalid physical shard interval", where=entry.name)
+            self._partitions[entry.name] = partition
+
+    def _partial_quant(self, layer: QuantLayer) -> bool:
+        """Use one partial protocol for every member of a supported thin shard group."""
+        return layer.spec.partial is not None and all(
+            layer.name(output.name) in self._partitions for output in layer.spec.outputs
+        )
 
     def _quant_producer(self, layer: QuantLayer) -> bool:
         """Require real preweights for any real output, allowing mixed planned host shards."""
@@ -509,6 +561,10 @@ class NativeWriter:
             return
         for layer in self.quantization.layers:
             self._quant_producer(layer)
+            if self._partial_quant(layer):
+                for output in layer.spec.outputs:
+                    name = layer.name(output.name)
+                    self.bindings[name].partition = self._partitions[name]
             for name, parameter in layer.parameters.items():
                 self._quant_slots.append((layer.module, name, parameter))
                 backup = _parameter_like(parameter, torch.empty_like(parameter, device="meta"))
@@ -545,7 +601,7 @@ class NativeWriter:
         original = layer.loaders[name]
 
         def load(*args: object, **kwargs: object) -> object:
-            """Allocate on first entry and process immediately after the final preweight write."""
+            """Capture partial inputs and process complete producers after their final write."""
             assert self.quantization is not None
             if layer.complete:
                 raise WriteError("quantized layer received duplicate preweights", where=layer.path)
@@ -553,11 +609,16 @@ class NativeWriter:
             component = self.bindings[layer.name(layer.spec.outputs[0].name)].entry.component
             with self._transients.scope(component, (args, kwargs)):
                 if not layer.started:
-                    if any(other.started and not other.complete for other in self.quantization.layers):
+                    if any(
+                        other.started and not other.complete and not self._partial_quant(other)
+                        for other in self.quantization.layers
+                    ):
                         raise WriteError("checkpoint interleaves incomplete quantized layers", where=layer.path)
                     self._start_quant_layer(layer, tracker, coverage)
                 result = original(*args, **kwargs)
-                if all(binding.written == binding.elements for binding in self._preweights[layer.path].values()):
+                if not self._partial_quant(layer) and all(
+                    binding.written == binding.elements for binding in self._preweights[layer.path].values()
+                ):
                     self._finish_quant_layer(layer, tracker, coverage)
             return result
 
@@ -579,7 +640,7 @@ class NativeWriter:
         ranks = tuple(world.ranks.index(rank) for rank in group.ranks)
         if self.ctx.rank not in ranks or ranks[group.rank_in_group] != self.ctx.rank:
             raise WriteError("quantization TP group does not match replica rank coordinates")
-        vector = tuple((layer.path, self._quant_producer(layer)) for layer in layers)
+        vector = tuple((layer.path, self._partial_quant(layer) or self._quant_producer(layer)) for layer in layers)
         gathered: list[object] = [None] * group.world_size
         torch.distributed.all_gather_object(gathered, (ranks, vector), group=group.cpu_group)
         if any(value != (ranks, vector) for value in gathered):
@@ -587,7 +648,12 @@ class NativeWriter:
 
     def _start_quant_layer(self, layer: QuantLayer, tracker: _WriteCoverage, coverage: dict[str, _Binding]) -> None:
         """Materialize one layer outside permanent pools, retaining meta on nonproducers."""
-        meta = not self._quant_producer(layer)
+        partial = self._partial_quant(layer)
+        meta = partial or not self._quant_producer(layer)
+        component = self.bindings[layer.name(layer.spec.outputs[0].name)].entry.component
+        log_event(
+            logger, "quantization_work", component=component, layer=layer.path, mode="owned" if partial else "complete"
+        )
         inputs = {}
         for name, parameter in layer.parameters.items():
             target = torch.empty_like(parameter, device="meta" if meta else self.ctx.device)
@@ -604,7 +670,7 @@ class NativeWriter:
                 (),
                 False,
             )
-            binding = _Binding(entry, parameter, False, _storage(parameter), "self")
+            binding = _Binding(entry, parameter, False, _storage(parameter), "self", sources=[] if partial else None)
             inputs[name] = binding
             coverage[f"preweight:{layer.name(name)}"] = binding
         self._preweights[layer.path] = inputs
@@ -619,23 +685,55 @@ class NativeWriter:
         tracker.refresh()
         for name, parameter in layer.parameters.items():
             parameter.weight_loader = layer.loaders[name]
-        if meta:
+        partial = self._partial_quant(layer)
+        outputs = None
+        if partial:
+            assert layer.spec.partial is not None
+            outputs = layer.spec.partial(
+                layer,
+                {name: binding.sources or () for name, binding in self._preweights[layer.path].items()},
+                {output.name: self._partitions[layer.name(output.name)] for output in layer.spec.outputs},
+                self.ctx.device,
+            )
+        elif meta:
             for parameter in layer.parameters.values():
                 replacement = _parameter_like(parameter, torch.zeros_like(parameter, device=self.ctx.device))
                 torch.utils.swap_tensors(parameter, replacement)
-        layer.method.process_weights_after_loading(layer.module)
+        if not partial:
+            layer.method.process_weights_after_loading(layer.module)
         for output in layer.spec.outputs:
             binding = self.bindings[layer.name(output.name)]
-            result = getattr(layer.module, output.name, None)
-            if not isinstance(result, torch.Tensor) or _layout(result) != (output.shape, output.dtype, output.stride):
-                raise WriteError("quantization output does not match declared layout", where=binding.entry.name)
-            binding.tensor.copy_(result)
-            if binding.host and binding.elements == 0:
+            result = outputs[output.name] if outputs is not None else getattr(layer.module, output.name, None)
+            if partial:
+                if (
+                    not isinstance(result, torch.Tensor)
+                    or result.shape != (binding.required_elements,)
+                    or result.dtype != output.dtype
+                ):
+                    raise WriteError(
+                        "partial quantization output does not match owned interval", where=binding.entry.name
+                    )
+                partition = binding.partition
+                assert partition is not None
+                if binding.required_elements:
+                    target = binding.tensor.as_strided((binding.entry.nbytes // output.dtype.itemsize,), (1,))
+                    target.narrow(0, partition.start // output.dtype.itemsize, binding.required_elements).copy_(result)
+            else:
+                if not isinstance(result, torch.Tensor) or _layout(result) != (
+                    output.shape,
+                    output.dtype,
+                    output.stride,
+                ):
+                    raise WriteError("quantization output does not match declared layout", where=binding.entry.name)
+                binding.tensor.copy_(result)
+            if binding.host and binding.required_elements == 0:
                 assert self._storage is not None
                 self._storage.note_written(binding.entry.name)
             original = layer.parameters.get(output.name)
             if original is not None:
                 parameter = original
+            elif partial:
+                parameter = nn.Parameter(binding.tensor, requires_grad=False)
             elif isinstance(result, nn.Parameter):
                 parameter = result
             else:
@@ -798,6 +896,17 @@ class NativeWriter:
                             pass
                 if self.overlay is not None:
                     self.overlay.write_fixed(self.preflight.reader_state)
+                if self.quantization is not None:
+                    for layer in self.quantization.layers:
+                        if self._partial_quant(layer):
+                            if not layer.started or any(
+                                binding.written != binding.elements for binding in self._preweights[layer.path].values()
+                            ):
+                                raise WriteError("incomplete quantized preweights", where=layer.path)
+                            assert self._transients is not None
+                            component = self.bindings[layer.name(layer.spec.outputs[0].name)].entry.component
+                            with self._transients.scope(component, ()):
+                                self._finish_quant_layer(layer, tracker, coverage)
             if self.quantization is not None:
                 missing = [layer.path for layer in self.quantization.layers if not layer.complete]
                 if missing:
@@ -823,7 +932,7 @@ class NativeWriter:
             missing = [
                 name
                 for name, binding in self.bindings.items()
-                if binding.written != binding.elements and name not in initializers
+                if binding.written != binding.required_elements and name not in initializers
             ]
             if missing:
                 raise WriteError("incomplete native tensor writes: " + ", ".join(missing))
@@ -1170,6 +1279,7 @@ class NativeWriter:
         self.model = None
         self._quant_slots.clear()
         self._preweights.clear()
+        self._partitions.clear()
         self.quantization = None
         self.hsdp = None
         self.overlay = None

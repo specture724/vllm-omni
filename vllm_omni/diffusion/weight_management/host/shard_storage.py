@@ -162,6 +162,24 @@ class ShardHostStorage:
         except KeyError as error:
             raise WriteError("unknown shard tensor", where=tensor_key) from error
 
+    def owned_interval(self, tensor_key: str) -> tuple[int, int] | None:
+        """Expose authoritative thin ownership before sealing, including empty intervals."""
+        self._require_writable()
+        try:
+            tensor = self._tensors[tensor_key]
+        except KeyError as error:
+            raise WriteError("unknown shard tensor", where=tensor_key) from error
+        component = self._components[tensor.component]
+        if component.cold_start != "thin":
+            return None
+        for unit in component.units:
+            for group in unit.groups:
+                if any(extent.name == tensor_key for extent in group.layout.tensors):
+                    first = max(0, min(tensor.nbytes, group.owned_offset - tensor.offset))
+                    last = max(first, min(tensor.nbytes, group.owned_offset + group.owned_bytes - tensor.offset))
+                    return first, last
+        raise WriteError("shard tensor has no planned interval", where=tensor_key)
+
     def note_written(self, tensor_key: str) -> None:
         """Credit completion once and reclaim synchronously at threshold.
 

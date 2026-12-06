@@ -24,7 +24,7 @@ from vllm_omni.diffusion.weight_management.errors import (
     LifecycleError,
     PrepareError,
 )
-from vllm_omni.diffusion.weight_management.interfaces import HostStorage, StartupContext
+from vllm_omni.diffusion.weight_management.interfaces import HostStorage, StartupContext, WritePartition
 from vllm_omni.diffusion.weight_management.offload.guard import install_guard, owned_modules
 from vllm_omni.diffusion.weight_management.offload.hooks import install_hooks
 from vllm_omni.diffusion.weight_management.offload.plan import PlacementPlan, Transport, storage_span
@@ -331,6 +331,18 @@ class UnifiedLoadTransaction:
             assert self._storage is not None
             return self._storage.view(self._host_keys[tensor_key])
         return None
+
+    def write_partition(self, tensor_key: str) -> WritePartition | None:
+        """Pair storage's thin ownership with the existing confirmed transport group."""
+        self._require_open()
+        if self._plan.placement(tensor_key).residency != "host":
+            return None
+        assert self._storage is not None
+        interval = self._storage.owned_interval(self._host_keys[tensor_key])
+        if interval is None:
+            return None
+        component = self._plan._catalog.owner(self._host_keys[tensor_key])
+        return WritePartition(*interval, self._plan.group(component))
 
     def _validate(self, manifest: _FinalManifest) -> None:
         """Validate every entry and live alias before publishing any catalog fact."""

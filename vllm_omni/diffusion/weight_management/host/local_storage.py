@@ -106,6 +106,11 @@ class PrivateHostStorage:
         except KeyError as exc:
             raise WriteError("unknown host tensor", where=tensor_key) from exc
 
+    def owned_interval(self, tensor_key: str) -> tuple[int, int] | None:
+        """Private storage owns each complete tensor."""
+        self.view(tensor_key)
+        return None
+
     def note_written(self, tensor_key: str) -> None:
         """Record a completed Loader write; this does not infer partial write coverage."""
         self.view(tensor_key)
