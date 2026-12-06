@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""ZIP Torch sources share native lazy selection and source precedence."""
 
 from dataclasses import replace
 from types import SimpleNamespace

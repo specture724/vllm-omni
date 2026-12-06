@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Loading workers and meta materialization observations preserve lazy reads."""
 
 import logging
 import threading

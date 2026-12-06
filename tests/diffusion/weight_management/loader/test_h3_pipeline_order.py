@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Native pipeline component streams remain complete under AllGather scheduling."""
 
 import weakref
 from dataclasses import dataclass, replace
@@ -43,7 +42,6 @@ class ShardTransaction:
 
 
 def native_pipeline(root):
-    """Keep real native pipeline dispatch, packed QKV and complete encoder checks."""
     pipeline = MiniMaxH3Pipeline.__new__(MiniMaxH3Pipeline)
     nn.Module.__init__(pipeline)
     pipeline._unified_weights = True
@@ -166,7 +164,6 @@ def test_native_h3_pipeline_keeps_component_remainder_before_next_source(
                 head_dim=2,
             )
             if transfer == "allgather":
-                # The owned rank shard is half of this single-tensor Unit.
                 begin = rank * expected.numel() // 2
                 end = begin + expected.numel() // 2
                 assert torch.equal(block.attn.qkv_proj.weight.flatten()[begin:end], expected.flatten()[begin:end])

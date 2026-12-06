@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Checkpoint adapters run before delta fusion, rule conversion and native TP."""
 
 from dataclasses import replace
 from types import SimpleNamespace
