@@ -553,7 +553,6 @@ def stream_pcm_format_from_env(
     return max(sample_rate, 1), max(channels, 1)
 
 
-# Unified diffusion weight-stack snapshots and fixed label domains.
 DIFFUSION_WEIGHT_STACK_MEMORY_KEY = "weight_stack_memory"
 DIFFUSION_WORKER_PSS_BYTES = METRIC_PREFIX + "diffusion_worker_pss_bytes"
 DIFFUSION_MACHINE_PSS_BYTES = METRIC_PREFIX + "diffusion_machine_pss_bytes"

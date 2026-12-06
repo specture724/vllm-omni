@@ -1,5 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""Omni metric families alongside upstream vLLM metrics.
+
+The API-local weight snapshot collector replaces live worker samples while
+existing families retain their ordinary or multiprocess collection paths.
+"""
 
 from collections.abc import Iterator
 from threading import Lock

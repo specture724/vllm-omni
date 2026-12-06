@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Exercise API weight-memory removal with Prometheus selected before imports."""
 
 import os
 import subprocess
@@ -25,7 +24,6 @@ def test_api_weight_memory_lifecycle(tmp_path, multiprocess):
 
 
 def _exercise_exporter():
-    """Use the production publisher, death handler and API metrics factory."""
     import asyncio
 
     from fastapi import FastAPI
@@ -73,7 +71,6 @@ def _exercise_exporter():
         )
 
     def report(pss):
-        """Return one initialized rank's synthetic memory report."""
         return dict(
             rank=0,
             boot_id="boot",
@@ -86,11 +83,9 @@ def _exercise_exporter():
         )
 
     def values(rows, name, **labels):
-        """Select values by public metric name and labels."""
         return [s.value for s in rows if s.name == name and all(s.labels.get(k) == str(v) for k, v in labels.items())]
 
     def scrape():
-        """Check both public spellings, schemas, and unaffected metrics."""
         rows = []
         for path in ("/metrics", "/metrics/"):
             response = client.get(path, follow_redirects=False)
@@ -118,30 +113,23 @@ def _exercise_exporter():
         return rows[0]
 
     class Pool:
-        """Minimal membership state needed by the real lifecycle handlers."""
-
         def __init__(self):
             self.live = {0, 1}
 
         @property
         def live_num_replicas(self):
-            """Report membership for shutdown logging."""
             return len(self.live)
 
         def evict_replica(self, replica):
-            """Remove the dead replica from membership."""
             self.live.discard(replica)
 
         def shutdown_replica(self, replica):
-            """Release a replica during ordinary shutdown."""
             self.live.discard(replica)
 
         def live_replica_ids(self):
-            """Return remaining replica slots."""
             return sorted(self.live)
 
     async def run():
-        """Publish, remove, replace and stop workers through production paths."""
         metrics = OmniPrometheusMetrics(model)
         disabled = OmniPrometheusMetrics(model + "-disabled", log_stats=False)
         disabled.replace_weight_stack_memory({(0, 0): [report(999)]}, {"machine": 999})

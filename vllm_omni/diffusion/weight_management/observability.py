@@ -204,7 +204,6 @@ class MemoryReportCollector:
             try:
                 reports = await asyncio.shield(future)
             except asyncio.CancelledError:
-                # Engine teardown must wait for the actual worker RPC thread.
                 with contextlib.suppress(BaseException):
                     await asyncio.shield(future)
                 raise

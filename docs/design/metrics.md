@@ -58,7 +58,7 @@ Upstream per-engine metrics retain the `vllm:` prefix but are now registered by 
 
 ### Data Flow
 
-There are five independent paths for metric collection.
+There are six independent paths for metric collection.
 
 #### Path 1: Pipeline-level metrics (`vllm_omni:*`)
 

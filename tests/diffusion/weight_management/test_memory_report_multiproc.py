@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Real PSS apportions one shared host mapping across two workers."""
 
 import multiprocessing
 import os

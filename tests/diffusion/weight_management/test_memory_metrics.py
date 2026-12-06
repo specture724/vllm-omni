@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Memory snapshots use the existing metrics-only paths and real Gauge labels."""
 
 import asyncio
 from types import SimpleNamespace
@@ -287,7 +286,6 @@ def test_published_snapshot_is_immutable_and_coherent_across_threads():
     stop = Event()
 
     def publish():
-        """Replace complete worker and machine values while the other thread scrapes."""
         started.set()
         value = 0
         while not stop.is_set():
@@ -319,7 +317,6 @@ def test_shared_shutdown_clears_weight_snapshot_even_if_close_fails(mocker, clos
     from vllm_omni.engine.orchestrator import Orchestrator
 
     async def run():
-        """Drive the shared-runtime shutdown branch without loading a model."""
         model = "weight-memory-shared-shutdown"
         orch = Orchestrator(
             request_async_queue=asyncio.Queue(),
