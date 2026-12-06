@@ -435,6 +435,7 @@ class UnifiedLoader:
             model,
             self.context.declarations,
             self._quantization,
+            quant_layer_bytes=self._catalog.write_transient.quant_layer_bytes,
             overlay=self._overlay,
             finalization=self._finalization,
             hsdp=self._hsdp,

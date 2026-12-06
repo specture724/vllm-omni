@@ -9,6 +9,7 @@ from writes into bound destinations, never from their returned name sets.
 from __future__ import annotations
 
 import fnmatch
+import logging
 import math
 import traceback
 from collections.abc import Callable, Iterable, Iterator, Mapping
@@ -31,6 +32,7 @@ from vllm_omni.diffusion.weight_management.loader.manifest import FinalEntry, Fi
 from vllm_omni.diffusion.weight_management.loader.quant import QuantizationPlan, QuantLayer
 from vllm_omni.diffusion.weight_management.loader.reader import Preflight
 from vllm_omni.diffusion.weight_management.loader.rules.types import Initializer
+from vllm_omni.diffusion.weight_management.loader.transient import WriteTransientPeak
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.weight_management.loader.finalize import FinalizationPlan
@@ -38,6 +40,7 @@ if TYPE_CHECKING:
     from vllm_omni.diffusion.weight_management.loader.overlay import OverlayPlan
 
 _MAX_INFLIGHT_SHARDED_TENSORS = 2
+logger = logging.getLogger(__name__)
 
 
 def _storage(tensor: torch.Tensor) -> tuple[int, int]:
@@ -333,6 +336,7 @@ class NativeWriter:
         declarations: Mapping[int, WeightDeclaration],
         quantization: QuantizationPlan | None = None,
         *,
+        quant_layer_bytes: int,
         overlay: OverlayPlan | None = None,
         finalization: FinalizationPlan | None = None,
         hsdp: HSDPPlan | None = None,
@@ -354,6 +358,8 @@ class NativeWriter:
         self._written = False
         self._finalized = False
         self.quantization = quantization
+        self._quant_layer_bytes = quant_layer_bytes
+        self._transients: WriteTransientPeak | None = None
         self._quant_slots: list[tuple[nn.Module, str, nn.Parameter | None]] = []
         self._preweights: dict[str, dict[str, _Binding]] = {}
         self._tracker: _WriteCoverage | None = None
@@ -542,13 +548,16 @@ class NativeWriter:
             assert self.quantization is not None
             if layer.complete:
                 raise WriteError("quantized layer received duplicate preweights", where=layer.path)
-            if not layer.started:
-                if any(other.started and not other.complete for other in self.quantization.layers):
-                    raise WriteError("checkpoint interleaves incomplete quantized layers", where=layer.path)
-                self._start_quant_layer(layer, tracker, coverage)
-            result = original(*args, **kwargs)
-            if all(binding.written == binding.elements for binding in self._preweights[layer.path].values()):
-                self._finish_quant_layer(layer, tracker, coverage)
+            assert self._transients is not None
+            component = self.bindings[layer.name(layer.spec.outputs[0].name)].entry.component
+            with self._transients.scope(component, (args, kwargs)):
+                if not layer.started:
+                    if any(other.started and not other.complete for other in self.quantization.layers):
+                        raise WriteError("checkpoint interleaves incomplete quantized layers", where=layer.path)
+                    self._start_quant_layer(layer, tracker, coverage)
+                result = original(*args, **kwargs)
+                if all(binding.written == binding.elements for binding in self._preweights[layer.path].values()):
+                    self._finish_quant_layer(layer, tracker, coverage)
             return result
 
         return load
@@ -698,6 +707,10 @@ class NativeWriter:
             if self.hsdp is not None and self.hsdp.presharded:
                 self.hsdp.check_sources()
             self._bind(transaction, storage)
+            if self.quantization is not None and self.quantization.layers:
+                self._transients = WriteTransientPeak(
+                    self.ctx.device, (value.tensor for value in self.bindings.values())
+                )
             if self.hsdp is not None and self.hsdp.presharded:
                 self.hsdp.materialize_presharded(self.model, self.preflight.reader_state)
                 self._bind_hsdp_shards()
@@ -816,6 +829,15 @@ class NativeWriter:
             self._verify_bindings()
             self.preflight.reader_state.trap.check_violations()
             self._written = True
+            if self._transients is not None:
+                for component, peak in self._transients.peaks.items():
+                    logger.info(
+                        "write_transient_peak component=%s peak_bytes=%d quant_layer_bytes=%d",
+                        component,
+                        peak,
+                        self._quant_layer_bytes,
+                    )
+                self._transients = None
         except BaseException as exc:
             pending = [exc]
             if self._tracker is not None:
@@ -1132,6 +1154,7 @@ class NativeWriter:
         self.bindings.clear()
         self._written = False
         self._tracker = None
+        self._transients = None
         if self.overlay is not None:
             self.overlay.restore_wrappers()
 
@@ -1149,3 +1172,4 @@ class NativeWriter:
         self.hsdp = None
         self.overlay = None
         self._tracker = None
+        self._transients = None

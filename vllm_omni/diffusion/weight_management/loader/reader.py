@@ -42,6 +42,7 @@ from vllm_omni.diffusion.weight_management.loader.checkpoint import (
 from vllm_omni.diffusion.weight_management.loader.context import current_context
 from vllm_omni.diffusion.weight_management.loader.manifest import ExpectedManifest, metadata_digest
 from vllm_omni.diffusion.weight_management.loader.rules.types import RuleTable
+from vllm_omni.diffusion.weight_management.loader.transient import resume_materialization
 from vllm_omni.diffusion.weight_management.observability import log_event
 
 if TYPE_CHECKING:
@@ -466,7 +467,8 @@ def _materialize(value: Any) -> Any:
     )
     token = _FOR_META.set(_FOR_META.get() or for_meta)
     try:
-        return tree_map(read, value)
+        with resume_materialization():
+            return tree_map(read, value)
     finally:
         _FOR_META.reset(token)
 

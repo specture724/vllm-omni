@@ -641,6 +641,17 @@ also allocates FP8 output and possible padded output while preweights are live;
 resident final storage is allocated separately in the weights pool. The
 preweight bound does not claim to bound total GPU write peak.
 
+`loader/transient.py` observes actual execution-device transient storage during
+quantized writes. `write_transient_peak` emits once per quantized component,
+including zero: `peak_bytes` counts simultaneous distinct real storage capacities;
+`quant_layer_bytes` retains the catalog's preweights-only allowance. Permanent
+targets, meta/fake tensors and storage-less wrappers do not count. Weak storage
+references preserve view lifetimes without retaining allocations. Reader lazy
+materialization resumes only this observer so short-lived fusion/scratch tensors
+are visible without reactivating semantic write coverage. This is not whole-process
+physical RAM or a global allocator peak. `loader/test_transient.py` checks actual
+lifetimes, nested reads, meta consumers and component events.
+
 `loader/test_quant.py` exercises catalog, lazy-reader and final-storage behavior.
 `loader/test_quant_multiproc.py` uses real Gloo TP groups to check statistics,
 order and read elision. `loader/test_quant_gpu.py` compares native FP8 bytes and
