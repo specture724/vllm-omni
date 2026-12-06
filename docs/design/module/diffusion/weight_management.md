@@ -1033,6 +1033,23 @@ clears pending state. The current set also includes `MiniMaxH3ImagePipeline`,
 resident paths beyond the RFC's frozen table. These entries preserve legacy
 translation and do not activate or migrate these pipelines. An AST test
 checks the exact registered resident-path classes. Startup owns warnings.
+
+`policy/test_constructed_translation.py` compares actual legacy resolver roots
+and primary block identities with unified catalog/Unit placement on registered
+tiny generic and native H3 pipelines. It covers ordinary roots, aliases,
+nonstandard declared encoder names, no-block skips, structured controls,
+resident counts and the existing HSDP/other-role errors. Parser/schema corpora
+and the AST-derived resident registry remain separate existing checks.
+
+Native H3 declares only primary `blocks` as repeated DiT blocks. Its token
+refiner is a DiT remainder, which stays resident under the placement rules below;
+legacy DLO may give it an auxiliary ring. Tests inspect that placement without
+claiming complete legacy Unit equivalence. The existing lifecycle mapping is
+the sole exemption list. Its `legacy_vae_hint` keeps model/recipe/suggested fields,
+adds the lifecycle explanation, and suggests a custom policy selecting VAE.
+The test applies that suggested policy to the actual native structure. Runner
+startup requests these diagnostics only on rank zero; quiet policy queries do
+not emit them.
 Old invalid AllGather/count combinations retain the existing validation even
 without active DLO. Ignoring counts without DLO applies after that validation.
 

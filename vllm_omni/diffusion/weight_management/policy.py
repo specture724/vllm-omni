@@ -959,6 +959,10 @@ def startup_policy(config: object, *, log: bool) -> OffloadPolicy | None:
             model=model,
             recipe=LEGACY_VAE_LIFECYCLE_MODELS[model],
             suggested=suggested,
+            reason=(
+                "the legacy pipeline moves DiT or resident layers around VAE use; "
+                "the recipe selects vae with a custom policy"
+            ),
         )
 
     return resolved
