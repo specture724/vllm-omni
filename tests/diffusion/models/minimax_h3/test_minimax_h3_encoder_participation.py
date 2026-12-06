@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Native encoder input ownership and real ordered weight assembly."""
 
 from types import SimpleNamespace
 from unittest.mock import Mock

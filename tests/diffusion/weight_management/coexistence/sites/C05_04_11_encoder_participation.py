@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Register ordinary all-rank native encoder participation and input fanout."""
 
 ROW = "C05"
 PR = "04-11-encoder-participation"

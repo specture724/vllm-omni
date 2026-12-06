@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Register native H3 policy-owned AdaLN and upscaler placement branches."""
 
 ROW = "C03"
 PR = "04-11-native"
