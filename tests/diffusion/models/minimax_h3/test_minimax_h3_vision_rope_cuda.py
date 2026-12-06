@@ -12,13 +12,25 @@ from tests.helpers.mark import hardware_marks
 from vllm_omni.diffusion.models.minimax_h3 import encoder as encoder_module
 from vllm_omni.diffusion.weight_management.interfaces import WeightStack
 from vllm_omni.diffusion.weight_management.loader.context import StructureContext
+from vllm_omni.diffusion.weight_management.loader.loader import StructureFacts, _postcheck
 from vllm_omni.diffusion.weight_management.startup import clear_process_weight_stack, set_process_weight_stack
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, *hardware_marks(res={"cuda": "L4"}, num_cards=1)]
 
 
-@pytest.mark.parametrize("stack", [WeightStack.LEGACY, WeightStack.UNIFIED])
-def test_native_encoder_preserves_cuda_vision_rotary_state(stack, monkeypatch, tmp_path):
+@pytest.mark.parametrize(
+    "stack,construction_device,reference_device",
+    [
+        (WeightStack.LEGACY, "cpu", "cpu"),
+        (WeightStack.LEGACY, "cuda", "cuda"),
+        (WeightStack.UNIFIED, "cpu", "cpu"),
+        (WeightStack.UNIFIED, "cuda", "cpu"),
+    ],
+    ids=["legacy-cpu", "legacy-cuda", "unified-cpu", "unified-cuda"],
+)
+def test_native_encoder_preserves_vision_rotary_state(
+    stack, construction_device, reference_device, monkeypatch, tmp_path
+):
     config = Qwen3VLVisionConfig(
         depth=1,
         hidden_size=72,
@@ -30,24 +42,31 @@ def test_native_encoder_preserves_cuda_vision_rotary_state(stack, monkeypatch, t
     )
     Qwen3VLConfig(vision_config=config.to_dict()).save_pretrained(tmp_path)
     monkeypatch.setattr(encoder_module, "MiniMaxH3Qwen3VLTextModel", lambda *args, **kwargs: nn.Identity())
-    with torch.device("cuda"):
+    with torch.device(reference_device):
         reference = encoder_module.MiniMaxH3Qwen3VLVisionRotaryEmbedding(36)
     owner = object()
     set_process_weight_stack(stack, owner=owner)
     try:
         unified = stack is WeightStack.UNIFIED
-        with torch.device("cpu" if unified else "cuda"), StructureContext() if unified else nullcontext():
+        with (
+            torch.device(construction_device),
+            StructureContext() if unified else nullcontext() as context,
+        ):
             encoder = encoder_module.MiniMaxH3Qwen3VLEncoder(
                 str(tmp_path), device=torch.device("cuda"), load_model=True
             )
             rotary = encoder.vision.rotary_pos_emb
-            assert rotary._inv_freq.device.type == "cuda"
+            assert rotary._inv_freq.device.type == reference_device
             assert rotary._inv_freq.dtype == torch.float32
             assert torch.equal(rotary._inv_freq, reference._inv_freq)
             assert all(
-                parameter.is_meta if unified else parameter.device.type == "cuda" for parameter in encoder.parameters()
+                parameter.is_meta if unified else parameter.device.type == construction_device
+                for parameter in encoder.parameters()
             )
             assert torch.equal(rotary(64), reference(64))
+            if unified:
+                _postcheck(dict(encoder.named_modules()), frozenset(), StructureFacts())
+                context.check_violations()
             encoder.to(dtype=torch.float16)
             assert rotary._inv_freq.dtype == torch.float32
             assert torch.equal(rotary(64), reference(64))

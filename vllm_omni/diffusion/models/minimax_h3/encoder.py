@@ -1162,7 +1162,7 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
 
         ``encoder_group`` supplies TP coordinates and ``quant_config`` controls
         text linears. Unified parameters remain meta while the small FP32 vision
-        rotary table uses the execution device. Unsupported checkpoint
+        rotary table preserves native CPU construction arithmetic. Unsupported checkpoint
         quantization raises ``ValueError``.
         """
         super().__init__()
@@ -1220,7 +1220,7 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         _validate_encoder_quant_config(quant_config)
         dtype = torch.bfloat16
         self.vision = MiniMaxH3Qwen3VLVisionModel(
-            config.vision_config, rotary_device=device if self._unified_weights else None
+            config.vision_config, rotary_device=torch.device("cpu") if self._unified_weights else None
         )
         self.vision.to(dtype=dtype)
         self.text_model = MiniMaxH3Qwen3VLTextModel(
