@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Protocol
 from torch import float64, nn
 
 from vllm_omni.diffusion.weight_management.components import ComponentCatalog, pipeline_of
-from vllm_omni.diffusion.weight_management.errors import PlanningError, StackUnavailableError
+from vllm_omni.diffusion.weight_management.errors import PlanningError
 from vllm_omni.diffusion.weight_management.interfaces import HostStorage, OffloadRuntime, StartupContext, Topology
 from vllm_omni.diffusion.weight_management.offload.discovery import _expand_containers, _OwnedGraph, discover_blocks
 from vllm_omni.diffusion.weight_management.offload.layout import plan_rings, shard_layout
@@ -616,5 +616,7 @@ class UnifiedOffloader:
         return prepare_resident(self.ctx, model, plan, storage)
 
     def setup_compile(self, model: nn.Module, catalog: ComponentCatalog, runtime: OffloadRuntime) -> None:
-        """Reject compilation until the owning compile setup unit is implemented."""
-        raise StackUnavailableError("unified compilation requires RFC 04-8")
+        """Compile committed catalog targets through the generic setup boundary."""
+        from vllm_omni.diffusion.weight_management.offload.compile_setup import setup_compile
+
+        setup_compile(self.ctx, model, catalog, runtime)

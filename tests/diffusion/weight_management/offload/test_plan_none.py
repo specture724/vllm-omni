@@ -9,7 +9,7 @@ import torch
 
 from tests.diffusion.weight_management.offload.conftest import registered_catalog, topology
 from vllm_omni.diffusion.weight_management.components import ComponentCatalog, OverlaySlotDecl, TransientNeed
-from vllm_omni.diffusion.weight_management.errors import LifecycleError, PlanningError, StackUnavailableError
+from vllm_omni.diffusion.weight_management.errors import LifecycleError, PlanningError
 from vllm_omni.diffusion.weight_management.group import Point1Payload
 from vllm_omni.diffusion.weight_management.interfaces import RankFingerprints
 from vllm_omni.diffusion.weight_management.offload import HOOK_NAMES, Unit
@@ -89,13 +89,11 @@ def test_spans_aliases_hsdp_overlays_and_transients(resident):
         request.sharded["wrong"] = object()
 
 
-def test_incomplete_catalog_and_compile_fail_explicitly(resident):
+def test_incomplete_catalog_fails_explicitly(resident):
     r = resident
     catalog = ComponentCatalog({}, (), ownership_violations=("missing ownership",), dtype_violations=("wrong dtype",))
     with pytest.raises(PlanningError, match="missing ownership[\\s\\S]*wrong dtype"):
         r.offloader.plan(catalog, topology(), None)
-    with pytest.raises(StackUnavailableError, match="04-8"):
-        r.offloader.setup_compile(r.model, r.catalog, object())
 
 
 def test_actual_plan_signature_survives_point1_transport_serialization(resident):

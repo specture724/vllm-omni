@@ -481,6 +481,9 @@ class UnifiedLoadTransaction:
                 self._ledger.register(module, ResourceKind.HOOKS, restore)
             if self._plan.units or self._plan.triggers:
                 install_hooks(pipeline_of(self._plan._catalog), self._plan, runtime, self._ledger, self._ctx)
+            from vllm_omni.diffusion.weight_management.offload.compile_setup import register_residency
+
+            register_residency(self._plan._catalog, self._ledger)
             self._owned = ()
             runtime._ledger = self._ledger.transfer()
             from vllm_omni.diffusion.weight_management.observability import record_device_resources

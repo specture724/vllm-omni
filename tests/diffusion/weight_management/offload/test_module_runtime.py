@@ -12,9 +12,9 @@ from torch import nn
 
 from tests.diffusion.weight_management.fakes import make_startup_context
 from tests.diffusion.weight_management.offload import test_module_transaction as tx_cases
-from tests.diffusion.weight_management.offload.conftest import manifest_for, topology
+from tests.diffusion.weight_management.offload.conftest import manifest_for, registered_catalog, topology
 from vllm_omni.diffusion.hooks.base import HookRegistry, ModelHook
-from vllm_omni.diffusion.weight_management.components import ComponentCatalog, ComponentDecl, declare_components
+from vllm_omni.diffusion.weight_management.components import ComponentDecl, declare_components
 from vllm_omni.diffusion.weight_management.errors import RuntimeFault
 from vllm_omni.diffusion.weight_management.loader.catalog import build_catalog
 from vllm_omni.diffusion.weight_management.offload import runtime as runtime_module
@@ -286,7 +286,7 @@ def test_resident_hsdp_grad_mode_retains_tensor_version_counters(resident):
     """Switching runner grad-mode ownership must preserve existing HSDP no-grad semantics."""
     case = resident
     entry = replace(case.catalog.entries["body"], hsdp_managed=True)
-    catalog = ComponentCatalog({"body": entry}, ("body",))
+    catalog = registered_catalog(case.model, {"body": entry}, ("body",))
     plan = case.offloader.plan(catalog, topology(fs=4), None)
     plan.bind_groups({})
     tx = case.offloader.prepare_materialization(case.model, plan, case.storage)

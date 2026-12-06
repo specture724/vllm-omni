@@ -1686,9 +1686,10 @@ class MiniMaxH3Pipeline(
                 lightvae_decoder_path=lightvae_decoder_path,
                 stack_decode_tiles=od_config.vae_stack_tiles,
                 quantization_config=od_config.quantization_config,
-                allow_decoder_compile=vae_compile_allowed(
-                    bool(od_config.enforce_eager),
-                    current_omni_platform,
+                allow_decoder_compile=(
+                    False
+                    if self._unified_weights
+                    else vae_compile_allowed(bool(od_config.enforce_eager), current_omni_platform)
                 ),
             )
             audio_vae_factory = partial(

@@ -128,7 +128,7 @@ registered the catalog, then applies VAE settings to every selected VAE and SP
 hooks to every selected DiT before sealing construction. Legacy registry setup
 runs immediately. AR merged-LoRA discovery retains its original target list.
 The existing repeated-block query and role query provide the compile-selection
-seam; postcommit compile setup belongs to RFC 04-8.
+seam for the postcommit compilation boundary below.
 
 The generic memory-format rules select by module type/path, configuration and
 execution platform, and preserve their strides through allocation and writing.
@@ -838,7 +838,7 @@ start no collectives. `offload/test_plan_none.py`, `test_transaction.py`,
 
 Basic module transfers and execution use the transaction and runtime described
 below. Loader and private HWM supply final host storage and overlay attachment.
-Compilation remains deferred. Legacy defaults are unchanged; CPU telemetry
+Compilation follows committed residency as described below. Legacy defaults are unchanged; CPU telemetry
 substitutes do not establish native memory-pool behavior.
 
 ## Repeated-block discovery
@@ -1089,8 +1089,8 @@ yields local Units and retains sealed host bytes for a later request. Sleep
 yields Units before allocator sleep; wake permits fresh copies. Close drains
 copies and compute before dropping device storage, removes owned hooks/guards
 and closes host storage locally. Capture cannot load or yield managed Units.
-Rank-local rings use the fixed resources described below. AllGather execution
-and compilation remain unavailable.
+Rank-local rings use the fixed resources described below. AllGather execution follows the fixed ring path below. Compilation uses the
+committed catalog boundary described below.
 `offload/test_module_runtime.py` exercises real CPU forwards, nested failures,
 cache-hook composition, role transitions, thread ownership and sleep/wake.
 
@@ -1261,3 +1261,44 @@ tensor exporters retain the underlying pages. Offloader commit records merged
 registration bytes and fixed staging and device slots. Runtime close clears
 those counters. The worker's memory report only reads those records and PSS.
 See [memory metric semantics](../../metrics.md#path-6-weight-backend-memory).
+
+## Committed compilation boundary
+
+`offload/compile_setup.py` registers each committed component root in the weak
+residency table in `diffusion/compile.py`. Repeated targets come from the existing
+catalog query and container resolver; final catalog tensor metadata excludes
+empty blocks even when live nonresident tensors are placeholders. The resource
+ledger removes each record during HOOKS cleanup on close or aborted commit.
+Table values retain scalar facts and weak block references, so an unowned root
+or block is not kept alive by compilation metadata.
+
+The startup driver calls setup after commit. A pipeline's own setup runs inside
+its actual runtime gradient and execution contexts, including warmup forwards.
+Otherwise setup selects catalog DiT roots in declaration order. Full compilation
+calls each root's compile method; regional compilation builds every selected
+block callable before publishing the component. A setup failure leaves that
+component uncompiled and does not block later components. Dynamic compilation
+and existing graph-decode/denoise graph options retain their meanings.
+
+Unified immediate helpers and first lazy invocation reject missing residency
+registration. Constructing a compile_callable wrapper before commit is allowed.
+Mode resolution considers all component roots equal to, above, or below any
+requested module; every involved component must be resident for graph modes.
+No related component counts as resident. Nonresident reduce-overhead,
+max-autotune, or explicit graph options select default and disable both
+triton.cudagraphs and triton.cudagraph_trees, preserving unrelated options and
+logging the original mode. Torch rejects simultaneous mode and options, so
+removing mode selects its default while explicit options disable graphs.
+
+Unified regional and module helpers compile the original forward. HookRegistry
+dispatch and Offloader control remain outside the graph; matching fn_ref handles
+receive the compiled original. Unified callable compilation is lazy, and legacy
+helper/regional decisions retain their original eager setup behavior.
+
+Native H3 video permits generic postcommit DiT compilation. Its dense video VAE
+remains eager during unified construction, while the legacy VAE compile decision
+is unchanged. Independent native cache, backend, quantization and upscaler gates
+remain in force. Other model C12 migrations and weight-keyed caches are separate
+work. CPU eager-backend tests establish helper behavior and argument validity;
+real native H3 compiler and accelerator validation require a matching frozen
+source revision.

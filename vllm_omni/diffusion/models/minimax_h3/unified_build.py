@@ -86,8 +86,6 @@ def validate_native_profile(config: OmniDiffusionConfig, *, decoder: bool = Fals
     for key in ("controlnet_model_path", "kv_offload_config"):
         if getattr(config, key, None):
             unsupported.append(key)
-    if not config.enforce_eager:
-        unsupported.append("compiled execution (set enforce_eager=True)")
     if getattr(config, "cache_backend", None) not in (None, "none"):
         unsupported.append("cache_backend")
     if not decoder:

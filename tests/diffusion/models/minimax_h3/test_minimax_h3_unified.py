@@ -71,13 +71,18 @@ def _config(**overrides):
         ({"cache_config": {}}, "minimax_h3_adaln_cache=False"),
         ({"cache_config": {"minimax_h3_adaln_cache": False, "minimax_h3_adaln_offload": True}}, "adaln_offload"),
         ({"task_type": "ref2va"}, "select fl2va"),
-        ({"enforce_eager": False}, "enforce_eager=True"),
     ],
 )
 def test_native_profile_rejects_unsupported_options_before_tensor_reads(unified, overrides, match):
     with StructureContext() as context:
         with pytest.raises(ConstructionError, match=match):
             validate_native_profile(_config(**overrides))
+        context.check_violations()
+
+
+def test_native_profile_accepts_postcommit_generic_compilation(unified):
+    with StructureContext() as context:
+        validate_native_profile(_config(enforce_eager=False))
         context.check_violations()
 
 
@@ -313,6 +318,7 @@ def test_native_qwen_builds_50_custom_layers_without_weight_reads(unified, tmp_p
 
 
 @pytest.mark.parametrize("stack,tp_size", [("unified", 1), ("legacy", 1), ("unified", 2)])
+@pytest.mark.parametrize("enforce_eager", [True, False])
 @pytest.mark.parametrize(
     "additional_config,expected_cudnn_sdp",
     [
@@ -325,7 +331,7 @@ def test_native_qwen_builds_50_custom_layers_without_weight_reads(unified, tmp_p
     ids=["default", "disabled", "none", "integer", "string"],
 )
 def test_encoder_weight_structure_preserves_execution_ownership(
-    monkeypatch, tmp_path, stack, tp_size, additional_config, expected_cudnn_sdp
+    monkeypatch, tmp_path, stack, tp_size, additional_config, expected_cudnn_sdp, enforce_eager
 ):
     from tests.diffusion.weight_management.fakes import make_startup_context
     from tests.diffusion.weight_management.offload.conftest import topology
@@ -364,7 +370,10 @@ def test_encoder_weight_structure_preserves_execution_ownership(
         save_file({"weight": torch.ones(2, 2)}, folder / "model.safetensors")
     monkeypatch.setattr(h3, "MiniMaxH3DiTModel", DiT)
     monkeypatch.setattr(h3, "MiniMaxH3Qwen3VLEncoder", Encoder)
-    monkeypatch.setattr(h3, "MiniMaxH3VideoVAE", lambda *a, **k: None)
+    video_vae = Mock(return_value=None)
+    monkeypatch.setattr(h3, "MiniMaxH3VideoVAE", video_vae)
+    compile_allowed = Mock(return_value=not enforce_eager)
+    monkeypatch.setattr(h3, "vae_compile_allowed", compile_allowed)
     monkeypatch.setattr(h3, "MiniMaxH3AudioVAE", lambda *a, **k: None)
     monkeypatch.setattr(h3, "get_local_device", lambda: torch.device("cpu"))
     monkeypatch.setattr(h3.Qwen2TokenizerFast, "from_pretrained", Mock())
@@ -383,7 +392,7 @@ def test_encoder_weight_structure_preserves_execution_ownership(
     config = OmniDiffusionConfig(
         model=str(root),
         task_type="fl2va",
-        enforce_eager=True,
+        enforce_eager=enforce_eager,
         cache_config={"minimax_h3_adaln_cache": False},
         weight_backend=stack,
         additional_config=additional_config,
@@ -410,6 +419,8 @@ def test_encoder_weight_structure_preserves_execution_ownership(
                         h3.MiniMaxH3Pipeline(od_config=config)
                     return
                 pipeline = h3.MiniMaxH3Pipeline(od_config=config)
+                assert video_vae.call_args.kwargs["allow_decoder_compile"] is (stack == "legacy" and not enforce_eager)
+                assert bool(compile_allowed.call_count) is (stack == "legacy")
                 assert pipeline.text_encoder.cudnn_sdp is expected_cudnn_sdp
                 assert pipeline.text_encoder_group is execution_group
                 assert pipeline.text_encoder.is_loaded == (stack == "unified" or rank < tp_size)
