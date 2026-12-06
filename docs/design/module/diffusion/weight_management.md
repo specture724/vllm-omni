@@ -135,8 +135,11 @@ execution platform, and preserve their strides through allocation and writing.
 Wan-specific rule tables and fast-path layout/restoration changes remain part
 of the excluded Wan model migration. This scope migrates only native H3 video;
 its optional cache guards remain until those producers exist.
-Dynamic LoRA now has a structure producer in `loader/overlay.py`. It wraps all
-supported selected linears on meta, records canonical names, and declares slots
+Dynamic LoRA now has a structure producer in `loader/overlay.py`. It resolves
+declared module roots through ordinary objects, discovers supported linears within
+each selected root, and preserves registered and declared aliases during wrapper
+installation, native writes, restoration, and failure cleanup. It wraps selected
+linears on meta, records canonical names, and declares slots
 outside the base manifest. Offloader commit binds the permanent slot tensors
 through the catalog's weak pipeline lookup. The shared manager uses those
 wrappers and tensors without rank growth or placement decisions. Adapter cache
@@ -417,8 +420,8 @@ Buffers use detached views so later placeholder rebinding releases host storage
 without retaining the backing view's base tensor.
 Wrong target layouts, invalid host devices, and overlapping canonical storage
 ranges fail before writing. Shape/dtype/stride-correct meta host targets retain
-observed write coverage without reading lazy payloads. Fixed overlays and general
-finalization replacement tensors remain unsupported by this materializer.
+observed write coverage without reading lazy payloads. General finalization
+replacement tensors remain unsupported by this materializer.
 
 Declared writers, module `load_weights`, and the native pipeline's existing
 `load_weights` consume the lazy streams. The generic path uses existing

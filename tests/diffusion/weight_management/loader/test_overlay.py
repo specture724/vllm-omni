@@ -236,39 +236,44 @@ def test_loader_writes_original_names_then_restores_wrappers(unified, tmp_path, 
 
 
 class FixedPipeline(nn.Module):
-    def __init__(self, root, location, format, dynamic=False, target="proj_in"):
+    def __init__(self, root, location, format, dynamic=False, target="proj_in", ordinary=False):
         super().__init__()
         from vllm_omni.diffusion.model_loader.construct import WeightSource, declare_weights
         from vllm_omni.diffusion.weight_management.components import AdapterLocation, FixedAdapter
 
-        self.transformer = nn.Module()
+        component = nn.Module()
         if dynamic:
-            self.transformer.proj_in = ReplicatedLinear(3, 4, bias=False, disable_tp=True, return_bias=False)
+            component.proj_in = ReplicatedLinear(3, 4, bias=False, disable_tp=True, return_bias=False)
         else:
-            self.transformer.proj_in = nn.Linear(3, 4, bias=False)
-        self.transformer.alias = self.transformer.proj_in
+            component.proj_in = nn.Linear(3, 4, bias=False)
+        component.alias = component.proj_in
+        if ordinary:
+            self.policy = SimpleNamespace(model=component)
+        else:
+            self.transformer = component
         declare_components(
             self,
             [
                 ComponentDecl(
                     "dit",
                     "dit",
-                    "transformer",
+                    "policy.model" if ordinary else "transformer",
                     fixed_adapters=(
                         FixedAdapter("phase", AdapterLocation(str(location), None, None, format), (target,), "overlay"),
                     ),
                 )
             ],
         )
-        declare_weights(self.transformer, sources=WeightSource(str(root), files=("base.safetensors",)))
+        declare_weights(component, sources=WeightSource(str(root), files=("base.safetensors",)))
 
 
 @pytest.mark.parametrize("format", ["ltx_phase", "longcat_dmd"])
 @pytest.mark.parametrize("dynamic", [False, True])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("target", ["proj_in", "alias"])
+@pytest.mark.parametrize("ordinary", [False, True])
 def test_fixed_loader_content_outputs_enablement_and_dynamic_coexistence(
-    unified, tmp_path, monkeypatch, format, dynamic, dtype, target
+    unified, tmp_path, monkeypatch, format, dynamic, dtype, target, ordinary
 ):
     from dataclasses import replace
 
@@ -308,13 +313,17 @@ def test_fixed_loader_content_outputs_enablement_and_dynamic_coexistence(
         lora_path=None,
     )
     loader = UnifiedLoader(replace(make_startup_context(), od_config=config, vllm_config=VllmConfig()))
-    monkeypatch.setattr(loader, "_construct", lambda: FixedPipeline(tmp_path, location, format, dynamic, target))
+    monkeypatch.setattr(
+        loader, "_construct", lambda: FixedPipeline(tmp_path, location, format, dynamic, target, ordinary)
+    )
     try:
         model, catalog = loader.build_structure()
-        layer = model.transformer.proj_in
+        component = model.policy.model if ordinary else model.transformer
+        layer = component.proj_in
         assert isinstance(layer, FixedOverlayLinear)
-        assert layer is model.transformer.alias
-        assert catalog.wrapped_layers == ("transformer.proj_in",)
+        assert layer is component.alias
+        root_path = "policy.model" if ordinary else "transformer"
+        assert catalog.wrapped_layers == (root_path + ".proj_in",)
         assert all(parameter.is_meta for parameter in model.parameters())
         fixed = [tensor for tensor in catalog.entries["dit"].tensors if tensor.kind == "fixed_overlay"]
         assert len(fixed) == (3 if format == "ltx_phase" else 6)
@@ -325,7 +334,7 @@ def test_fixed_loader_content_outputs_enablement_and_dynamic_coexistence(
         storage = Storage(preflight.expected_manifest, names)
         loader.write(model, storage, Transaction(storage))
         loader.finalize(model, storage)
-        assert model.transformer.proj_in is layer
+        assert component.proj_in is layer
         if dynamic:
             layer.base_layer.base_layer._cpu_skip_gemm_dispatch = True
             layer.base_layer.base_layer.quant_method.process_weights_after_loading(layer.base_layer.base_layer)

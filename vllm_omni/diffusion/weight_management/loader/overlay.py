@@ -26,6 +26,7 @@ from vllm_omni.lora.binding import from_layer_diffusion
 from vllm_omni.lora.manager import LoRAManager
 
 if TYPE_CHECKING:
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
     from vllm_omni.diffusion.weight_management.loader.adapters.types import AdapterEntry, AdapterManifest, LowRank
     from vllm_omni.diffusion.weight_management.loader.reader import NativeReader
 
@@ -45,7 +46,7 @@ def canonical_name(path: str, wrapped_layers: tuple[str, ...], depths: Mapping[s
     return ".".join(result)
 
 
-def dynamic_lora_spec(config: Any, *, startup_fused: bool = False) -> DynamicLoraSpec | None:
+def dynamic_lora_spec(config: OmniDiffusionConfig, *, startup_fused: bool = False) -> DynamicLoraSpec | None:
     """Resolve the flag or PEFT startup rank without reading adapter payloads."""
     path = None if startup_fused else getattr(config, "lora_path", None)
     peft = getattr(config, "lora_backend", "peft") == "peft"
@@ -94,7 +95,7 @@ def dynamic_lora_spec(config: Any, *, startup_fused: bool = False) -> DynamicLor
 class OverlayPlan:
     """Own wrapper objects until Loader finishes writing; catalog retains metadata only."""
 
-    def __init__(self, pipeline: nn.Module, config: Any) -> None:
+    def __init__(self, pipeline: nn.Module, config: OmniDiffusionConfig) -> None:
         """Wrap all discovered replaceable linears using meta A/B tensors."""
         self.pipeline = pipeline
         self.dynamic_lora = dynamic_lora_spec(config, startup_fused=bool(getattr(pipeline, "lora_is_fused", False)))
@@ -106,13 +107,34 @@ class OverlayPlan:
         self._exposed = False
         self.overlay_slots: tuple[OverlaySlotDecl, ...] = ()
         self.overlay_tensors: tuple[torch.Tensor, ...] = ()
-        if self.dynamic_lora is None:
-            self._fixed(config)
-            return
-        supported = LoRAManager._compute_supported_lora_modules(pipeline)
         declarations = _DECLARATIONS.get(pipeline)
         if declarations is None:
             declarations = _infer(pipeline)
+        declared_roots = {
+            path: _resolve(pipeline, path)
+            for declaration in declarations
+            for path in ((declaration.path,) if isinstance(declaration.path, str) else declaration.path)
+        }
+        declared_roots.update(
+            (path, _resolve(pipeline, path)) for path in getattr(pipeline, "_lora_components", ()) or ()
+        )
+        self._layers: dict[str, nn.Module] = {}
+        self._locations: dict[str, tuple[object, str]] = {}
+        for root_path, root in (*declared_roots.items(), ("", pipeline)):
+            if not isinstance(root, nn.Module):
+                continue
+            for name, layer in root.named_modules(remove_duplicate=False):
+                path = f"{root_path}.{name}" if root_path and name else root_path or name
+                self._layers.setdefault(path, layer)
+                if name:
+                    parent, _, child = name.rpartition(".")
+                    self._locations.setdefault(path, (root.get_submodule(parent), child))
+                elif root_path:
+                    parent, _, child = root_path.rpartition(".")
+                    self._locations.setdefault(path, (_resolve(pipeline, parent), child))
+        if self.dynamic_lora is None:
+            self._fixed(config)
+            return
         roots = [
             path
             for declaration in declarations
@@ -124,23 +146,24 @@ class OverlayPlan:
             self.dynamic_lora.slot_rank, max_loras=1, lora_dtype=config.dtype, fully_sharded_loras=False
         )
         seen: set[int] = set()
-        aliases: dict[int, nn.Module] = {}
+        aliases: dict[int, list[str]] = {}
+        for path, layer in self._layers.items():
+            aliases.setdefault(id(layer), []).append(path)
         slots = []
         tensors = []
         for root_path in dict.fromkeys(roots):
-            root = _resolve(pipeline, root_path)
+            root = declared_roots[root_path]
             if not isinstance(root, nn.Module):
                 continue
-            for name, layer in tuple(root.named_modules(remove_duplicate=False)):
-                path = f"{root_path}.{name}" if root_path and name else root_path or name
+            supported = LoRAManager._compute_supported_lora_modules(root)
+            for path, layer in tuple(self._layers.items()):
+                if path != root_path and not path.startswith(root_path + ".") and root_path:
+                    continue
                 if id(layer) in seen:
-                    wrapper = aliases.get(id(layer))
-                    if wrapper is not None:
-                        replace_submodule(pipeline, path, wrapper)
-                        self._all_wrappers[path] = wrapper
                     continue
                 seen.add(id(layer))
-                if path.rsplit(".", 1)[-1] not in supported:
+                name = path[len(root_path) :].removeprefix(".")
+                if name.rsplit(".", 1)[-1] not in supported:
                     continue
                 packed = LoRAManager._get_packed_modules_list(layer)
                 select = getattr(pipeline, "_get_diffusion_lora_packed_modules", None)
@@ -152,9 +175,9 @@ class OverlayPlan:
                 if wrapper is layer or not isinstance(wrapper, BaseLayerWithLoRA):
                     continue
                 self.wrappers[path] = wrapper
-                self._all_wrappers[path] = wrapper
-                aliases[id(layer)] = wrapper
-                replace_submodule(pipeline, path, wrapper)
+                for alias in aliases[id(layer)]:
+                    self._all_wrappers[alias] = wrapper
+                    self._replace(alias, wrapper)
                 for kind in ("lora_a", "lora_b"):
                     for index, tensor in enumerate(getattr(wrapper, kind + "_stacked")):
                         if not tensor.is_meta:
@@ -165,7 +188,16 @@ class OverlayPlan:
         self.overlay_tensors = tuple(tensors)
         self._fixed(config)
 
-    def _fixed(self, config: Any) -> None:
+    def _replace(self, path: str, layer: nn.Module) -> None:
+        """Mutate a captured parent, including declared roots behind ordinary objects."""
+        parent, name = self._locations[path]
+        if isinstance(parent, nn.Module):
+            replace_submodule(parent, name, layer)
+        else:
+            setattr(parent, name, layer)
+        self._layers[path] = layer
+
+    def _fixed(self, config: OmniDiffusionConfig) -> None:
         """Resolve registry manifests and install fixed factors as base content."""
         declarations = _DECLARATIONS.get(self.pipeline, ())
         if not any(adapter.apply == "overlay" for decl in declarations for adapter in decl.fixed_adapters):
@@ -243,14 +275,10 @@ class OverlayPlan:
                             packed = LoRAManager._get_packed_modules_list(original)
                             wrapper = FixedOverlayLinear(layer, term.a.header.shape[0], config.dtype, packed)
                             self.wrappers[canonical] = wrapper
-                            aliases.extend(
-                                path
-                                for path, module in self.pipeline.named_modules(remove_duplicate=False)
-                                if module is layer
-                            )
+                            aliases.extend(path for path, module in self._layers.items() if module is layer)
                             for alias in dict.fromkeys(aliases):
                                 self._all_wrappers[alias] = wrapper
-                                replace_submodule(self.pipeline, alias, wrapper)
+                                self._replace(alias, wrapper)
                             layer = wrapper
                         a = torch.empty(term.a.header.shape, device="meta", dtype=config.dtype)
                         b = torch.empty(term.b.header.shape, device="meta", dtype=config.dtype)
@@ -347,7 +375,7 @@ class OverlayPlan:
                 if isinstance(base, BaseLayerWithLoRA):
                     base = base.base_layer
                 base.add_module("fixed_overlays", wrapper.fixed_overlays)
-            replace_submodule(self.pipeline, path, base)
+            self._replace(path, base)
         self._exposed = True
 
     def restore_wrappers(self) -> None:
@@ -360,7 +388,7 @@ class OverlayPlan:
                 if isinstance(base, BaseLayerWithLoRA):
                     base = base.base_layer
                 base._modules.pop("fixed_overlays", None)
-            replace_submodule(self.pipeline, path, wrapper)
+            self._replace(path, wrapper)
         self._exposed = False
 
 
