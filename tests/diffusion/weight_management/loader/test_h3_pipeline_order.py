@@ -4,6 +4,7 @@
 
 import weakref
 from dataclasses import dataclass, replace
+from itertools import groupby
 
 import pytest
 import torch
@@ -193,3 +194,122 @@ def test_native_h3_pipeline_still_rejects_invalid_source_streams(tmp_path, names
         pipeline.load_weights(
             (name, torch.ones(4, 2) if name.startswith("text_encoder.") else torch.ones(4)) for name in names
         )
+
+
+class NestedPipeline(nn.Module):
+    def __init__(self, root):
+        super().__init__()
+        self.model = nn.Module()
+        for name in ("dit", "text_encoder"):
+            component = nn.Module()
+            component.blocks = nn.ModuleList([nn.Linear(PAGE // 16, 4, bias=False) for _ in range(2)])
+            component.tail = nn.Parameter(torch.empty(4), requires_grad=False)
+            setattr(self.model, name, component)
+        self.weights_sources = [
+            DiffusersPipelineLoader.ComponentSource(
+                model_or_path=str(root),
+                allow_patterns_overrides=[file],
+                prefix=prefix,
+                subfolder=None,
+                revision=None,
+            )
+            for file, prefix in (("dit.safetensors", "model.dit."), ("encoder.safetensors", "model.text_encoder."))
+        ]
+        self.loaded_groups: list[str] = []
+        declare_components(
+            self,
+            (
+                ComponentDecl("dit", "dit", "model.dit", repeated_blocks=("blocks",)),
+                ComponentDecl("encoder", "text_encoder", "model.text_encoder", repeated_blocks=("blocks",)),
+            ),
+        )
+
+    def load_weights(self, weights):
+        parameters = dict(self.named_parameters())
+        loaded = set()
+
+        def source_prefix(item):
+            return next(source.prefix for source in self.weights_sources if item[0].startswith(source.prefix))
+
+        for prefix, group in groupby(weights, source_prefix):
+            assert prefix not in self.loaded_groups, "component loader is not reentrant"
+            self.loaded_groups.append(prefix)
+            own = set()
+            for name, value in group:
+                parameters[name].copy_(value)
+                own.add(name)
+            assert own == {name for name in parameters if name.startswith(prefix)}, "incomplete source group"
+            loaded.update(own)
+        return loaded
+
+
+@pytest.mark.parametrize("transfer", [None, "rank-local", "allgather"])
+@pytest.mark.parametrize("rank", [0, 1])
+def test_nested_pipeline_source_prefixes_keep_complete_component_streams(
+    tmp_path, monkeypatch, unified, transfer, rank
+):
+    weights = {f"blocks.{index}.weight": torch.full((4, PAGE // 16), index + 1.0) for index in range(2)}
+    weights["tail"] = torch.arange(4.0)
+    save_file(weights, tmp_path / "dit.safetensors")
+    save_file(weights, tmp_path / "encoder.safetensors")
+    loader = loader_for(tmp_path, monkeypatch, lambda: NestedPipeline(tmp_path))
+    loader.ctx = replace(loader.ctx, rank=rank, world_size=2)
+    storage = None
+    try:
+        model, catalog = loader.build_structure()
+        plan = None
+        if transfer is not None:
+            document = parse_policy_choice(
+                None,
+                {"components": {name: {"mode": "layer", "weight_transfer": transfer} for name in ("dit", "encoder")}},
+                host=HostPolicy(True, 0),
+            )
+            base = topology()
+            plan = UnifiedOffloader(loader.ctx).plan(
+                catalog, replace(base, world_size=2, coordinates=base.coordinates * 2), document
+            )
+        preflight = loader.preflight(catalog, plan)
+        names = tuple(name for name, _ in preflight.reader_state.iter_tensors(pipeline=True))
+        source_refs: list[weakref.ReferenceType[torch.Tensor]] = []
+        read = preflight.reader_state._read
+
+        def record(file, header, selection):
+            assert not any(ref() is not None for ref in source_refs)
+            value = read(file, header, selection)
+            source_refs.append(weakref.ref(value))
+            return value
+
+        monkeypatch.setattr(preflight.reader_state, "_read", record)
+        if transfer == "allgather":
+            _, storage = allocate(preflight, plan)
+            transaction = ShardTransaction(storage, preflight.sharded_names)
+        else:
+            storage = Storage(preflight.expected_manifest, ())
+            transaction = Transaction(storage)
+        loader.write(model, storage, transaction)
+        final = loader.finalize(model, storage)
+        assert {entry.name for entry in final.entries} == set(names)
+        assert model.loaded_groups == ["model.dit.", "model.text_encoder."]
+        assert names == (
+            "model.dit.blocks.0.weight",
+            "model.dit.blocks.1.weight",
+            "model.dit.tail",
+            "model.text_encoder.blocks.0.weight",
+            "model.text_encoder.blocks.1.weight",
+            "model.text_encoder.tail",
+        )
+        assert not any(ref() is not None for ref in source_refs)
+        for component in (model.model.dit, model.model.text_encoder):
+            assert torch.equal(component.tail, weights["tail"])
+            for index, block in enumerate(component.blocks):
+                expected = weights[f"blocks.{index}.weight"]
+                if transfer == "allgather":
+                    begin = rank * expected.numel() // 2
+                    end = begin + expected.numel() // 2
+                    assert torch.equal(block.weight.flatten()[begin:end], expected.flatten()[begin:end])
+                else:
+                    assert torch.equal(block.weight, expected)
+    finally:
+        loader.close()
+        if storage is not None and hasattr(storage, "close"):
+            storage.close()

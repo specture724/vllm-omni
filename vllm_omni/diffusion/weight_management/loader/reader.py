@@ -1124,13 +1124,22 @@ class NativeReader:
                 yield name, values[name]
             return
         values = self._values(binding, self.streams, pipeline=pipeline)
-        namespaces = dict.fromkeys(name.partition(".")[0] for name in values)
+        prefixes = {_format_namespace(stream) for stream in self.streams if stream.pipeline} - {""}
+        namespace_by_name = {
+            name: max(
+                (prefix for prefix in prefixes if name.startswith(prefix)),
+                key=len,
+                default=name.partition(".")[0],
+            )
+            for name in values
+        }
+        namespaces = dict.fromkeys(namespace_by_name.values())
         namespace_order = {name: index for index, name in enumerate(namespaces)}
         names = (
             sorted(
                 values,
                 key=lambda name: (
-                    namespace_order[name.partition(".")[0]] if pipeline else 0,
+                    namespace_order[namespace_by_name[name]] if pipeline else 0,
                     self._order_key(binding, name),
                 ),
             )

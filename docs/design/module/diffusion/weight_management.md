@@ -353,7 +353,9 @@ reader rejects a changed file stamp before materialization.
 `NativeReader.iter_tensors(binding, pipeline=False)` yields module-relative
 names; `pipeline=True` yields the native pipeline's prefixed stream. For
 AllGather, Loader copies only Unit roots from `PlacementPlan.units` into Reader
-preflight. Pipeline streams keep each first dot-delimited checkpoint namespace
+preflight. Pipeline streams use the longest matching declared source prefix as
+their namespace, falling back to the first dot-delimited checkpoint segment.
+Streams keep each namespace
 contiguous in first-source order, including its resident remainder and adapter
 assignments, so native component writers receive one complete stream. Within
 each namespace, or across all files and sources of a declared binding, Reader
@@ -398,6 +400,8 @@ native H3 inference or CPU offload.
 with real pipeline, DiT QKV and encoder writers under actual two-rank placement,
 then verifies complete streams and exact owned bytes for thin AllGather,
 rank-local and ordinary loading. Native malformed-source rejection stays active.
+The same path tests nested source prefixes with planned Units on both components
+through a custom pipeline writer that requires complete component streams.
 
 ## Startup adapter fusion
 
