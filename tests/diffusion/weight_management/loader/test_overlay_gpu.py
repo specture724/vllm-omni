@@ -63,6 +63,7 @@ def test_cuda_commit_activation_padding_and_addresses(tmp_path, monkeypatch, nat
         transaction = offloader.prepare_materialization(model, plan, storage)
         loader.write(model, storage, transaction)
         final = loader.finalize(model, storage)
+        loader.close()
         runtime = transaction.commit(final)
         slots = tuple(catalog.bound_overlay_slots.values())
         addresses = tuple((id(tensor), tensor.data_ptr()) for tensor in slots)
