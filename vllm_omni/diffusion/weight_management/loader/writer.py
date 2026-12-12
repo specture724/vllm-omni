@@ -148,19 +148,28 @@ class _WriteCoverage(TorchDispatchMode):
         Meta targets and transient quantization preweights do not count.
         """
         super().__init__()
-        self.bindings = bindings
+        self.bindings = dict(bindings)
         self.storage = storage
         self.sealed = sealed
         self._sharded_names = sharded_names
         self._incomplete_shards: set[str] = set()
         self.violations: list[WeightStackError] = []
         self.by_storage: dict[int, list[_Binding]] = {}
-        self.refresh()
-
-    def refresh(self) -> None:
-        """Reindex after a layer allocates or releases its bounded preweights."""
-        self.by_storage.clear()
         for binding in self.bindings.values():
+            self.by_storage.setdefault(binding.storage[0], []).append(binding)
+
+    def preweight(self, name: str, binding: _Binding | None) -> None:
+        """Update just the temporary destination that changed, keeping final views indexed."""
+        key = f"preweight:{name}"
+        old = self.bindings.pop(key, None)
+        if old is not None:
+            identity = old.storage[0]
+            bucket = self.by_storage[identity]
+            bucket.remove(old)
+            if not bucket:
+                del self.by_storage[identity]
+        if binding is not None:
+            self.bindings[key] = binding
             self.by_storage.setdefault(binding.storage[0], []).append(binding)
 
     def _fail(self, message: str, name: str) -> NoReturn:
@@ -549,7 +558,7 @@ class NativeWriter:
                 raise WriteError("quantization outputs require one producer or complete host shards", where=layer.path)
         return producer
 
-    def _wrap_quant_loaders(self, tracker: _WriteCoverage, coverage: dict[str, _Binding]) -> None:
+    def _wrap_quant_loaders(self, tracker: _WriteCoverage) -> None:
         """Intercept original loaders without altering their TP or packed-slice arguments."""
         if self.quantization is None:
             return
@@ -563,17 +572,14 @@ class NativeWriter:
                 self._quant_slots.append((layer.module, name, parameter))
                 backup = _parameter_like(parameter, torch.empty_like(parameter, device="meta"))
                 self._parameters.append((parameter, backup))
-                parameter.weight_loader = self._quant_loader(layer, name, tracker, coverage)
+                parameter.weight_loader = self._quant_loader(layer, name, tracker)
                 key = layer.name(name)
-                coverage[f"preweight:{key}"] = _preweight_binding(key, parameter, unallocated=True)
+                tracker.preweight(key, _preweight_binding(key, parameter, unallocated=True))
             for output in layer.spec.outputs:
                 if output.name not in layer.parameters:
                     self._quant_slots.append((layer.module, output.name, layer.module._parameters.get(output.name)))
-        tracker.refresh()
 
-    def _quant_loader(
-        self, layer: QuantLayer, name: str, tracker: _WriteCoverage, coverage: dict[str, _Binding]
-    ) -> Callable[..., object]:
+    def _quant_loader(self, layer: QuantLayer, name: str, tracker: _WriteCoverage) -> Callable[..., object]:
         """Build one original-loader hook with synchronous layer completion."""
         original = layer.loaders[name]
 
@@ -591,12 +597,12 @@ class NativeWriter:
                         for other in self.quantization.layers
                     ):
                         raise WriteError("checkpoint interleaves incomplete quantized layers", where=layer.path)
-                    self._start_quant_layer(layer, tracker, coverage)
+                    self._start_quant_layer(layer, tracker)
                 result = original(*args, **kwargs)
                 if not self._partial_quant(layer) and all(
                     binding.written == binding.elements for binding in self._preweights[layer.path].values()
                 ):
-                    self._finish_quant_layer(layer, tracker, coverage)
+                    self._finish_quant_layer(layer, tracker)
             return result
 
         return load
@@ -623,14 +629,13 @@ class NativeWriter:
         if any(value != (ranks, vector) for value in gathered):
             raise WriteError("quantization producer ownership or processing order differs within the actual TP group")
 
-    def _start_quant_layer(self, layer: QuantLayer, tracker: _WriteCoverage, coverage: dict[str, _Binding]) -> None:
+    def _start_quant_layer(self, layer: QuantLayer, tracker: _WriteCoverage) -> None:
         """Materialize one layer outside permanent pools, retaining meta on nonproducers."""
         partial = self._partial_quant(layer)
         meta = partial or not self._quant_producer(layer)
         component = self.bindings[layer.name(layer.spec.outputs[0].name)].entry.component
-        log_event(
-            logger, "quantization_work", component=component, layer=layer.path, mode="owned" if partial else "complete"
-        )
+        mode = "owned" if partial else "metadata" if meta and layer.spec.init_processed else "complete"
+        log_event(logger, "quantization_work", component=component, layer=layer.path, mode=mode)
         inputs = {}
         for name, parameter in layer.parameters.items():
             target = torch.empty_like(parameter, device="meta" if meta else self.ctx.device)
@@ -638,17 +643,15 @@ class NativeWriter:
             torch.utils.swap_tensors(parameter, replacement)
             binding = _preweight_binding(layer.name(name), parameter, partial=partial)
             inputs[name] = binding
-            coverage[f"preweight:{layer.name(name)}"] = binding
+            tracker.preweight(layer.name(name), binding)
         self._preweights[layer.path] = inputs
         layer.started = True
-        tracker.refresh()
 
-    def _finish_quant_layer(self, layer: QuantLayer, tracker: _WriteCoverage, coverage: dict[str, _Binding]) -> None:
+    def _finish_quant_layer(self, layer: QuantLayer, tracker: _WriteCoverage) -> None:
         """Run the real method, copy validated final bytes, and discard layer temporaries."""
         meta = not self._quant_producer(layer)
         for name in layer.spec.inputs:
-            coverage.pop(f"preweight:{layer.name(name)}")
-        tracker.refresh()
+            tracker.preweight(layer.name(name), None)
         for name, parameter in layer.parameters.items():
             parameter.weight_loader = layer.loaders[name]
         partial = self._partial_quant(layer)
@@ -661,11 +664,18 @@ class NativeWriter:
                 {output.name: self._partitions[layer.name(output.name)] for output in layer.spec.outputs},
                 self.ctx.device,
             )
+        elif meta and layer.spec.init_processed is not None:
+            # Whole-group consumers need kernel state, never dummy device weights.
+            layer.spec.init_processed(layer)
+            outputs = {
+                output.name: torch.empty_strided(output.shape, output.stride, dtype=output.dtype, device="meta")
+                for output in layer.spec.outputs
+            }
         elif meta:
             for parameter in layer.parameters.values():
                 replacement = _parameter_like(parameter, torch.zeros_like(parameter, device=self.ctx.device))
                 torch.utils.swap_tensors(parameter, replacement)
-        if not partial:
+        if outputs is None:
             layer.method.process_weights_after_loading(layer.module)
         for output in layer.spec.outputs:
             binding = self.bindings[layer.name(output.name)]
@@ -698,7 +708,7 @@ class NativeWriter:
             original = layer.parameters.get(output.name)
             if original is not None:
                 parameter = original
-            elif partial:
+            elif outputs is not None:
                 parameter = nn.Parameter(binding.tensor, requires_grad=False)
             elif isinstance(result, nn.Parameter):
                 parameter = result
@@ -712,7 +722,6 @@ class NativeWriter:
             binding.tensor = parameter
         layer.complete = True
         self._preweights.pop(layer.path)
-        tracker.refresh()
 
     def _verify_storage_ranges(self) -> None:
         """Reject overlapping canonical targets both before writing and after seal."""
@@ -774,9 +783,8 @@ class NativeWriter:
             if self.hsdp is not None and self.hsdp.presharded:
                 self.hsdp.materialize_presharded(self.model, self.preflight.reader_state)
                 self._bind_hsdp_shards()
-            coverage = dict(self.bindings)
-            tracker = self._tracker = _WriteCoverage(coverage, storage, sharded_names=self.preflight.sharded_names)
-            self._wrap_quant_loaders(tracker, coverage)
+            tracker = self._tracker = _WriteCoverage(self.bindings, storage, sharded_names=self.preflight.sharded_names)
+            self._wrap_quant_loaders(tracker)
             self._validate_quant_producers()
             with torch.no_grad(), tracker:
                 if self.hsdp is not None and self.hsdp.presharded:
@@ -867,7 +875,7 @@ class NativeWriter:
                             assert self._transients is not None
                             component = self.bindings[layer.name(layer.spec.outputs[0].name)].entry.component
                             with self._transients.scope(component, ()):
-                                self._finish_quant_layer(layer, tracker, coverage)
+                                self._finish_quant_layer(layer, tracker)
             if self.quantization is not None:
                 missing = [layer.path for layer in self.quantization.layers if not layer.complete]
                 if missing:

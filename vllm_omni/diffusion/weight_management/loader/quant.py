@@ -58,6 +58,7 @@ class QuantizationSpec:
     tp_collective: bool = False
     kernel: str | None = None
     partial: PartialQuantizer | None = None
+    init_processed: Callable[[QuantLayer], None] | None = None
 
 
 class QuantMethod(Protocol):
@@ -107,6 +108,7 @@ def _per_tensor_fp8(layer: nn.Module) -> QuantizationSpec:
         collective,
         f"{type(method.fp8_linear).__module__}.{type(method.fp8_linear).__qualname__}",
         partial=_partial_per_tensor_fp8,
+        init_processed=_init_processed_fp8,
     )
 
 
@@ -356,7 +358,6 @@ def _partial_per_tensor_fp8(
     from vllm import _custom_ops as ops
     from vllm.model_executor.layers.quantization.online.fp8 import _fp8_scale
     from vllm.model_executor.layers.quantization.utils.quant_utils import amax_for_tp_weight_quant, weight_amax
-    from vllm.model_executor.utils import weights_already_processed
 
     weight = layer.parameters["weight"]
     n, k = weight.shape
@@ -389,10 +390,18 @@ def _partial_per_tensor_fp8(
             result[output.name] = materialize_quant_input(inputs[output.name], [(first, last)], parameter.dtype, device)
         elif output.name != "weight":
             raise WriteError("unsupported partial FP8 output", where=layer.name(output.name))
+    _init_processed_fp8(layer)
+    return result
+
+
+def _init_processed_fp8(layer: QuantLayer) -> None:
+    """Install Cutlass runtime metadata when another producer owns the final bytes."""
+    from vllm.model_executor.utils import weights_already_processed
+
+    n, k = layer.parameters["weight"].shape
     with weights_already_processed():
         layer.method.process_weights_after_loading(layer.module)
     layer.module.processed_weight_dims = (0, 1)
     layer.module.quant_method.fp8_linear.logical_output_size = n
-    if padded_k != k or (n + 15) // 16 * 16 != n:
+    if k % 16 or n % 16:
         layer.parameters["weight"].weight_loader = layer.module.quant_method.fp8_linear.padded_weight_loader
-    return result

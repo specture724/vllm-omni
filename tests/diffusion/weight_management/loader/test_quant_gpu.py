@@ -229,7 +229,7 @@ def test_native_preweight_storage_expires_before_next_layer(tmp_path, monkeypatc
 
 
 def test_native_meta_consumer_processes_without_payload_reads(tmp_path, monkeypatch, native_config):
-    """The real native method initializes meta consumers using dummy device preweights."""
+    """The real native method initializes meta consumers without dummy device preweights."""
     device = current_omni_platform.get_torch_device(0)
     save_file({"weight": torch.ones(19, 23, dtype=torch.bfloat16)}, tmp_path / "model.safetensors")
     owner = object()
@@ -250,6 +250,12 @@ def test_native_meta_consumer_processes_without_payload_reads(tmp_path, monkeypa
             """A native meta consumer must never materialize source values."""
             raise AssertionError("native meta consumer read checkpoint payload")
 
+        def forbidden_quant(*args, **kwargs):
+            raise AssertionError("native meta consumer quantized dummy weights")
+
+        from vllm import _custom_ops
+
+        monkeypatch.setattr(_custom_ops, "scaled_fp8_quant", forbidden_quant)
         monkeypatch.setattr(preflight.reader_state, "_read", forbidden_read)
         loader.write(model, storage, Transaction(storage))
         assert model.part.weight.is_meta and model.part.weight_scale.is_meta
