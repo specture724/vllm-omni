@@ -458,6 +458,14 @@ def _resolve_ir_op_priority(od_config: OmniDiffusionConfig, vllm_config: VllmCon
     return ir_op_priority
 
 
+def _close_lora_manager(worker: DiffusionWorker) -> None:
+    # close() detaches consumers, but the manager still retains its pipeline.
+    manager = getattr(worker, "lora_manager", None)
+    if manager is not None:
+        manager.close()
+    worker.lora_manager = None
+
+
 class DiffusionWorker:
     """
     A worker that manages GPU infrastructure and delegates to the model runner.
@@ -891,11 +899,7 @@ class DiffusionWorker:
             assert self.model_runner.pipeline is not None
 
         def detach_shared_model() -> None:
-            # Even without an adapter, the default manager owns the pipeline.
-            # close() unbinds its consumers but retains its pipeline reference.
-            if self.lora_manager is not None:
-                self.lora_manager.close()
-                self.lora_manager = None
+            _close_lora_manager(self)
             detach_diffusion_runner(self.model_runner)
 
         install_runner_session(
@@ -1050,11 +1054,9 @@ class DiffusionWorker:
         if pipeline is None:
             return
         overlay_catalog = catalog(pipeline) if is_unified_stack() else None
-        if self.lora_manager is not None:
-            if self.lora_manager.pipeline is pipeline:
-                return
-            self.lora_manager.close()
-            self.lora_manager = None
+        if self.lora_manager is not None and self.lora_manager.pipeline is pipeline:
+            return
+        _close_lora_manager(self)
         if overlay_catalog is not None and overlay_catalog.dynamic_lora is None:
             return
 
@@ -1771,42 +1773,19 @@ class DiffusionWorker:
             return None
         return memory_report()
 
-    def _build_unified_memory_pools(self) -> Any:
-        """Build unified weights/weight_slots sleep pools with a single occupancy check."""
-        is_sleep_enabled = getattr(self.od_config, "enable_sleep_mode", False)
-        allocator: Any = None
-        if is_sleep_enabled:
-            current_omni_platform.synchronize()
-            gc.collect()
-            allocator = _get_mem_allocator_instance()
+    def _sleep_allocator(self, tag: str) -> Any:
+        if not getattr(self.od_config, "enable_sleep_mode", False):
+            return None
+        current_omni_platform.synchronize()
+        gc.collect()
+        allocator = _get_mem_allocator_instance()
+        if tag == "weights":
             assert allocator.get_current_usage() == 0, "Sleep mode can only be used for one instance per process."
             self._owns_sleep_pool = True
         return allocator
 
-        class _WorkerMemoryPools:
-            """Keep native pool ownership available to terminal device quarantine."""
-
-            @property
-            def _native_pool_owners(self) -> tuple[object, ...]:
-                """Snapshot every current native pool and allocator, including later tags."""
-                return (
-                    tuple(
-                        owner
-                        for entries in allocator.allocator_and_pools.values()
-                        for entry in entries
-                        for owner in entry
-                    )
-                    if allocator is not None
-                    else ()
-                )
-
-            def weights(self) -> AbstractContextManager[None]:
-                return allocator.use_memory_pool(tag="weights") if allocator is not None else nullcontext()
-
-            def slots(self) -> AbstractContextManager[None]:
-                return allocator.use_memory_pool(tag="weight_slots") if allocator is not None else nullcontext()
-
-        return _WorkerMemoryPools()
+    def _build_unified_memory_pools(self) -> WorkerMemoryPools:
+        return WorkerMemoryPools(self._sleep_allocator("weights"))
 
     def _maybe_get_memory_pool_context(self, tag: str) -> AbstractContextManager:
         allocator = self._sleep_allocator(tag)
@@ -1852,14 +1831,8 @@ class DiffusionWorker:
         # wrapper becoming unreachable is not sufficient for deterministic
         # teardown between sequential engine instances.
         model_runner = getattr(self, "model_runner", None)
-        lora_manager = getattr(self, "lora_manager", None)
-        if lora_manager is not None:
-            lora_manager.close()
-        # The manager still references its pipeline after close. Drop this
-        # local before cleanup tracebacks or CuMem pool release can retain it.
-        del lora_manager
+        _close_lora_manager(self)
         self.model_runner = None
-        self.lora_manager = None
         self.profiler = None
         self._sleep_saved_buffers = {}
         self._step_lora_state = {}
@@ -2005,9 +1978,7 @@ class CustomPipelineWorkerExtension:
         # Clean up old pipeline
         model_runner = cast(DiffusionModelRunner, worker.model_runner)
         if is_unified(worker.od_config):
-            if worker.lora_manager is not None:
-                worker.lora_manager.close()
-                worker.lora_manager = None
+            _close_lora_manager(worker)
             model_runner.close_weight_stack()
             gc.collect()
             current_omni_platform.empty_cache()

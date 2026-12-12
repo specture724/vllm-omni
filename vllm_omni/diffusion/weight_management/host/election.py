@@ -635,35 +635,39 @@ def elect_shared(
     )
     if rank != share_set.representative:
         return Election(record, share_set, cohort_plans=cohort_plans)
+
+    def connect(timeout: float = 30.0) -> Election:
+        resources, status = _connect_remote(
+            share_set,
+            deployment_id=deployment_id,
+            expected_digest=expected_digest,
+            rank=rank,
+            stage_id=stage_id,
+            demand=demand,
+            file_count=file_count,
+            component_digest=component_digest if owner is False else "",
+            owner_startup_id=owner_startup_id if owner is False else "",
+            timeout=timeout,
+        )
+        return Election(
+            replace(
+                record,
+                outcome="remote",
+                writer_pid=cast(int, status["writer_pid"]),
+                writer_stage_id=cast(int, status["writer_stage_id"]),
+                remote_sealed=cast(bool, status["sealed"]),
+                remote_bytes_remaining=cast(int, status["bytes_remaining"]),
+            ),
+            share_set,
+            resources,
+            cohort_plans=cohort_plans,
+        )
+
     if owner is False:
         deadline = time.monotonic() + ELECTION_TIMEOUT_SECONDS
         while True:
             try:
-                resources, status = _connect_remote(
-                    share_set,
-                    deployment_id=deployment_id,
-                    expected_digest=expected_digest,
-                    rank=rank,
-                    stage_id=stage_id,
-                    demand=demand,
-                    file_count=file_count,
-                    component_digest=component_digest,
-                    owner_startup_id=owner_startup_id,
-                    timeout=max(0.001, deadline - time.monotonic()),
-                )
-                return Election(
-                    replace(
-                        record,
-                        outcome="remote",
-                        writer_pid=cast(int, status["writer_pid"]),
-                        writer_stage_id=cast(int, status["writer_stage_id"]),
-                        remote_sealed=cast(bool, status["sealed"]),
-                        remote_bytes_remaining=cast(int, status["bytes_remaining"]),
-                    ),
-                    share_set,
-                    resources,
-                    cohort_plans=cohort_plans,
-                )
+                return connect(max(0.001, deadline - time.monotonic()))
             except OSError as error:
                 if error.errno not in (errno.ECONNREFUSED, errno.EAGAIN, errno.ENOENT) or time.monotonic() >= deadline:
                     raise
@@ -724,28 +728,7 @@ def elect_shared(
                 cohort_plans=cohort_plans,
             )
         try:
-            resources, status = _connect_remote(
-                share_set,
-                deployment_id=deployment_id,
-                expected_digest=expected_digest,
-                rank=rank,
-                stage_id=stage_id,
-                demand=demand,
-                file_count=file_count,
-            )
-            return Election(
-                replace(
-                    record,
-                    outcome="remote",
-                    writer_pid=cast(int, status["writer_pid"]),
-                    writer_stage_id=cast(int, status["writer_stage_id"]),
-                    remote_sealed=cast(bool, status["sealed"]),
-                    remote_bytes_remaining=cast(int, status["bytes_remaining"]),
-                ),
-                share_set,
-                resources,
-                cohort_plans=cohort_plans,
-            )
+            return connect()
         except (OSError, ProtocolError) as error:
             if isinstance(error, OSError) and error.errno in (errno.ECONNREFUSED, errno.EAGAIN) and attempt < 19:
                 time.sleep(0.05)

@@ -109,6 +109,25 @@ class _Binding:
         return (self.partition.stop - self.partition.start) // self.tensor.element_size()
 
 
+def _preweight_binding(
+    name: str, parameter: nn.Parameter, *, unallocated: bool = False, partial: bool = False
+) -> _Binding:
+    entry = ManifestEntry(
+        name,
+        "",
+        "parameter",
+        tuple(parameter.shape),
+        parameter.dtype,
+        tuple(parameter.stride()),
+        parameter.nbytes,
+        (),
+        False,
+    )
+    return _Binding(
+        entry, parameter, False, _storage(parameter), "self", unallocated=unallocated, sources=[] if partial else None
+    )
+
+
 class _WriteCoverage(TorchDispatchMode):
     """Observe supported native writes and reject duplicates or sealed mutations."""
 
@@ -570,25 +589,8 @@ class NativeWriter:
                 backup = _parameter_like(parameter, torch.empty_like(parameter, device="meta"))
                 self._parameters.append((parameter, backup))
                 parameter.weight_loader = self._quant_loader(layer, name, tracker, coverage)
-                entry = ManifestEntry(
-                    layer.name(name),
-                    "",
-                    "parameter",
-                    tuple(parameter.shape),
-                    parameter.dtype,
-                    tuple(parameter.stride()),
-                    parameter.nbytes,
-                    (),
-                    False,
-                )
-                coverage[f"preweight:{layer.name(name)}"] = _Binding(
-                    entry,
-                    parameter,
-                    False,
-                    _storage(parameter),
-                    "self",
-                    unallocated=True,
-                )
+                key = layer.name(name)
+                coverage[f"preweight:{key}"] = _preweight_binding(key, parameter, unallocated=True)
             for output in layer.spec.outputs:
                 if output.name not in layer.parameters:
                     self._quant_slots.append((layer.module, output.name, layer.module._parameters.get(output.name)))
@@ -659,18 +661,7 @@ class NativeWriter:
             target = torch.empty_like(parameter, device="meta" if meta else self.ctx.device)
             replacement = _parameter_like(parameter, target)
             torch.utils.swap_tensors(parameter, replacement)
-            entry = ManifestEntry(
-                layer.name(name),
-                "",
-                "parameter",
-                tuple(parameter.shape),
-                parameter.dtype,
-                tuple(parameter.stride()),
-                parameter.nbytes,
-                (),
-                False,
-            )
-            binding = _Binding(entry, parameter, False, _storage(parameter), "self", sources=[] if partial else None)
+            binding = _preweight_binding(layer.name(name), parameter, partial=partial)
             inputs[name] = binding
             coverage[f"preweight:{layer.name(name)}"] = binding
         self._preweights[layer.path] = inputs
@@ -1258,30 +1249,29 @@ class NativeWriter:
                 owner._parameters.pop(key, None)
             else:
                 owner._parameters[key] = original
-        self._quant_slots.clear()
-        self._parameters.clear()
-        self._parameter_slots.clear()
-        self._buffers.clear()
-        self.bindings.clear()
+        self._clear_bindings()
         self._written = False
-        self._tracker = None
-        self._transients = None
         if self.overlay is not None:
             self.overlay.restore_wrappers()
 
     def close(self) -> None:
         """Release transient bindings, preserving successfully finalized model tensors."""
-        self.abort()
-        self._parameters.clear()
-        self._parameter_slots.clear()
-        self._buffers.clear()
-        self.bindings.clear()
+        if self._finalized:
+            self._clear_bindings()
+        else:
+            self.abort()
         self.model = None
-        self._quant_slots.clear()
         self._preweights.clear()
         self._partitions.clear()
         self.quantization = None
         self.hsdp = None
         self.overlay = None
+
+    def _clear_bindings(self) -> None:
+        self._quant_slots.clear()
+        self._parameters.clear()
+        self._parameter_slots.clear()
+        self._buffers.clear()
+        self.bindings.clear()
         self._tracker = None
         self._transients = None

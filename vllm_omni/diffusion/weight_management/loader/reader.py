@@ -273,6 +273,16 @@ def _rectangle(layout: torch.Tensor, shape: tuple[int, ...]) -> tuple[slice, ...
     return tuple(selection)
 
 
+def _contiguous_runs(indices: torch.Tensor) -> Iterator[tuple[int, int]]:
+    """Yield slices of sorted indices that can be read as one interval."""
+    start = 0
+    for stop in (indices.diff() != 1).nonzero().flatten().add(1).tolist():
+        yield start, stop
+        start = stop
+    if start < len(indices):
+        yield start, len(indices)
+
+
 def _source_indices(plan: _SlicePlan, start: int, stop: int) -> torch.Tensor:
     """Invert a bounded logical-output tile without constructing a source mask."""
     indices = torch.arange(start, stop, dtype=torch.int64)
@@ -499,12 +509,7 @@ def _lazy_cat(values: tuple[torch.Tensor, ...], dim: int) -> LazyTensor:
                     + selected.remainder(inner)
                 )
                 ordered, permutation = source_indices.sort()
-                boundaries = (
-                    [0, *((ordered[1:] - ordered[:-1]) != 1).nonzero().flatten().add(1).tolist(), len(ordered)]
-                    if len(ordered)
-                    else [0]
-                )
-                for begin, end in zip(boundaries, boundaries[1:]):
+                for begin, end in _contiguous_runs(ordered):
                     first, length = int(ordered[begin]), end - begin
                     if isinstance(value, LazyTensor):
                         flat = value._meta.reshape(-1)
@@ -1280,9 +1285,9 @@ class NativeReader:
                     ]
                     header_origin = max(
                         reversed(group),
-                        key=lambda stream: len(_format_namespace(stream))
-                        if name.startswith(_format_namespace(stream))
-                        else -1,
+                        key=lambda stream: (
+                            len(_format_namespace(stream)) if name.startswith(_format_namespace(stream)) else -1
+                        ),
                     )
                     owner, file = header_owners[-1] if header_owners else (header_origin, header_origin.files[0])
                     namespace = _format_namespace(owner)
@@ -1606,13 +1611,8 @@ class NativeReader:
                 for start in range(0, result.numel(), 65536):
                     stop = min(start + 65536, result.numel())
                     indices, permutation = _source_indices(plan, start, stop).sort()
-                    boundaries = [
-                        0,
-                        *((indices[1:] - indices[:-1]) != 1).nonzero().flatten().add(1).tolist(),
-                        len(indices),
-                    ]
                     tile = torch.empty(stop - start, dtype=plan.meta.dtype)
-                    for begin, end in zip(boundaries, boundaries[1:]):
+                    for begin, end in _contiguous_runs(indices):
                         cursor = begin
                         for region, length in _interval_selections(
                             int(indices[begin]), int(indices[end - 1]) + 1, header.shape
