@@ -164,11 +164,14 @@ Native DiT grouped QKV weights and row scales enter the existing parameter
 loader as separate Q/K/V descriptors. The loader selects TP rows and handles
 meta destinations before reading payloads. Serialized packed quantization
 tensors retain their existing reorder path.
-The unified native encoder constructs its plain FP32 vision rotary frequencies
-on CPU to match the native offloaded encoder's construction and outer-product
-arithmetic. The rotary output then moves to the image-grid device. Parameters
-remain meta during structure construction, and module dtype casts preserve the
-table's FP32 values. Explicit CUDA construction remains unchanged in legacy mode.
+The unified native encoder selects vision rotary arithmetic placement from the
+whole pipeline's legacy load policy, including global online quantization.
+BF16 CPU-offloaded initialization uses CPU; online FP8 and ordinary resident
+CUDA initialization use CUDA. Structure construction retains only a small FP32
+CPU table and device metadata. CUDA inverse frequencies and outer products are
+computed on use in call-local tensors, without a persistent GPU cache. The
+output then moves to the image-grid device. Module dtype casts preserve FP32
+arithmetic, and legacy constructor placement remains unchanged.
 For a quantized unified Qwen encoder, the existing checkpoint mapper groups
 lazy source descriptors by destination layer before loading. Separate K/Q/V and
 gate/up keys therefore complete one layer before another layer allocates

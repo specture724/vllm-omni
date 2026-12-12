@@ -1628,6 +1628,8 @@ class MiniMaxH3Pipeline(
             )
             load_encoder_weights = self._unified_weights or rank < text_encoder_tp_size
             with torch.device("meta") if file_backed else nullcontext():
+                from .unified_build import vision_rotary_device
+
                 self.text_encoder = MiniMaxH3Qwen3VLEncoder(
                     os.path.join(encoder_model_path, "text_encoder"),
                     device=self.device,
@@ -1636,6 +1638,9 @@ class MiniMaxH3Pipeline(
                     quant_config=self._record_component_quantization(
                         "text_encoder", _resolve_minimax_h3_text_encoder_quant_config(od_config.quantization_config)
                     ),
+                    vision_rotary_device=vision_rotary_device(od_config, self.device)
+                    if self._unified_weights
+                    else None,
                 )
             cudnn_sdp = additional_config.get("text_encoder_cudnn_sdp", True)
             if type(cudnn_sdp) is not bool:

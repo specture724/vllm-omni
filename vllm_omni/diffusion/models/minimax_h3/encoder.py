@@ -522,20 +522,33 @@ class MiniMaxH3Qwen3VLVisionPatchEmbed(nn.Module):
 class MiniMaxH3Qwen3VLVisionRotaryEmbedding(nn.Module):
     """Keep vision inverse frequencies in FP32 outside module dtype casts."""
 
-    def __init__(self, dim: int, theta: float = 10000.0, *, device: torch.device | None = None) -> None:
+    def __init__(
+        self,
+        dim: int,
+        theta: float = 10000.0,
+        *,
+        device: torch.device | None = None,
+        compute_device: torch.device | None = None,
+    ) -> None:
         """Build frequencies for ``dim`` and ``theta`` on the requested device.
 
         Without an explicit device, preserve ambient construction placement,
-        falling back to CPU for meta construction.
+        falling back to CPU for meta construction. ``compute_device`` defers
+        arithmetic placement until use without retaining device tensors.
         """
         super().__init__()
         self.dim = dim
         self.theta = theta
+        self.compute_device = compute_device
         freq_device = device or ("cpu" if torch.get_default_device().type == "meta" else None)
         self._inv_freq = 1.0 / (theta ** (torch.arange(0, dim, 2, dtype=torch.float, device=freq_device) / dim))
 
     def forward(self, seqlen: int) -> torch.Tensor:
-        inv_freq = self._inv_freq.to(device=self._inv_freq.device)
+        inv_freq = self._inv_freq
+        if self.compute_device is not None and self.compute_device != inv_freq.device:
+            inv_freq = 1.0 / (
+                self.theta ** (torch.arange(0, self.dim, 2, dtype=torch.float, device=self.compute_device) / self.dim)
+            )
         seq = torch.arange(seqlen, device=inv_freq.device, dtype=torch.float)
         freqs = torch.outer(seq, inv_freq)
         return freqs
@@ -655,7 +668,13 @@ class MiniMaxH3Qwen3VLVisionBlock(nn.Module):
 class MiniMaxH3Qwen3VLVisionModel(nn.Module):
     """Qwen3-VL vision tower (patch embed + blocks + merger + DeepStack)."""
 
-    def __init__(self, config: Qwen3VLVisionConfig, *, rotary_device: torch.device | None = None) -> None:
+    def __init__(
+        self,
+        config: Qwen3VLVisionConfig,
+        *,
+        rotary_device: torch.device | None = None,
+        rotary_compute_device: torch.device | None = None,
+    ) -> None:
         """Build the upstream-configured tower and its FP32 rotary table.
 
         ``rotary_device`` places only derived frequencies. Parameters retain
@@ -672,7 +691,9 @@ class MiniMaxH3Qwen3VLVisionModel(nn.Module):
         self.num_grid_per_side = int(config.num_position_embeddings**0.5)
 
         head_dim = config.hidden_size // config.num_heads
-        self.rotary_pos_emb = MiniMaxH3Qwen3VLVisionRotaryEmbedding(head_dim // 2, device=rotary_device)
+        self.rotary_pos_emb = MiniMaxH3Qwen3VLVisionRotaryEmbedding(
+            head_dim // 2, device=rotary_device, compute_device=rotary_compute_device
+        )
 
         self.blocks = nn.ModuleList([MiniMaxH3Qwen3VLVisionBlock(config=config) for _ in range(config.depth)])
         self.merger = MiniMaxH3Qwen3VLVisionPatchMerger(config=config, use_postshuffle_norm=False)
@@ -1157,13 +1178,14 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         load_model: bool,
         encoder_group: Any | None = None,
         quant_config: QuantizationConfig | None = None,
+        vision_rotary_device: torch.device | None = None,
     ) -> None:
         """Build layers from ``model_path`` for ``device`` when ``load_model`` is true.
 
         ``encoder_group`` supplies TP coordinates and ``quant_config`` controls
-        text linears. Unified parameters remain meta while the small FP32 vision
-        rotary table preserves native CPU construction arithmetic. Unsupported checkpoint
-        quantization raises ``ValueError``.
+        text linears. Unified parameters remain meta and vision arithmetic follows
+        ``vision_rotary_device`` on use without retaining device tensors. Unsupported
+        checkpoint quantization raises ``ValueError``.
         """
         super().__init__()
         from .unified_build import using_unified_weights
@@ -1220,7 +1242,9 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         _validate_encoder_quant_config(quant_config)
         dtype = torch.bfloat16
         self.vision = MiniMaxH3Qwen3VLVisionModel(
-            config.vision_config, rotary_device=torch.device("cpu") if self._unified_weights else None
+            config.vision_config,
+            rotary_device=torch.device("cpu") if self._unified_weights else None,
+            rotary_compute_device=vision_rotary_device if self._unified_weights else None,
         )
         self.vision.to(dtype=dtype)
         self.text_model = MiniMaxH3Qwen3VLTextModel(

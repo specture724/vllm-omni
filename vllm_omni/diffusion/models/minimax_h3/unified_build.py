@@ -34,6 +34,23 @@ def using_unified_weights() -> bool:
     return process_weight_stack() is WeightStack.UNIFIED
 
 
+def vision_rotary_device(config: OmniDiffusionConfig, device: torch.device) -> torch.device:
+    """Match legacy H3 initialization placement without accessing the device."""
+    from vllm_omni.diffusion.weight_management.policy import cached_policy
+
+    from .vae_mxfp8 import supports_h3_vae_mxfp8_cpu_load
+
+    quant = config.quantization_config
+    if quant is None and config.parallel_config.use_hsdp:
+        return torch.device("cpu")
+    if cached_policy(config) is None:
+        return device
+    offline = getattr(quant, "data_type", None) == "mx_fp" or getattr(quant, "is_checkpoint_quantized", False)
+    if quant is None or offline or supports_h3_vae_mxfp8_cpu_load(quant, device):
+        return torch.device("cpu")
+    return device
+
+
 def validate_native_profile(config: OmniDiffusionConfig, *, decoder: bool = False) -> None:
     """Reject optional tensor-reading profiles before native construction starts."""
     if not using_unified_weights():
