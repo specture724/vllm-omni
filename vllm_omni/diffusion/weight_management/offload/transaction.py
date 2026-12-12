@@ -12,7 +12,7 @@ from functools import partial
 from inspect import getattr_static
 from operator import attrgetter
 from types import FunctionType
-from typing import Protocol
+from typing import TYPE_CHECKING
 
 import torch
 from torch import nn
@@ -24,15 +24,24 @@ from vllm_omni.diffusion.weight_management.errors import (
     LifecycleError,
     PrepareError,
 )
-from vllm_omni.diffusion.weight_management.interfaces import HostStorage, StartupContext, WritePartition
+from vllm_omni.diffusion.weight_management.interfaces import (
+    HostStorage,
+    StartupContext,
+    WritePartition,
+    storage_span,
+    valid_layout,
+)
 from vllm_omni.diffusion.weight_management.offload.guard import install_guard, owned_modules
 from vllm_omni.diffusion.weight_management.offload.hooks import install_hooks
-from vllm_omni.diffusion.weight_management.offload.plan import PlacementPlan, Transport, storage_span
+from vllm_omni.diffusion.weight_management.offload.plan import PlacementPlan, Transport
 from vllm_omni.diffusion.weight_management.offload.registration import commit_registration, prepare_registration
 from vllm_omni.diffusion.weight_management.offload.runtime import UnifiedOffloadRuntime
 from vllm_omni.diffusion.weight_management.offload.transfer import UnitTransfer
 from vllm_omni.diffusion.weight_management.startup import ResourceKind, ResourceLedger
 from vllm_omni.platforms import current_omni_platform
+
+if TYPE_CHECKING:
+    from vllm_omni.diffusion.weight_management.interfaces import FinalManifest
 
 logger = logging.getLogger(__name__)
 
@@ -59,63 +68,6 @@ def _bind_cache_generations(catalog: ComponentCatalog, ledger: ResourceLedger) -
             cleanup = partial(bind, lambda: 0)
             ledger.register(cleanup, ResourceKind.HOOKS, cleanup)
             bind(generation)
-
-
-class _FinalEntry(Protocol):
-    """Final manifest fields read by placement validation."""
-
-    @property
-    def name(self) -> str:
-        """Return the canonical tensor name."""
-        ...
-
-    @property
-    def component(self) -> str:
-        """Return the component owner."""
-        ...
-
-    @property
-    def aliases(self) -> tuple[str, ...]:
-        """Return declared alias names."""
-        ...
-
-    @property
-    def shape(self) -> tuple[int, ...]:
-        """Return the final logical shape."""
-        ...
-
-    @property
-    def dtype(self) -> torch.dtype:
-        """Return the final element dtype."""
-        ...
-
-    @property
-    def stride(self) -> tuple[int, ...]:
-        """Return final element strides."""
-        ...
-
-    @property
-    def residency(self) -> str:
-        """Return final residency."""
-        ...
-
-    @property
-    def storage_key(self) -> str | None:
-        """Return the optional host storage key."""
-        ...
-
-
-class _FinalManifest(Protocol):
-    """Local final bindings supplied by the Loader, without importing it."""
-
-    @property
-    def entries(self) -> tuple[_FinalEntry, ...]:
-        """Return the immutable final entry sequence."""
-        ...
-
-    def live(self, name: str) -> tuple[torch.Tensor, ...]:
-        """Return live canonical and alias tensor objects."""
-        ...
 
 
 class _State(enum.Enum):
@@ -344,7 +296,7 @@ class UnifiedLoadTransaction:
         component = self._plan._catalog.owner(self._host_keys[tensor_key])
         return WritePartition(*interval, self._plan.group(component))
 
-    def _validate(self, manifest: _FinalManifest) -> None:
+    def _validate(self, manifest: FinalManifest) -> None:
         """Validate every entry and live alias before publishing any catalog fact."""
         entries = {}
         for entry in manifest.entries:
@@ -372,7 +324,7 @@ class UnifiedLoadTransaction:
                 for field, value in expected.items():
                     if getattr(entry, field) != value:
                         raise CommitError(f"manifest {field} mismatch", where=declared.name)
-                if len(entry.shape) != len(entry.stride) or any(value < 0 for value in (*entry.shape, *entry.stride)):
+                if not valid_layout(entry.shape, entry.stride):
                     raise CommitError("invalid final shape/stride", where=declared.name)
                 canonical: torch.Tensor | None = None
                 for name in (declared.name, *declared.aliases):
@@ -415,7 +367,7 @@ class UnifiedLoadTransaction:
         if self._ctx.faults is not None:
             self._ctx.faults.hit("offload_commit_register", self._ctx.rank)
 
-    def _register(self, manifest: _FinalManifest) -> tuple[frozenset[str], dict[str, tuple[torch.Tensor, ...]]]:
+    def _register(self, manifest: FinalManifest) -> tuple[frozenset[str], dict[str, tuple[torch.Tensor, ...]]]:
         """Validate/register sealed sources and allocate staging for final fallback Units."""
         if self._transfer is None:
             return frozenset(), {}
@@ -431,15 +383,8 @@ class UnifiedLoadTransaction:
                 tuple((tensor.data_ptr(), tensor.numel()) for tensor in shards[unit_id])
                 if unit.transport is Transport.ALLGATHER
                 else tuple(
-                    (
-                        manifest.live(name)[0].data_ptr(),
-                        storage_span(
-                            tuple(manifest.live(name)[0].shape),
-                            manifest.live(name)[0].dtype,
-                            tuple(manifest.live(name)[0].stride()),
-                        ),
-                    )
-                    for name in unit.tensors
+                    (tensor.data_ptr(), storage_span(tuple(tensor.shape), tensor.dtype, tuple(tensor.stride())))
+                    for tensor in (manifest.live(name)[0] for name in unit.tensors)
                 )
             )
             for unit_id, unit in self._plan.units.items()
@@ -460,7 +405,7 @@ class UnifiedLoadTransaction:
             self._transfer.ensure_staging()
         return registered_units, shards
 
-    def commit(self, final_manifest: _FinalManifest) -> UnifiedOffloadRuntime:
+    def commit(self, final_manifest: FinalManifest) -> UnifiedOffloadRuntime:
         """Publish validated residency/guards, then transfer the ledger last."""
         self._require_open()
         try:

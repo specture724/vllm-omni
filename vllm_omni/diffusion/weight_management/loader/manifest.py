@@ -7,13 +7,14 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Iterable, Mapping
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import Literal, NoReturn
 
 import torch
 
 from vllm_omni.diffusion.weight_management.components import ComponentCatalog
 from vllm_omni.diffusion.weight_management.errors import FinalizeError, PreflightError
+from vllm_omni.diffusion.weight_management.interfaces import storage_span, valid_layout
 
 
 @dataclass(frozen=True)
@@ -29,6 +30,13 @@ class ManifestEntry:
     nbytes: int
     aliases: tuple[str, ...]
     replaced_at_finalize: bool
+
+    def with_layout(self, tensor: torch.Tensor) -> ManifestEntry:
+        """Keep the tensor identity and aliases while updating its physical layout."""
+        shape, stride = tuple(tensor.shape), tuple(tensor.stride())
+        return replace(
+            self, shape=shape, dtype=tensor.dtype, stride=stride, nbytes=storage_span(shape, tensor.dtype, stride)
+        )
 
 
 @dataclass(frozen=True)
@@ -159,17 +167,8 @@ def expected_manifest(catalog: ComponentCatalog, *, write_groups: tuple[WriteGro
     entries = []
     for component, entry in catalog.entries.items():
         for tensor in entry.tensors:
-            if (
-                len(tensor.shape) != len(tensor.stride)
-                or any(size < 0 for size in tensor.shape)
-                or any(stride < 0 for stride in tensor.stride)
-            ):
+            if not valid_layout(tensor.shape, tensor.stride):
                 raise PreflightError("invalid final tensor layout", where=tensor.name, component=component)
-            elements = (
-                0
-                if 0 in tensor.shape
-                else 1 + sum((size - 1) * stride for size, stride in zip(tensor.shape, tensor.stride))
-            )
             entries.append(
                 ManifestEntry(
                     tensor.name,
@@ -178,7 +177,7 @@ def expected_manifest(catalog: ComponentCatalog, *, write_groups: tuple[WriteGro
                     tensor.shape,
                     tensor.dtype,
                     tensor.stride,
-                    elements * torch.empty((), dtype=tensor.dtype, device="meta").element_size(),
+                    tensor.nbytes,
                     tensor.aliases,
                     tensor.name in entry.finalize_replaced,
                 )

@@ -15,7 +15,6 @@ from torch import nn
 
 from vllm_omni.diffusion.weight_management.components import ComponentCatalog, pipeline_of
 from vllm_omni.diffusion.weight_management.errors import PlanningError
-from vllm_omni.diffusion.weight_management.offload.plan import storage_span
 
 
 def _resolve(pipeline: nn.Module, path: str) -> object:
@@ -49,9 +48,7 @@ class _OwnedGraph:
             identity = self._visit(path, "", root)
             if identity is not None and identity not in self.roots:
                 self.roots.append(identity)
-        self.extents = {
-            tensor.name: storage_span(tensor.shape, tensor.dtype, tensor.stride) for tensor in self.entry.tensors
-        }
+        self.extents = {tensor.name: tensor.nbytes for tensor in self.entry.tensors}
         for tensor in self.entry.tensors:
             bindings = (tensor.module, *(name.rpartition(".")[0] for name in (tensor.name, *tensor.aliases)))
             for path in bindings:

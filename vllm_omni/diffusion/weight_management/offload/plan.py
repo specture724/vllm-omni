@@ -16,7 +16,8 @@ import torch
 
 from vllm_omni.diffusion.weight_management.components import ComponentCatalog, TensorDecl
 from vllm_omni.diffusion.weight_management.errors import GroupConfirmationError, LifecycleError
-from vllm_omni.diffusion.weight_management.interfaces import AllGatherGroups
+from vllm_omni.diffusion.weight_management.interfaces import AllGatherGroups, HostRequest
+from vllm_omni.diffusion.weight_management.interfaces import storage_span as storage_span
 
 if TYPE_CHECKING:
     from torch.distributed import ProcessGroup
@@ -44,17 +45,6 @@ class Transport(enum.Enum):
 
     RANK_LOCAL = "rank-local"
     ALLGATHER = "allgather"
-
-
-@dataclass(frozen=True)
-class TensorExtent:
-    """Canonical tensor layout and storage span."""
-
-    name: str
-    shape: tuple[int, ...]
-    dtype: torch.dtype
-    stride: tuple[int, ...]
-    nbytes: int
 
 
 @dataclass(frozen=True)
@@ -131,26 +121,6 @@ class TensorPlacement:
 
 
 @dataclass(frozen=True)
-class _HostUnitRequest:
-    """Canonical component tensors assigned to one private host Unit."""
-
-    unit_id: str
-    component: str
-    backend: Literal["local", "sharded"]
-    tensors: tuple[str, ...]
-
-
-@dataclass(frozen=True)
-class _HostShardRequest:
-    """Estimated component coordinates and cold path for host preflight."""
-
-    component: str
-    group_size: int
-    group_index: int
-    cold_start: Literal["thin", "full_then_trim"]
-
-
-@dataclass(frozen=True)
 class PlanEvent:
     """Immutable structured planning message for description and logging."""
 
@@ -160,17 +130,6 @@ class PlanEvent:
     def __post_init__(self) -> None:
         """Snapshot event fields independently of the planner's dictionaries."""
         object.__setattr__(self, "fields", MappingProxyType(dict(self.fields)))
-
-
-@dataclass(frozen=True)
-class _HostRequest:
-    """Offloader-owned values satisfying the structural host request contract."""
-
-    units: tuple[_HostUnitRequest, ...]
-    sharded: Mapping[str, _HostShardRequest]
-    staging_bytes: int
-    transient_bytes: int
-    shapes_final: bool
 
 
 @dataclass(frozen=True)
@@ -192,7 +151,7 @@ class PlacementPlan:
     _catalog: ComponentCatalog = field(repr=False)
     _tensors: Mapping[str, TensorDecl] = field(repr=False)
     _placements: Mapping[str, TensorPlacement] = field(repr=False)
-    _request: _HostRequest = field(repr=False)
+    _request: HostRequest = field(repr=False)
     _unmatched: frozenset[str] = field(default=frozenset(), repr=False)
     rank: int = field(kw_only=True)
     _events: tuple[PlanEvent, ...] = field(default=(), repr=False)
@@ -211,7 +170,7 @@ class PlacementPlan:
         except KeyError as exc:
             raise LifecycleError("unknown placement tensor", where=tensor_name) from exc
 
-    def host_request(self) -> _HostRequest:
+    def host_request(self) -> HostRequest:
         """Return private host Units and bounded staging/transient demand."""
         return self._request
 
@@ -313,12 +272,7 @@ class PlacementPlan:
         return self._events
 
 
-def storage_span(shape: tuple[int, ...], dtype: torch.dtype, stride: tuple[int, ...]) -> int:
-    """Calculate a nonnegative-strided tensor's storage span without allocating."""
-    return 0 if 0 in shape else (1 + sum((size - 1) * step for size, step in zip(shape, stride))) * dtype.itemsize
-
-
-def unit_layout(tensors: Sequence[TensorDecl]) -> tuple[tuple[tuple[TensorExtent, int], ...], int]:
+def unit_layout(tensors: Sequence[TensorDecl]) -> tuple[tuple[tuple[TensorDecl, int], ...], int]:
     """Pack canonical extents in dtype/name order with 256-byte dtype groups."""
     offset = 0
     previous = None
@@ -329,13 +283,6 @@ def unit_layout(tensors: Sequence[TensorDecl]) -> tuple[tuple[tuple[TensorExtent
             previous = tensor.dtype
         itemsize = tensor.dtype.itemsize
         offset = (offset + itemsize - 1) // itemsize * itemsize
-        extent = TensorExtent(
-            tensor.name,
-            tensor.shape,
-            tensor.dtype,
-            tensor.stride,
-            storage_span(tensor.shape, tensor.dtype, tensor.stride),
-        )
-        layout.append((extent, offset))
-        offset += extent.nbytes
+        layout.append((tensor, offset))
+        offset += tensor.nbytes
     return tuple(layout), (offset + 255) // 256 * 256

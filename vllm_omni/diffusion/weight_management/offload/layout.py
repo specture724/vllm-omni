@@ -5,15 +5,14 @@
 from collections.abc import Mapping, Sequence
 
 from vllm_omni.diffusion.weight_management.components import TensorDecl
-from vllm_omni.diffusion.weight_management.offload.plan import RingPlan, Transport, Trigger, Unit, unit_layout
+from vllm_omni.diffusion.weight_management.offload.plan import RingPlan, Transport, Trigger, Unit
 
 
 def shard_layout(tensors: Sequence[TensorDecl], group_size: int) -> tuple[int, int]:
     """Return aligned assembled and one-slot bytes for canonical tensor extents."""
     from vllm_omni.diffusion.weight_management.host.layout import flatten_shard_unit
 
-    extents, _ = unit_layout(tensors)
-    flat = flatten_shard_unit([extent for extent, _ in extents], group_size)
+    flat = flatten_shard_unit(tensors, group_size)
     return (
         sum((group.padded_bytes + 255) // 256 * 256 for group in flat.groups),
         sum((group.segment_bytes + 255) // 256 * 256 for group in flat.groups),

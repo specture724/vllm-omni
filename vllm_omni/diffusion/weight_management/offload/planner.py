@@ -19,7 +19,15 @@ from torch import float64, nn
 
 from vllm_omni.diffusion.weight_management.components import ComponentCatalog, pipeline_of
 from vllm_omni.diffusion.weight_management.errors import PlanningError
-from vllm_omni.diffusion.weight_management.interfaces import HostStorage, OffloadRuntime, StartupContext, Topology
+from vllm_omni.diffusion.weight_management.interfaces import (
+    HostRequest,
+    HostStorage,
+    HostUnitRequest,
+    OffloadRuntime,
+    ShardedComponentRequest,
+    StartupContext,
+    Topology,
+)
 from vllm_omni.diffusion.weight_management.offload.discovery import _expand_containers, _OwnedGraph, discover_blocks
 from vllm_omni.diffusion.weight_management.offload.layout import plan_rings, shard_layout
 from vllm_omni.diffusion.weight_management.offload.plan import (
@@ -32,10 +40,6 @@ from vllm_omni.diffusion.weight_management.offload.plan import (
     Trigger,
     Unit,
     UnitKind,
-    _HostRequest,
-    _HostShardRequest,
-    _HostUnitRequest,
-    storage_span,
     unit_layout,
 )
 from vllm_omni.diffusion.weight_management.policy import (
@@ -100,7 +104,7 @@ def _validate_alias_owners(catalog: ComponentCatalog, movable: set[tuple[str, st
                     )
 
 
-def _estimate_group(catalog: ComponentCatalog, name: str, topology: Topology, rank: int) -> _HostShardRequest:
+def _estimate_group(catalog: ComponentCatalog, name: str, topology: Topology, rank: int) -> ShardedComponentRequest:
     """Estimate same-TP/EP modulo-shard peers, rejecting inconsistent declarations."""
     coordinate = topology.coordinates[rank]
     candidates = [
@@ -117,7 +121,7 @@ def _estimate_group(catalog: ComponentCatalog, name: str, topology: Topology, ra
         )
     peers = candidates[index::size]
     entry = catalog.entries[name]
-    return _HostShardRequest(
+    return ShardedComponentRequest(
         name,
         len(peers),
         peers.index(rank),
@@ -149,7 +153,7 @@ def _check_component_fit(
             if unit.component == name and unit.transport is Transport.RANK_LOCAL
             for tensor in unit.tensors
         }
-        total = sum(storage_span(t.shape, t.dtype, t.stride) for t in catalog.entries[name].tensors if t.name in names)
+        total = sum(t.nbytes for t in catalog.entries[name].tensors if t.name in names)
         if total > min(observations):
             raise PlanningError(
                 f"{name}: unsharded host component part {total} exceeds local capacity {min(observations)}",
@@ -170,9 +174,7 @@ def _quant_scratch(catalog: ComponentCatalog) -> int:
     for entry in catalog.entries.values():
         for tensor in entry.tensors:
             if tensor.kind == "quant_output":
-                outputs[tensor.module] = outputs.get(tensor.module, 0) + storage_span(
-                    tensor.shape, tensor.dtype, tensor.stride
-                )
+                outputs[tensor.module] = outputs.get(tensor.module, 0) + tensor.nbytes
     extra = 2 * max(outputs.values()) + _FP8_SCALAR_SCRATCH_BYTES if outputs else 0
     return catalog.write_transient.quant_layer_bytes + extra
 
@@ -434,7 +436,7 @@ class UnifiedOffloader:
         discovered = discover_blocks(catalog)
         units: dict[str, Unit] = {}
         events: list[PlanEvent] = []
-        estimates: dict[str, _HostShardRequest] = {}
+        estimates: dict[str, ShardedComponentRequest] = {}
         for ref in refs:
             if ref.name not in selected:
                 continue
@@ -523,7 +525,7 @@ class UnifiedOffloader:
                 for alias in (tensor.name, *tensor.aliases):
                     placements[alias] = placement
                 if owner is None:
-                    span = storage_span(tensor.shape, tensor.dtype, tensor.stride)
+                    span = tensor.nbytes
                     divisor = fs.size if entry.hsdp_managed and fs is not None else 1
                     resident_bytes += (span + divisor - 1) // divisor
             if policy is not None:
@@ -562,9 +564,9 @@ class UnifiedOffloader:
             catalog.write_transient.adapter_delta_bytes + _quant_scratch(catalog),
             max(dit_peak, encoder_peak + vae_peak),
         )
-        request = _HostRequest(
+        request = HostRequest(
             tuple(
-                _HostUnitRequest(
+                HostUnitRequest(
                     u.unit_id, u.component, "sharded" if u.transport is Transport.ALLGATHER else "local", u.tensors
                 )
                 for u in units.values()
@@ -574,7 +576,7 @@ class UnifiedOffloader:
             max(
                 catalog.write_transient.quant_layer_bytes,
                 max(
-                    (storage_span(tensors[name].shape, tensors[name].dtype, tensors[name].stride) for name in owners),
+                    (tensors[name].nbytes for name in owners),
                     default=0,
                 )
                 + catalog.write_transient.adapter_delta_bytes,

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from functools import cached_property
 from operator import attrgetter
 from types import MappingProxyType
 from typing import Literal
@@ -21,6 +22,7 @@ import torch
 from torch import nn
 
 from vllm_omni.diffusion.weight_management.errors import ConstructionError, LifecycleError, PlanningError
+from vllm_omni.diffusion.weight_management.interfaces import storage_span
 
 Role = Literal["dit", "text_encoder", "image_encoder", "audio_encoder", "vae", "other"]
 
@@ -88,6 +90,11 @@ class TensorDecl:
     stride: tuple[int, ...]
     required: bool
     source: str | None
+
+    @cached_property
+    def nbytes(self) -> int:
+        """Storage span including any gaps between strided elements."""
+        return storage_span(self.shape, self.dtype, self.stride)
 
 
 @dataclass

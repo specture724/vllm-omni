@@ -8,13 +8,16 @@ import hashlib
 import json
 import logging
 import mmap
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal, Protocol
 
 import torch
 
 from ..errors import GroupConfirmationError, LifecycleError, PreflightError
+from ..interfaces import HostRequest, storage_span, valid_layout
+from ..interfaces import HostUnitRequest as HostUnitRequest
+from ..interfaces import ShardedComponentRequest as ShardedComponentRequest
 
 if TYPE_CHECKING:
     from ..interfaces import AllGatherGroups
@@ -22,83 +25,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 _PAGE_SIZE = max(4096, mmap.PAGESIZE)
-
-
-class HostUnitRequest(Protocol):
-    """Canonical host tensor partition supplied by the Offloader."""
-
-    @property
-    def unit_id(self) -> str:
-        """Return the stable Unit identity."""
-        ...
-
-    @property
-    def component(self) -> str:
-        """Return the owning component."""
-        ...
-
-    @property
-    def backend(self) -> Literal["local", "sharded"]:
-        """Return the requested local or sharded backend."""
-        ...
-
-    @property
-    def tensors(self) -> tuple[str, ...]:
-        """Return canonical tensor names in this Unit."""
-        ...
-
-
-class HostRequest(Protocol):
-    """Host allocations and bounded transient demand of a placement plan."""
-
-    @property
-    def units(self) -> Sequence[HostUnitRequest]:
-        """Return host partitions in plan order."""
-        ...
-
-    @property
-    def sharded(self) -> Mapping[str, ShardedComponentRequest]:
-        """Return any host-sharded component requests."""
-        ...
-
-    @property
-    def staging_bytes(self) -> int:
-        """Return bounded transfer staging demand."""
-        ...
-
-    @property
-    def transient_bytes(self) -> int:
-        """Return the write-time host transient bound."""
-        ...
-
-    @property
-    def shapes_final(self) -> bool:
-        """Return whether preflight describes final tensor layouts."""
-        ...
-
-
-class ShardedComponentRequest(Protocol):
-    """Estimated AllGather coordinates and cold path supplied by planning."""
-
-    @property
-    def component(self) -> str:
-        """Return the owning component."""
-        ...
-
-    @property
-    def group_size(self) -> int:
-        """Return the estimated number of group members."""
-        ...
-
-    @property
-    def group_index(self) -> int:
-        """Return this rank's estimated position in the group."""
-        ...
-
-    @property
-    def cold_start(self) -> Literal["thin", "full_then_trim"]:
-        """Return the requested materialization path."""
-        ...
 
 
 class ShardTensor(Protocol):
@@ -407,10 +333,9 @@ def build_layout(request: HostRequest, expected: ExpectedManifest) -> HostLayout
             entry = entries[name]
             if entry.component != unit.component:
                 raise PreflightError("host Unit component mismatch", where=name)
-            if len(entry.shape) != len(entry.stride) or any(x < 0 for x in (*entry.shape, *entry.stride)):
+            if not valid_layout(entry.shape, entry.stride):
                 raise PreflightError("invalid host shape/stride", where=name)
-            span = 0 if 0 in entry.shape else (1 + sum((s - 1) * d for s, d in zip(entry.shape, entry.stride)))
-            if entry.nbytes != span * entry.dtype.itemsize:
+            if entry.nbytes != storage_span(entry.shape, entry.dtype, entry.stride):
                 raise PreflightError("invalid host storage extent", where=name)
             key = f"{entry.component}/{str(entry.dtype).removeprefix('torch.')}"
             tensor = TensorLayout(

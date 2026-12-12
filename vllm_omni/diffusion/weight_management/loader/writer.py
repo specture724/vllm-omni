@@ -13,7 +13,7 @@ import logging
 import math
 import traceback
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from itertools import product
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, NoReturn
@@ -31,6 +31,7 @@ from vllm_omni.diffusion.weight_management.interfaces import (
     LoadTransaction,
     StartupContext,
     WritePartition,
+    storage_span,
 )
 from vllm_omni.diffusion.weight_management.loader.catalog import _resolve
 from vllm_omni.diffusion.weight_management.loader.manifest import FinalEntry, FinalManifest, ManifestEntry
@@ -183,8 +184,7 @@ class _WriteCoverage(TorchDispatchMode):
                 if offset == begin and _layout(tensor) == _layout(binding.tensor):
                     return binding, 0, 0
                 continue
-            extent = 1 + sum((size - 1) * stride for size, stride in zip(tensor.shape, tensor.stride()))
-            end = offset + extent * tensor.element_size()
+            end = offset + storage_span(*_layout(tensor))
             if offset < begin or end > begin + binding.entry.nbytes:
                 continue
             if tensor.dtype != binding.entry.dtype:
@@ -426,79 +426,84 @@ class NativeWriter:
         assert self.model is not None
         with self.ctx.memory_pools.weights():
             for entry in self.preflight.expected_manifest.entries:
-                if entry.kind == "quant_output":
-                    self._bind_quant_output(entry, transaction)
-                    continue
-                target = transaction.target(entry.name)
-                host = target is not None
-                managed = self.hsdp is not None and entry.component in self.hsdp.components
-                if managed and host:
-                    raise WriteError("HSDP tensors cannot use host-manager storage", where=entry.name)
-                original = _resolve(self.model, entry.name)
-                if not isinstance(original, torch.Tensor):
-                    raise WriteError("canonical destination is not a tensor", where=entry.name)
-                preserve_buffer = managed and not isinstance(original, nn.Parameter) and not original.is_meta
-                if managed and self.hsdp is not None and self.hsdp.presharded:
-                    slots = set()
-                    for name in (entry.name, *entry.aliases):
-                        owner, key = _parent(self.model, name)
-                        if _resolve(self.model, name) is not original:
-                            raise WriteError("declared HSDP alias no longer shares object identity", where=name)
-                        if (id(owner), key) not in slots:
-                            slots.add((id(owner), key))
-                            if isinstance(original, nn.Parameter):
-                                self._parameter_slots.append((owner, key, original))
-                            else:
-                                self._buffers.append((owner, key, original))
-                    if isinstance(original, nn.Parameter):
-                        self._parameters.append(
-                            (original, _parameter_like(original, torch.empty_like(original, device="meta")))
-                        )
-                    continue
-                if target is None:
-                    target = (
-                        original
-                        if preserve_buffer
-                        else torch.empty_strided(
-                            entry.shape, entry.stride, dtype=entry.dtype, device="cpu" if managed else self.ctx.device
-                        )
-                    )
-                if _layout(target) != (entry.shape, entry.dtype, entry.stride):
-                    raise WriteError("transaction target has an invalid final layout", where=entry.name)
-                if host and target.device.type not in ("cpu", "meta"):
-                    raise WriteError("host transaction target must be on CPU or meta", where=entry.name)
-                for alias in entry.aliases:
-                    if _resolve(self.model, alias) is not original:
-                        raise WriteError("declared tensor alias no longer shares object identity", where=alias)
-                if isinstance(original, nn.Parameter):
-                    slots = set()
-                    for name in (entry.name, *entry.aliases):
-                        owner, key = _parent(self.model, name)
-                        if (id(owner), key) not in slots:
-                            slots.add((id(owner), key))
-                            self._parameter_slots.append((owner, key, original))
-                    replacement = _parameter_like(original, target)
-                    torch.utils.swap_tensors(original, replacement)
-                    self._parameters.append((original, replacement))
-                    bound = original
-                else:
-                    bound = target if preserve_buffer else target.detach()
-                    if preserve_buffer:
-                        self._preserved_buffers.add(entry.name)
-                    seen = set()
-                    for name in (entry.name, *entry.aliases):
-                        owner, key = _parent(self.model, name)
-                        if (id(owner), key) not in seen:
-                            seen.add((id(owner), key))
-                            self._buffers.append((owner, key, owner._buffers[key]))
-                            owner._buffers[key] = bound
-                provenance: Literal["self", "shared", "out_of_range"] = "self"
-                if host and target.is_meta:
-                    provenance = "out_of_range" if entry.name in self.preflight.sharded_names else "shared"
-                self.bindings[entry.name] = _Binding(entry, bound, host, _storage(bound), provenance)
-                if host and math.prod(entry.shape) == 0:
-                    storage.note_written(entry.name)
+                self._bind_entry(entry, transaction, storage)
         self._verify_storage_ranges()
+
+    def _bind_entry(self, entry: ManifestEntry, transaction: LoadTransaction, storage: HostStorage) -> None:
+        assert self.model is not None
+        target = transaction.target(entry.name)
+        host = target is not None
+        managed = self.hsdp is not None and entry.component in self.hsdp.components
+        if managed and host:
+            raise WriteError("HSDP tensors cannot use host-manager storage", where=entry.name)
+
+        # Quantized outputs have no module slots until the layer is processed.
+        original = None
+        if entry.kind != "quant_output":
+            original = _resolve(self.model, entry.name)
+            if not isinstance(original, torch.Tensor):
+                raise WriteError("canonical destination is not a tensor", where=entry.name)
+            presharded = managed and self.hsdp is not None and self.hsdp.presharded
+            slots = self._remember_slots(entry, original, presharded)
+            if presharded:
+                if isinstance(original, nn.Parameter):
+                    self._parameters.append(
+                        (original, _parameter_like(original, torch.empty_like(original, device="meta")))
+                    )
+                return
+            if managed and not isinstance(original, nn.Parameter) and not original.is_meta:
+                target = original
+                self._preserved_buffers.add(entry.name)
+        if target is None:
+            target = torch.empty_strided(
+                entry.shape, entry.stride, dtype=entry.dtype, device="cpu" if managed else self.ctx.device
+            )
+        if _layout(target) != (entry.shape, entry.dtype, entry.stride):
+            raise WriteError("transaction target has an invalid final layout", where=entry.name)
+        if host and target.device.type not in ("cpu", "meta"):
+            raise WriteError("host transaction target must be on CPU or meta", where=entry.name)
+
+        if original is None:
+            bound = target
+        elif isinstance(original, nn.Parameter):
+            replacement = _parameter_like(original, target)
+            torch.utils.swap_tensors(original, replacement)
+            self._parameters.append((original, replacement))
+            bound = original
+        else:
+            bound = target if entry.name in self._preserved_buffers else target.detach()
+            for owner, key in slots:
+                owner._buffers[key] = bound
+        provenance: Literal["self", "shared", "out_of_range"] = "self"
+        if host and target.is_meta:
+            provenance = "out_of_range" if entry.name in self.preflight.sharded_names else "shared"
+        self.bindings[entry.name] = _Binding(entry, bound, host, _storage(bound), provenance)
+        if original is None:
+            self._bind_quant_partition(entry, transaction, host)
+        elif host and math.prod(entry.shape) == 0:
+            storage.note_written(entry.name)
+
+    def _remember_slots(
+        self, entry: ManifestEntry, original: torch.Tensor, presharded: bool
+    ) -> list[tuple[nn.Module, str]]:
+        """Save each physical registration once, even when aliases share a module."""
+        assert self.model is not None
+        slots = []
+        seen = set()
+        for name in (entry.name, *entry.aliases):
+            owner, key = _parent(self.model, name)
+            if getattr(owner, key, None) is not original:
+                kind = "HSDP" if presharded else "tensor"
+                raise WriteError(f"declared {kind} alias no longer shares object identity", where=name)
+            if (id(owner), key) in seen:
+                continue
+            seen.add((id(owner), key))
+            if isinstance(original, nn.Parameter):
+                self._parameter_slots.append((owner, key, original))
+            else:
+                self._buffers.append((owner, key, original))
+                slots.append((owner, key))
+        return slots
 
     def _bind_hsdp_shards(self) -> None:
         """Track physical DCP destinations while retaining actual logical module objects."""
@@ -510,18 +515,7 @@ class NativeWriter:
             if not isinstance(tensor, torch.Tensor):
                 raise WriteError("HSDP destination is not a tensor", where=entry.name)
             local = tensor.to_local() if isinstance(tensor, DTensor) else tensor
-            span = (
-                0
-                if 0 in local.shape
-                else 1 + sum((size - 1) * stride for size, stride in zip(local.shape, local.stride()))
-            )
-            physical = replace(
-                entry,
-                shape=tuple(local.shape),
-                dtype=local.dtype,
-                stride=tuple(local.stride()),
-                nbytes=span * local.element_size(),
-            )
+            physical = entry.with_layout(local)
             binding = _Binding(physical, tensor, False, _storage(tensor), "self")
             if entry.name in self.hsdp.initialized_buffers and entry.name not in self.hsdp.checkpoint_names:
                 binding.written = binding.elements
@@ -529,26 +523,7 @@ class NativeWriter:
             self.bindings[entry.name] = binding
         self._verify_storage_ranges()
 
-    def _bind_quant_output(self, entry: ManifestEntry, transaction: LoadTransaction) -> None:
-        """Allocate only final output storage; keep original module preweights meta."""
-        assert self.model is not None
-        target = transaction.target(entry.name)
-        host = target is not None
-        managed = self.hsdp is not None and entry.component in self.hsdp.components
-        if managed and host:
-            raise WriteError("HSDP tensors cannot use host-manager storage", where=entry.name)
-        if target is None:
-            target = torch.empty_strided(
-                entry.shape, entry.stride, dtype=entry.dtype, device="cpu" if managed else self.ctx.device
-            )
-        if _layout(target) != (entry.shape, entry.dtype, entry.stride):
-            raise WriteError("transaction target has an invalid final layout", where=entry.name)
-        if host and target.device.type not in ("cpu", "meta"):
-            raise WriteError("host transaction target must be on CPU or meta", where=entry.name)
-        provenance: Literal["self", "shared", "out_of_range"] = "self"
-        if host and target.is_meta:
-            provenance = "out_of_range" if entry.name in self.preflight.sharded_names else "shared"
-        self.bindings[entry.name] = _Binding(entry, target, host, _storage(target), provenance)
+    def _bind_quant_partition(self, entry: ManifestEntry, transaction: LoadTransaction, host: bool) -> None:
         partition = transaction.write_partition(entry.name)
         if partition is not None:
             if not host or entry.name not in self.preflight.sharded_names:
@@ -745,12 +720,7 @@ class NativeWriter:
         for binding in self.bindings.values():
             identity, offset = binding.storage
             tensor = binding.tensor.to_local() if isinstance(binding.tensor, DTensor) else binding.tensor
-            nbytes = (
-                0
-                if 0 in tensor.shape
-                else (1 + sum((size - 1) * stride for size, stride in zip(tensor.shape, tensor.stride())))
-                * tensor.element_size()
-            )
+            nbytes = storage_span(*_layout(tensor))
             if nbytes:
                 extents.setdefault(identity, []).append((offset, offset + nbytes, binding.entry.name))
         for ranges in extents.values():
@@ -1143,26 +1113,7 @@ class NativeWriter:
             tensor = _resolve(self.model, entry.name)
             if not isinstance(tensor, torch.Tensor):
                 raise FinalizeError("HSDP removed a bound tensor", where=entry.name)
-            for name in entry.aliases:
-                owner, key = _parent(self.model, name)
-                if isinstance(tensor, nn.Parameter):
-                    owner._parameters[key] = tensor
-                else:
-                    owner._buffers[key] = tensor
-            binding.tensor = tensor
-            span = (
-                0
-                if 0 in tensor.shape
-                else 1 + sum((size - 1) * stride for size, stride in zip(tensor.shape, tensor.stride()))
-            )
-            binding.entry = replace(
-                entry,
-                shape=tuple(tensor.shape),
-                dtype=tensor.dtype,
-                stride=tuple(tensor.stride()),
-                nbytes=span * tensor.element_size(),
-            )
-            binding.storage = _storage(tensor)
+            self._refresh_binding(binding, tensor, entry.aliases)
 
     def _refresh_replacements(self) -> None:
         """Repair declared aliases and copy equal-layout results into original targets."""
@@ -1183,26 +1134,20 @@ class NativeWriter:
                 raise FinalizeError("finalizer left a replacement on meta", where=entry.name)
             if isinstance(binding.tensor, nn.Parameter) != isinstance(result, nn.Parameter):
                 raise FinalizeError("finalizer changed tensor registration kind", where=entry.name)
-            for name in (entry.name, *entry.aliases):
-                owner, key = _parent(self.model, name)
-                if isinstance(result, nn.Parameter):
-                    owner._parameters[key] = result
-                else:
-                    owner._buffers[key] = result
-            binding.tensor = result
-            span = (
-                0
-                if 0 in result.shape
-                else 1 + sum((size - 1) * stride for size, stride in zip(result.shape, result.stride()))
-            )
-            binding.entry = replace(
-                entry,
-                shape=tuple(result.shape),
-                dtype=result.dtype,
-                stride=tuple(result.stride()),
-                nbytes=span * result.element_size(),
-            )
-            binding.storage = _storage(result)
+            self._refresh_binding(binding, result, (entry.name, *entry.aliases))
+
+    def _refresh_binding(self, binding: _Binding, tensor: torch.Tensor, names: tuple[str, ...]) -> None:
+        """Restore registered aliases and snapshot the new layout after replacement."""
+        assert self.model is not None
+        for name in names:
+            owner, key = _parent(self.model, name)
+            if isinstance(tensor, nn.Parameter):
+                owner._parameters[key] = tensor
+            else:
+                owner._buffers[key] = tensor
+        binding.tensor = tensor
+        binding.entry = binding.entry.with_layout(tensor)
+        binding.storage = _storage(tensor)
 
     def _eval(self, guard: _WriteCoverage) -> None:
         """Hide sharded parameters during evaluation and always restore sealed bindings."""

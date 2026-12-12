@@ -21,7 +21,6 @@ from vllm_omni.diffusion.weight_management.interfaces import StartupContext
 from vllm_omni.diffusion.weight_management.offload.layout import plan_rings
 from vllm_omni.diffusion.weight_management.offload.plan import (
     PlacementPlan,
-    TensorExtent,
     Transport,
     Trigger,
     Unit,
@@ -133,7 +132,7 @@ class UnitRecord:
     """
 
     unit: Unit
-    layout: tuple[tuple[TensorExtent, int], ...]
+    layout: tuple[tuple[TensorDecl, int], ...]
     buffer: torch.Tensor | None = None
     views: dict[str, torch.Tensor] = field(default_factory=dict)
     positions: tuple[dict[str, torch.Tensor], ...] = ()
@@ -419,24 +418,24 @@ class UnitTransfer:
 
     def _layout(
         self, unit: Unit, tensors: Mapping[str, TensorDecl] | None = None
-    ) -> tuple[tuple[tuple[TensorExtent, int], ...], int, int, tuple[ShardGroup, ...]]:
+    ) -> tuple[tuple[tuple[TensorDecl, int], ...], int, int, tuple[ShardGroup, ...]]:
         """Build one rank-local or shared flattened AllGather layout from metadata."""
         source = self._plan._tensors if tensors is None else tensors
-        layout, size = unit_layout([source[name] for name in unit.tensors])
+        members = [source[name] for name in unit.tensors]
         if unit.transport is Transport.RANK_LOCAL:
+            layout, size = unit_layout(members)
             return layout, size, 0, ()
         from vllm_omni.diffusion.weight_management.host.layout import flatten_shard_unit
 
         component = self._plan.components[unit.component]
         assert component.group_size is not None
-        flat = flatten_shard_unit([extent for extent, _ in layout], component.group_size)
-        extents = {extent.name: extent for extent, _ in layout}
+        flat = flatten_shard_unit(members, component.group_size)
         assembled = slot = 0
-        result: list[tuple[TensorExtent, int]] = []
+        result: list[tuple[TensorDecl, int]] = []
         groups = []
         for group in flat.groups:
             groups.append(ShardGroup(group.dtype, group.segment_bytes, assembled, group.padded_bytes, slot))
-            result.extend((extents[tensor.name], assembled + tensor.offset) for tensor in group.tensors)
+            result.extend((source[tensor.name], assembled + tensor.offset) for tensor in group.tensors)
             assembled += (group.padded_bytes + 255) // 256 * 256
             slot += (group.segment_bytes + 255) // 256 * 256
         return tuple(result), assembled, slot, tuple(groups)

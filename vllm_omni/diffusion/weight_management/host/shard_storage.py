@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from ..errors import AllocationError, FinalizeError, LifecycleError, WriteError
+from ..interfaces import storage_span, valid_layout
 from .layout import (
     _PAGE_SIZE,
     HostLayout,
@@ -321,12 +322,9 @@ class ShardHostStorage:
                     if metadata != (tensor.shape, tensor.dtype, tensor.stride):
                         if component.cold_start != "full_then_trim" or not tensor.replaced_at_finalize:
                             raise FinalizeError("undeclared shard replacement", where=tensor.name)
-                        if len(entry.shape) != len(entry.stride) or any(x < 0 for x in (*entry.shape, *entry.stride)):
+                        if not valid_layout(entry.shape, entry.stride):
                             raise FinalizeError("invalid final shard shape/stride", where=tensor.name)
-                        span = (
-                            0 if 0 in entry.shape else 1 + sum((s - 1) * d for s, d in zip(entry.shape, entry.stride))
-                        )
-                        nbytes = span * entry.dtype.itemsize
+                        nbytes = storage_span(entry.shape, entry.dtype, entry.stride)
                         if nbytes > self._transient_bytes:
                             raise FinalizeError(
                                 "final shard tensor exceeds admitted transient bytes", where=tensor.name

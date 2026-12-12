@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Literal
 import torch
 
 from ..errors import AllocationError, FinalizeError, LifecycleError, WriteError
+from ..interfaces import storage_span, valid_layout
 from ..observability import record_host_mapping
 from .layout import HostLayout, LocalFileLayout, TensorLayout, pack_local_file
 from .sysapi import HostMapping
@@ -140,19 +141,14 @@ class PrivateHostStorage:
         grouped: dict[str, list[TensorLayout]] = {}
         for name, tensor in old.items():
             entry = final[name]
-            if len(entry.shape) != len(entry.stride) or any(x < 0 for x in (*entry.shape, *entry.stride)):
+            if not valid_layout(entry.shape, entry.stride):
                 raise FinalizeError("invalid final host tensor layout", where=name)
-            span = (
-                0
-                if 0 in entry.shape
-                else 1 + sum((size - 1) * stride for size, stride in zip(entry.shape, entry.stride))
-            )
             tensor = replace(
                 tensor,
                 shape=entry.shape,
                 dtype=entry.dtype,
                 stride=entry.stride,
-                nbytes=span * entry.dtype.itemsize,
+                nbytes=storage_span(entry.shape, entry.dtype, entry.stride),
                 aliases=entry.aliases,
             )
             grouped.setdefault(f"{tensor.component}/{str(tensor.dtype).removeprefix('torch.')}", []).append(tensor)
