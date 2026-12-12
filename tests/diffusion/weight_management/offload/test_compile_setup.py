@@ -105,6 +105,7 @@ def test_generic_setup_continues_components_and_reverts_entire_failed_component(
     empty.register_parameter("weight", None)
     empty.register_parameter("bias", None)
     model.a.layers.append(empty)
+    model.b.inductor_compile_options = {"emulate_precision_casts": True}
     for root in (model.a, model.a2, model.b):
         root._repeated_blocks = ["WrongLegacyClass"]
     declare_components(
@@ -134,6 +135,8 @@ def test_generic_setup_continues_components_and_reverts_entire_failed_component(
     try:
         UnifiedOffloader(ctx).setup_compile(model, catalog, None)
         assert len(calls) == 3
+        assert calls[-1][1]["options"] == {"emulate_precision_casts": True}
+        assert "options" not in calls[0][1]
         assert all(call[1]["dynamic"] is True for call in calls)
         assert "component a failed" in caplog.text
         if granularity == "regional":
