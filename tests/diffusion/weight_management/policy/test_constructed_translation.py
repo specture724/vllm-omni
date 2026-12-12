@@ -15,7 +15,6 @@ from torch import nn
 
 from tests.diffusion.models.minimax_h3 import test_minimax_h3_unified as native_fixtures
 from tests.diffusion.weight_management.fakes import make_startup_context
-from tests.diffusion.weight_management.offload import test_discovery as discovery_fixtures
 from tests.diffusion.weight_management.offload.conftest import topology
 from vllm_omni.diffusion import registry
 from vllm_omni.diffusion.data import OmniDiffusionConfig
@@ -33,7 +32,6 @@ from vllm_omni.diffusion.weight_management.offload.planner import UnifiedOffload
 from vllm_omni.diffusion.weight_management.policy import LEGACY_VAE_LIFECYCLE_MODELS, startup_policy
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
-unified = discovery_fixtures.unified
 single_rank_tp = native_fixtures.single_rank_tp
 native_checkpoint = native_fixtures.native_checkpoint
 

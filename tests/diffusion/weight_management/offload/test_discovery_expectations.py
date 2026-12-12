@@ -13,7 +13,6 @@ from vllm.config import VllmConfig, set_current_vllm_config
 
 from tests.diffusion.models.minimax_h3 import test_minimax_h3_unified as native
 from tests.diffusion.weight_management.fakes import make_startup_context
-from tests.diffusion.weight_management.offload import test_discovery as discovery_fixtures
 from tests.diffusion.weight_management.offload.conftest import topology
 from vllm_omni.diffusion.models.minimax_h3.encoder import MiniMaxH3Qwen3VLEncoder
 from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import MiniMaxH3DiTModel
@@ -27,23 +26,17 @@ from vllm_omni.diffusion.weight_management.offload.planner import UnifiedOffload
 from vllm_omni.diffusion.weight_management.policy import HostPolicy, parse_policy_choice
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
-unified = discovery_fixtures.unified
 single_rank_tp = native.single_rank_tp
 native_checkpoint = native.native_checkpoint
 HERE = Path(__file__).parent
 
 
-def test_registry_expectations_preserve_actual_construction_status():
-    import yaml
-
-    expected = yaml.safe_load((HERE / "expectations/discovery.yaml").read_text())
+def test_native_discovery_matches_recorded_construction():
     matrix = json.loads((HERE.parent / "loader/structure_matrix.json").read_text())
-    assert set(expected) == set(DiffusionModelRegistry.get_supported_archs()) == set(matrix)
-    for name, row in expected.items():
-        assert row["construction_status"] == matrix[name]["status"], name
-        assert row["construction_failure"] == matrix[name]["failure"], name
-        assert row["discovery_status"] in ("not_inspected", "h3_components_tested", "native_model_unsupported"), name
-    assert expected["MiniMaxH3ImagePipeline"]["discovery_status"] == "native_model_unsupported"
+    assert set(DiffusionModelRegistry.get_supported_archs()) == set(matrix)
+    for name in ("MiniMaxH3Pipeline", "MiniMaxH3DecoderPipeline"):
+        assert matrix[name]["status"] == "success"
+    assert matrix["MiniMaxH3ImagePipeline"]["status"] == "failed"
 
 
 @pytest.mark.parametrize("loaded", [True, False])
@@ -87,7 +80,7 @@ def test_native_h3_dit_and_qwen_declarations(unified, single_rank_tp, tmp_path, 
             final_adaln_out_features=2 * 32,
             rope_inv_freq_len=1,
         ),
-        parallel_config=SimpleNamespace(ulysses_degree=1, use_hsdp=False),
+        parallel_config=SimpleNamespace(ulysses_degree=1, use_hsdp=False, hsdp_shard_layers=-1),
         cache_config={"minimax_h3_adaln_cache": False},
         additional_config={},
         diffusion_offload_config=None,

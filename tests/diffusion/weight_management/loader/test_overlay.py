@@ -61,19 +61,6 @@ def test_dynamic_wraps_every_target_without_allocating_payloads():
     assert tuple(pipeline.transformer) == wrappers
 
 
-@pytest.fixture
-def unified():
-    from vllm_omni.diffusion.weight_management.interfaces import WeightStack
-    from vllm_omni.diffusion.weight_management.startup import clear_process_weight_stack, set_process_weight_stack
-
-    owner = object()
-    set_process_weight_stack(WeightStack.UNIFIED, owner=owner)
-    try:
-        yield
-    finally:
-        clear_process_weight_stack(owner=owner)
-
-
 def adapter(tmp_path, name, rank, target="first", input_size=3, output_size=4):
     import json
 

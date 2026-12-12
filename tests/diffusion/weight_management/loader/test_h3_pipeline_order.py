@@ -11,7 +11,6 @@ from safetensors.torch import save_file
 from torch import nn
 from vllm.model_executor.layers.linear import QKVParallelLinear
 
-from tests.diffusion.weight_management.loader import test_reader as reader_fixtures
 from tests.diffusion.weight_management.loader.test_bounded_loading import PAGE, allocate, loader_for
 from tests.diffusion.weight_management.loader.test_writer import Storage, Transaction
 from tests.diffusion.weight_management.offload.conftest import topology
@@ -29,7 +28,6 @@ from vllm_omni.diffusion.weight_management.offload.planner import UnifiedOffload
 from vllm_omni.diffusion.weight_management.policy import HostPolicy, parse_policy_choice
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
-unified = reader_fixtures.unified
 
 
 @dataclass

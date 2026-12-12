@@ -63,16 +63,6 @@ class TensorlessRankPipeline(DeferredPipeline):
         declare_components(self, [])
 
 
-@pytest.fixture
-def unified():
-    owner = object()
-    set_process_weight_stack(WeightStack.UNIFIED, owner=owner)
-    try:
-        yield
-    finally:
-        clear_process_weight_stack(owner=owner)
-
-
 def test_postchecks_reject_derived_meta_and_restore_globals(unified):
     original = torch.load
     ctx = replace(

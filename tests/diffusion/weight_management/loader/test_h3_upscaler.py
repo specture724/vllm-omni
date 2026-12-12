@@ -12,7 +12,6 @@ from torch import nn
 from vllm.config import VllmConfig
 
 from tests.diffusion.weight_management.fakes import FakeHostStorage, make_startup_context
-from tests.diffusion.weight_management.loader.test_reader import unified as _unified
 from tests.diffusion.weight_management.loader.test_writer import Storage, Transaction
 from tests.diffusion.weight_management.offload.conftest import topology
 from vllm_omni.diffusion.data import OmniDiffusionConfig
@@ -25,8 +24,6 @@ from vllm_omni.diffusion.weight_management.loader.loader import UnifiedLoader
 from vllm_omni.diffusion.weight_management.loader.reader import NativeReader
 from vllm_omni.diffusion.weight_management.offload import create_offloader, transaction
 from vllm_omni.diffusion.weight_management.policy import HostPolicy, parse_policy_choice
-
-unified = _unified
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 _MEAN = [0.03 * index for index in range(24)]

@@ -9,7 +9,6 @@ import torch
 from safetensors.torch import save_file
 
 from tests.diffusion.weight_management.loader.test_reader import context_for, prepare
-from tests.diffusion.weight_management.loader.test_reader import unified as unified
 from tests.diffusion.weight_management.loader.test_writer import Storage, Transaction
 from vllm_omni.diffusion.model_loader.construct import BufferSource, WeightSource, declare_weights
 from vllm_omni.diffusion.weight_management.components import ComponentDecl, declare_components

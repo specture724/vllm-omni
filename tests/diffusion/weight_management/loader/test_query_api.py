@@ -13,21 +13,9 @@ from torch import nn
 from vllm_omni.diffusion.weight_management import components as queries
 from vllm_omni.diffusion.weight_management.components import ComponentDecl, declare_components
 from vllm_omni.diffusion.weight_management.errors import LifecycleError
-from vllm_omni.diffusion.weight_management.interfaces import WeightStack
 from vllm_omni.diffusion.weight_management.loader.catalog import build_catalog
-from vllm_omni.diffusion.weight_management.startup import clear_process_weight_stack, set_process_weight_stack
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
-
-
-@pytest.fixture
-def unified():
-    owner = object()
-    set_process_weight_stack(WeightStack.UNIFIED, owner=owner)
-    try:
-        yield
-    finally:
-        clear_process_weight_stack(owner=owner)
 
 
 def model_with_catalog():

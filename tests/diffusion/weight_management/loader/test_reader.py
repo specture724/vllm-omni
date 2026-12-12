@@ -17,13 +17,11 @@ from tests.diffusion.weight_management.fakes import make_startup_context
 from vllm_omni.diffusion.model_loader.construct import BufferSource, WeightDeclaration, WeightSource, declare_weights
 from vllm_omni.diffusion.weight_management.components import ComponentDecl, declare_components
 from vllm_omni.diffusion.weight_management.errors import ConstructionError, LifecycleError, PreflightError
-from vllm_omni.diffusion.weight_management.interfaces import WeightStack
 from vllm_omni.diffusion.weight_management.loader.catalog import build_catalog
 from vllm_omni.diffusion.weight_management.loader.context import StructureContext
 from vllm_omni.diffusion.weight_management.loader.loader import UnifiedLoader
 from vllm_omni.diffusion.weight_management.loader.manifest import expected_manifest
 from vllm_omni.diffusion.weight_management.loader.reader import NativeReader
-from vllm_omni.diffusion.weight_management.startup import clear_process_weight_stack, set_process_weight_stack
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -39,16 +37,6 @@ def context_for(path):
             parallel_config=None,
         ),
     )
-
-
-@pytest.fixture
-def unified():
-    owner = object()
-    set_process_weight_stack(WeightStack.UNIFIED, owner=owner)
-    try:
-        yield
-    finally:
-        clear_process_weight_stack(owner=owner)
 
 
 def prepare(path, sources, *, custom=False):

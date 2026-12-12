@@ -10,10 +10,8 @@ from transformers import AutoModel, BertConfig, BertModel
 from vllm_omni.diffusion.model_loader import construct
 from vllm_omni.diffusion.model_loader.hub_prefetch import from_pretrained_with_prefetch
 from vllm_omni.diffusion.weight_management.errors import ConstructionError
-from vllm_omni.diffusion.weight_management.interfaces import WeightStack
 from vllm_omni.diffusion.weight_management.loader.context import StructureContext, current_context
 from vllm_omni.diffusion.weight_management.loader.rules import RuleTable
-from vllm_omni.diffusion.weight_management.startup import clear_process_weight_stack, set_process_weight_stack
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -31,16 +29,6 @@ def post_construct(model):
     context = current_context()
     assert context is not None and context.phase == "CONSTRUCT"
     model.eval()
-
-
-@pytest.fixture
-def unified():
-    owner = object()
-    set_process_weight_stack(WeightStack.UNIFIED, owner=owner)
-    try:
-        yield
-    finally:
-        clear_process_weight_stack(owner=owner)
 
 
 def test_prefetch_dispatch_constructs_json_only_and_declares_source(tmp_path, monkeypatch, unified):

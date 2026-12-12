@@ -32,7 +32,8 @@ def test_basic_config_preserves_choice_and_offload_facts(projected, preset, tmp_
 
 
 @pytest.mark.parametrize("preset", ["module", "none"])
-def test_cli_and_engine_args_preserve_module_preset(preset, tmp_path):
+@pytest.mark.parametrize("flag", ["--weight-backend", "--weight_backend"])
+def test_cli_and_engine_args_preserve_module_preset(preset, tmp_path, flag):
     from vllm_omni.config.config_factory import StageConfigFactory
     from vllm_omni.engine.arg_utils import OmniEngineArgs
     from vllm_omni.entrypoints.cli.serve import OmniServeCommand
@@ -45,7 +46,7 @@ def test_cli_and_engine_args_preserve_module_preset(preset, tmp_path):
             "serve",
             str(tmp_path),
             "--omni",
-            "--weight-backend",
+            flag,
             "unified",
             "--diffusion-offload",
             preset,

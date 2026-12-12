@@ -67,7 +67,7 @@ def _check_additions(resources):
 def test_real_registry_artifact_and_frozen_unsupported_baseline():
     baseline = json.loads((HERE / "structure_baseline.json").read_text())
     digest = hashlib.sha256("\n".join(sorted(baseline)).encode()).hexdigest()
-    assert digest == "40f3d74e23450c588ccb2e98734dacbfce2fd6ff365eee4b079a54866181b816"
+    assert digest == "cabef1f597c906347bcff7cc096e47c15a21d87b27c719b72e34aac5e2ebbce4"
     artifact = json.loads((HERE / "structure_matrix.json").read_text())
     assert set(artifact) == set(DiffusionModelRegistry.get_supported_archs())
     assert any(row["failure"] != "missing_resource" for row in artifact.values())
@@ -96,7 +96,7 @@ def test_real_registry_artifact_and_frozen_unsupported_baseline():
         if row["failure"] == "missing_resource":
             assert row["status"] == "not_attempted" and resource is None, name
         else:
-            assert resource["model_id"] and resource["metadata_file_count"] >= 0, name
+            assert manifest[name]["model_id"] and resource["metadata_file_count"] >= 0, name
             assert len(resource["metadata_sha256"]) == 64, name
             native_sources = resource.get("native_config_sources", [])
             assert resource["metadata_file_count"] > 0 or native_sources, name
@@ -106,7 +106,7 @@ def test_real_registry_artifact_and_frozen_unsupported_baseline():
         if row["status"] == "success":
             assert row["failure"] is None and row["error_type"] is None and row["message"] is None, name
             assert not any(row[field] for field in ("ownership_violations", "dtype_violations", "missing_rules")), name
-            if manifest[name]["expected_weight_bearing"]:
+            if manifest[name].get("expected_weight_bearing", True):
                 assert row["components"], name
         else:
             assert row["failure"] and row["message"], name

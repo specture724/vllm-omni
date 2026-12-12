@@ -5,12 +5,25 @@
     "error_type": "ConstructionError",
     "failure": "construction",
     "locations": [
-      "vllm_omni/diffusion/models/abot_world/pipeline_abot_world.py:208/_validate_local_model_files"
+      "vllm_omni/diffusion/models/abot_world/pipeline_abot_world.py:219/_validate_local_model_files"
     ],
     "message": "FileNotFoundError: ABot-World checkpoint is incomplete; missing: diffusion_pytorch_model.safetensors, models_t5_umt5-xxl-enc-bf16.pth, Wan2.2_VAE.pth",
     "missing_rules": [],
     "ownership_violations": [],
     "status": "failed"
+  },
+  "Alpamayo2EdgePipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": null,
+    "failure": "missing_resource",
+    "locations": [
+      "Alpamayo2EdgePipeline"
+    ],
+    "message": "no checkpoint-free resource config",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "not_attempted"
   },
   "Alpamayo2SuperPipeline": {
     "components": [],
@@ -780,7 +793,7 @@
     "error_type": "ConstructionError",
     "failure": "construction",
     "locations": [
-      "vllm_omni/platforms/interface.py:184/get_diffusion_attn_backend_cls"
+      "vllm_omni/platforms/interface.py:212/get_diffusion_attn_backend_cls"
     ],
     "message": "NotImplementedError: ",
     "missing_rules": [],
@@ -823,7 +836,7 @@
     "error_type": "ConstructionError",
     "failure": "construction",
     "locations": [
-      "vllm_omni/platforms/interface.py:184/get_diffusion_attn_backend_cls"
+      "vllm_omni/platforms/interface.py:212/get_diffusion_attn_backend_cls"
     ],
     "message": "NotImplementedError: ",
     "missing_rules": [],
@@ -837,6 +850,19 @@
     "failure": "missing_resource",
     "locations": [
       "Cosmos3MultiviewPipeline"
+    ],
+    "message": "no checkpoint-free resource config",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "not_attempted"
+  },
+  "Cosmos3NanoSimAutoPipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": null,
+    "failure": "missing_resource",
+    "locations": [
+      "Cosmos3NanoSimAutoPipeline"
     ],
     "message": "no checkpoint-free resource config",
     "missing_rules": [],
@@ -862,7 +888,7 @@
     "error_type": "ConstructionError",
     "failure": "read_trap",
     "locations": [
-      "vllm_omni/diffusion/models/cosmos3/pipeline_cosmos3.py:1331/__init__"
+      "vllm_omni/diffusion/models/cosmos3/pipeline_cosmos3.py:1338/__init__"
     ],
     "message": "checkpoint read rejected: DistributedAutoencoderKLWan.from_pretrained",
     "missing_rules": [],
@@ -875,7 +901,7 @@
     "error_type": "ConstructionError",
     "failure": "read_trap",
     "locations": [
-      "vllm_omni/diffusion/models/cosmos3/pipeline_cosmos3.py:1331/__init__"
+      "vllm_omni/diffusion/models/cosmos3/pipeline_cosmos3.py:1338/__init__"
     ],
     "message": "checkpoint read rejected: DistributedAutoencoderKLWan.from_pretrained",
     "missing_rules": [],
@@ -914,9 +940,9 @@
     "error_type": "ConstructionError",
     "failure": "construction",
     "locations": [
-      "vllm_omni/diffusion/models/dreamzero/pipeline_dreamzero.py:386/__init__"
+      "vllm_omni/diffusion/models/dreamzero/pipeline_dreamzero.py:390/__init__"
     ],
-    "message": "ValueError: DreamZeroPipeline requires the AR-Diffusion engine; set engine_backend: vllm_omni.experimental.ar_diffusion.engine.ARDiffusionEngine in the deploy config (got engine_backend='default').",
+    "message": "ValueError: DreamZeroPipeline requires ARDiffusionModelRunner. Set diffusion_model_runner_cls: vllm_omni.experimental.ar_diffusion.runner.ARDiffusionModelRunner in the deploy config (resolved runner: DiffusionModelRunner).",
     "missing_rules": [],
     "ownership_violations": [],
     "status": "failed"
@@ -1046,7 +1072,7 @@
     "error_type": "ConstructionError",
     "failure": "read_trap",
     "locations": [
-      "vllm_omni/diffusion/models/helios/pipeline_helios.py:359/__init__"
+      "vllm_omni/diffusion/models/helios/pipeline_helios.py:365/__init__"
     ],
     "message": "checkpoint read rejected: PreTrainedModel.from_pretrained",
     "missing_rules": [],
@@ -1059,7 +1085,7 @@
     "error_type": "ConstructionError",
     "failure": "read_trap",
     "locations": [
-      "vllm_omni/diffusion/models/helios/pipeline_helios.py:359/__init__"
+      "vllm_omni/diffusion/models/helios/pipeline_helios.py:365/__init__"
     ],
     "message": "checkpoint read rejected: PreTrainedModel.from_pretrained",
     "missing_rules": [],
@@ -1072,7 +1098,7 @@
     "error_type": "ConstructionError",
     "failure": "construction",
     "locations": [
-      "vllm_omni/platforms/interface.py:184/get_diffusion_attn_backend_cls"
+      "vllm_omni/platforms/interface.py:212/get_diffusion_attn_backend_cls"
     ],
     "message": "NotImplementedError: ",
     "missing_rules": [],
@@ -1085,7 +1111,7 @@
     "error_type": "ConstructionError",
     "failure": "construction",
     "locations": [
-      "vllm/transformers_utils/config.py:478/parse"
+      "vllm/transformers_utils/config.py:534/parse"
     ],
     "message": "OSError: <resource> does not appear to have a file named configuration_hunyuan.py. Checkout 'https://huggingface.co/<resource>/tree/main' for available files.",
     "missing_rules": [],
@@ -1154,7 +1180,7 @@
     "error_type": "ConstructionError",
     "failure": "construction",
     "locations": [
-      "vllm_omni/diffusion/registry.py:658/initialize_model"
+      "vllm_omni/diffusion/registry.py:675/initialize_model"
     ],
     "message": "ValueError: Model class InternVLAA1Pipeline not found in diffusion model registry.",
     "missing_rules": [],
@@ -1181,6 +1207,19 @@
     "failure": "missing_resource",
     "locations": [
       "Krea2Pipeline"
+    ],
+    "message": "no checkpoint-free resource config",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "not_attempted"
+  },
+  "KyutaiAuraPipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": null,
+    "failure": "missing_resource",
+    "locations": [
+      "KyutaiAuraPipeline"
     ],
     "message": "no checkpoint-free resource config",
     "missing_rules": [],
@@ -1313,7 +1352,7 @@
     "error_type": "ConstructionError",
     "failure": "construction",
     "locations": [
-      "vllm_omni/platforms/interface.py:184/get_diffusion_attn_backend_cls"
+      "vllm_omni/platforms/interface.py:212/get_diffusion_attn_backend_cls"
     ],
     "message": "NotImplementedError: ",
     "missing_rules": [],
@@ -1339,7 +1378,7 @@
     "error_type": "ConstructionError",
     "failure": "missing_rule",
     "locations": [
-      "vllm_omni/diffusion/models/lingbot_world/pipeline.py:713/__init__"
+      "vllm_omni/diffusion/models/lingbot_world/pipeline.py:721/__init__"
     ],
     "message": "missing checked-in rule table for vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan.DistributedAutoencoderKLWan",
     "missing_rules": [
@@ -1369,7 +1408,7 @@
     "error_type": "ConstructionError",
     "failure": "missing_rule",
     "locations": [
-      "vllm_omni/diffusion/models/longcat_image/pipeline_longcat_image.py:244/__init__"
+      "vllm_omni/diffusion/models/longcat_image/pipeline_longcat_image.py:232/__init__"
     ],
     "message": "missing checked-in rule table for transformers.Qwen2_5_VLForConditionalGeneration",
     "missing_rules": [
@@ -1464,7 +1503,7 @@
     "error_type": "ConstructionError",
     "failure": "construction",
     "locations": [
-      "vllm_omni/platforms/interface.py:184/get_diffusion_attn_backend_cls"
+      "vllm_omni/platforms/interface.py:212/get_diffusion_attn_backend_cls"
     ],
     "message": "NotImplementedError: ",
     "missing_rules": [],
@@ -1497,7 +1536,7 @@
     "error_type": "ConstructionError",
     "failure": "construction",
     "locations": [
-      "vllm_omni/platforms/interface.py:184/get_diffusion_attn_backend_cls"
+      "vllm_omni/platforms/interface.py:212/get_diffusion_attn_backend_cls"
     ],
     "message": "NotImplementedError: ",
     "missing_rules": [],
@@ -1594,7 +1633,7 @@
     "error_type": "ConstructionError",
     "failure": "construction",
     "locations": [
-      "vllm_omni/platforms/interface.py:184/get_diffusion_attn_backend_cls"
+      "vllm_omni/platforms/interface.py:212/get_diffusion_attn_backend_cls"
     ],
     "message": "NotImplementedError: ",
     "missing_rules": [],
@@ -1607,7 +1646,7 @@
     "error_type": "ConstructionError",
     "failure": "construction",
     "locations": [
-      "vllm_omni/platforms/interface.py:184/get_diffusion_attn_backend_cls"
+      "vllm_omni/platforms/interface.py:212/get_diffusion_attn_backend_cls"
     ],
     "message": "NotImplementedError: ",
     "missing_rules": [],
@@ -1633,7 +1672,7 @@
     "error_type": "ConstructionError",
     "failure": "missing_rule",
     "locations": [
-      "vllm_omni/diffusion/models/pan2/pipeline_pan2.py:534/__init__"
+      "vllm_omni/diffusion/models/pan2/pipeline_pan2.py:602/__init__"
     ],
     "message": "missing checked-in rule table for transformers.Qwen3_5TextModel",
     "missing_rules": [
@@ -1741,7 +1780,7 @@
     "error_type": "ConstructionError",
     "failure": "missing_rule",
     "locations": [
-      "vllm_omni/diffusion/models/qwen_image/pipeline_qwen_image.py:364/__init__"
+      "vllm_omni/diffusion/models/qwen_image/pipeline_qwen_image.py:352/__init__"
     ],
     "message": "missing checked-in rule table for transformers.Qwen2_5_VLForConditionalGeneration",
     "missing_rules": [
@@ -1801,7 +1840,7 @@
     "error_type": "ConstructionError",
     "failure": "missing_rule",
     "locations": [
-      "vllm_omni/diffusion/models/qwen_image/pipeline_qwen_image.py:364/__init__"
+      "vllm_omni/diffusion/models/qwen_image/pipeline_qwen_image.py:352/__init__"
     ],
     "message": "missing checked-in rule table for transformers.Qwen2_5_VLForConditionalGeneration",
     "missing_rules": [
@@ -1898,7 +1937,7 @@
     "error_type": "ConstructionError",
     "failure": "construction",
     "locations": [
-      "vllm_omni/platforms/interface.py:184/get_diffusion_attn_backend_cls"
+      "vllm_omni/platforms/interface.py:212/get_diffusion_attn_backend_cls"
     ],
     "message": "NotImplementedError: ",
     "missing_rules": [],
@@ -1911,7 +1950,7 @@
     "error_type": "ConstructionError",
     "failure": "construction",
     "locations": [
-      "vllm_omni/platforms/interface.py:184/get_diffusion_attn_backend_cls"
+      "vllm_omni/platforms/interface.py:212/get_diffusion_attn_backend_cls"
     ],
     "message": "NotImplementedError: ",
     "missing_rules": [],
@@ -1998,6 +2037,19 @@
     "missing_rules": [],
     "ownership_violations": [],
     "status": "success"
+  },
+  "ViduS3Pipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": null,
+    "failure": "missing_resource",
+    "locations": [
+      "ViduS3Pipeline"
+    ],
+    "message": "no checkpoint-free resource config",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "not_attempted"
   },
   "WanDMDPipeline": {
     "components": [],
@@ -2108,7 +2160,7 @@
     "error_type": "ConstructionError",
     "failure": "construction",
     "locations": [
-      "vllm_omni/platforms/interface.py:184/get_diffusion_attn_backend_cls"
+      "vllm_omni/platforms/interface.py:212/get_diffusion_attn_backend_cls"
     ],
     "message": "NotImplementedError: ",
     "missing_rules": [],

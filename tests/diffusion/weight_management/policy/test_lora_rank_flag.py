@@ -30,7 +30,6 @@ from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.lora.manager import LoRAManager
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
-unified = overlays.unified
 tp_one = overlays.tp_one
 RANKS = tuple(get_args(MaxLoRARanks))
 

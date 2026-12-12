@@ -14,7 +14,6 @@ from vllm.lora.request import LoRARequest
 from tests.diffusion.models.minimax_h3 import test_minimax_h3_unified as native_fixtures
 from tests.diffusion.models.minimax_h3.test_adaln_cache import _fixture, _ready
 from tests.diffusion.weight_management.fakes import make_startup_context
-from tests.diffusion.weight_management.loader import test_reader as reader_fixtures
 from tests.diffusion.weight_management.loader.test_overlay import adapter
 from tests.diffusion.weight_management.offload.conftest import topology
 from tests.diffusion.weight_management.offload.test_module_transaction import Storage
@@ -30,7 +29,6 @@ from vllm_omni.diffusion.weight_management.policy import HostPolicy, parse_polic
 from vllm_omni.lora.manager import LoRAManager
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
-unified = reader_fixtures.unified
 single_rank_tp = native_fixtures.single_rank_tp
 
 

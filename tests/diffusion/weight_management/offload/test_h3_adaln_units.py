@@ -19,7 +19,6 @@ from vllm_omni.diffusion.weight_management.offload.planner import UnifiedOffload
 from vllm_omni.diffusion.weight_management.policy import startup_policy
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
-unified = native_fixtures.unified
 single_rank_tp = native_fixtures.single_rank_tp
 native_checkpoint = native_fixtures.native_checkpoint
 native_pipeline = native_fixtures.native_pipeline

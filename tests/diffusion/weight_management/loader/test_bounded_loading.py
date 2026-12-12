@@ -16,7 +16,6 @@ from torch import nn
 from tests.diffusion.weight_management.fakes import make_startup_context
 from tests.diffusion.weight_management.host.test_layout import ShardComponentRequest, ShardRequest, ShardUnitRequest
 from tests.diffusion.weight_management.host.test_shard_storage import PAGE, private_bytes, resident_pages
-from tests.diffusion.weight_management.loader import test_reader as reader_fixtures
 from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.model_loader.construct import WeightSource, declare_weights
 from vllm_omni.diffusion.weight_management.components import ComponentDecl, declare_components
@@ -28,7 +27,6 @@ from vllm_omni.diffusion.weight_management.loader.loader import UnifiedLoader
 from vllm_omni.diffusion.weight_management.offload.plan import Transport
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
-unified = reader_fixtures.unified
 
 
 class Plan:

@@ -67,14 +67,13 @@ def _files(path):
     return files
 
 
-def _provenance(path, model_id, previous, sources=()):
+def _provenance(path, previous, sources=()):
     files = _files(path)
     digest = hashlib.sha256()
     for item in files:
         digest.update(str(item.relative_to(path)).encode() + b"\0" + item.read_bytes() + b"\0")
-    return {
+    provenance = {
         **previous,
-        "model_id": model_id,
         "metadata_file_count": len(files),
         "metadata_sha256": digest.hexdigest(),
         "native_config_sources": [
@@ -82,6 +81,9 @@ def _provenance(path, model_id, previous, sources=()):
             for name, selection in sources
         ],
     }
+    if not sources:
+        provenance.pop("native_config_sources")
+    return provenance
 
 
 def _profiles(options, *, decoder):
@@ -142,7 +144,7 @@ def _resources(manifest, resource_root, tmp_path, native_options=None):
             )
             record["profile_checks"] = _profiles(options, decoder=name == "MiniMaxH3DecoderPipeline")
         else:
-            model_id = previous.get("model_id") or record.get("model_id")
+            model_id = record.get("model_id")
             if not model_id:
                 continue
             metadata = Path(resource_root) / model_id.replace("/", "--")
@@ -165,7 +167,7 @@ def _resources(manifest, resource_root, tmp_path, native_options=None):
             sources = tuple((item["path"], item["selection"]) for item in previous.get("native_config_sources", []))
             if name == "VideoDepthAnythingPipeline":
                 options.model = model_id
-        record["construction_resource"] = _provenance(metadata, record["model_id"], previous, sources)
+        record["construction_resource"] = _provenance(metadata, previous, sources)
         resources[name] = replace(
             make_startup_context(),
             od_config=options,
@@ -182,18 +184,6 @@ def _record(results, manifest, names):
         combined.update({name: results[name] for name in names})
         write_structure_matrix(HERE / "structure_matrix.json", combined)
         (HERE / "structure_resources.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
-        import yaml
-
-        discovery_path = HERE.parent / "offload/expectations/discovery.yaml"
-        discovery = yaml.safe_load(discovery_path.read_text())
-        for name in names:
-            discovery[name]["construction_status"] = results[name].status
-            discovery[name]["construction_failure"] = results[name].failure
-        discovery_path.write_text(
-            "# Discovery checks and construction status from the recorded Loader matrix.\n"
-            "# Metadata construction does not establish execution support.\n"
-            + yaml.safe_dump(discovery, sort_keys=False)
-        )
     expected = json.loads((HERE / "structure_matrix.json").read_text())
     expected_resources = json.loads((HERE / "structure_resources.json").read_text())
     assert {name: expected_resources[name] for name in names} == {name: manifest[name] for name in names}

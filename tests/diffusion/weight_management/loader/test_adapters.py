@@ -48,19 +48,23 @@ def setup_reader(tmp_path, *, adapter=True, dtype=torch.float32):
     return model, catalog, ctx, declaration, base, a, b
 
 
+def _prepare_transformer(reader, model, catalog, declaration):
+    reader.prepare(
+        model,
+        catalog,
+        {id(model.transformer): declaration},
+        {"transformer": model.transformer},
+        expected_manifest(catalog),
+    )
+
+
 def test_generic_header_only_prepare_and_lazy_tp_fusion(tmp_path, monkeypatch):
     model, catalog, ctx, declaration, base, a, b = setup_reader(tmp_path)
     with StructureContext() as context:
         prepared = prepare_adapters(ctx, model, catalog)
         assert prepared.peak_bytes >= (a.numel() + b.numel() + 3 * base.numel()) * 4
         reader = NativeReader(ctx, context.trap, adapters=prepared)
-        reader.prepare(
-            model,
-            catalog,
-            {id(model.transformer): declaration},
-            {"transformer": model.transformer},
-            expected_manifest(catalog),
-        )
+        _prepare_transformer(reader, model, catalog, declaration)
         from torch.multiprocessing.reductions import StorageWeakRef
 
         delta_refs: list[StorageWeakRef] = []
@@ -218,13 +222,7 @@ def test_waiter_and_meta_tp_views_read_no_adapter_payload(tmp_path, monkeypatch)
     with StructureContext() as context:
         prepared = prepare_adapters(ctx, model, catalog)
         reader = NativeReader(ctx, context.trap, adapters=prepared)
-        reader.prepare(
-            model,
-            catalog,
-            {id(model.transformer): declaration},
-            {"transformer": model.transformer},
-            expected_manifest(catalog),
-        )
+        _prepare_transformer(reader, model, catalog, declaration)
         monkeypatch.setattr(reader, "_read", lambda *args: pytest.fail("meta consumer read payload"))
         value = next(reader.iter_tensors("transformer"))[1]
         torch.empty(3, 2, device="meta").copy_(value[1:4, 2:])
@@ -246,13 +244,7 @@ def test_preflight_collects_missing_and_mismatched_targets(tmp_path):
     with StructureContext() as context:
         reader = NativeReader(ctx, context.trap, adapters=prepare_adapters(ctx, model, catalog))
         with pytest.raises(PreflightError) as error:
-            reader.prepare(
-                model,
-                catalog,
-                {id(model.transformer): declaration},
-                {"transformer": model.transformer},
-                expected_manifest(catalog),
-            )
+            _prepare_transformer(reader, model, catalog, declaration)
         assert "adapter shape" in str(error.value) and "required adapter checkpoint key" in str(error.value)
 
 
@@ -306,13 +298,7 @@ def test_rules_rename_and_copying_views_fuse_original_source_names(tmp_path):
     declaration = replace(declaration, rules=table)
     with StructureContext() as context:
         reader = NativeReader(ctx, context.trap, adapters=prepare_adapters(ctx, model, catalog))
-        reader.prepare(
-            model,
-            catalog,
-            {id(model.transformer): declaration},
-            {"transformer": model.transformer},
-            expected_manifest(catalog),
-        )
+        _prepare_transformer(reader, model, catalog, declaration)
         name, value = next(reader.iter_tensors("transformer"))
         assert name == "weight"
         result = torch.empty(7)
@@ -371,13 +357,7 @@ def test_alpha_kohya_and_stale_factor_stamp(tmp_path):
         prepared = prepare_adapters(ctx, model, catalog)
         assert prepared.manifests[0].format == "kohya"
         reader = NativeReader(ctx, context.trap, adapters=prepared)
-        reader.prepare(
-            model,
-            catalog,
-            {id(model.transformer): declaration},
-            {"transformer": model.transformer},
-            expected_manifest(catalog),
-        )
+        _prepare_transformer(reader, model, catalog, declaration)
         value = next(reader.iter_tensors("transformer"))[1]
         result = torch.empty_like(base)
         result.copy_(value)
@@ -461,13 +441,7 @@ def test_generic_fused_dtype_metadata_retains_explicit_following_cast(tmp_path):
     declaration = replace(declaration, stage_dtype=torch.bfloat16)
     with StructureContext() as context:
         reader = NativeReader(ctx, context.trap, adapters=prepare_adapters(ctx, model, catalog))
-        reader.prepare(
-            model,
-            catalog,
-            {id(model.transformer): declaration},
-            {"transformer": model.transformer},
-            expected_manifest(catalog),
-        )
+        _prepare_transformer(reader, model, catalog, declaration)
         value = next(reader.iter_tensors("transformer"))[1]
         assert value.dtype == torch.bfloat16
         out = torch.empty_like(base)
@@ -517,13 +491,7 @@ def test_kohya_intrinsic_alpha_matches_existing_converter_bf16(tmp_path):
     delta, _ = _prepare_lora_delta(converted, "transformer.transformer")
     with StructureContext() as context:
         reader = NativeReader(ctx, context.trap, adapters=prepare_adapters(ctx, model, catalog))
-        reader.prepare(
-            model,
-            catalog,
-            {id(model.transformer): declaration},
-            {"transformer": model.transformer},
-            expected_manifest(catalog),
-        )
+        _prepare_transformer(reader, model, catalog, declaration)
         out = torch.empty_like(base)
         out.copy_(next(reader.iter_tensors("transformer"))[1])
         expected = (base.float() + delta.float()).to(torch.bfloat16)
@@ -566,13 +534,7 @@ def test_generic_standalone_bias_fusion(tmp_path):
     save_file({"transformer.lora_B.bias": torch.full((6,), 0.25)}, tmp_path / "adapter.safetensors")
     with StructureContext() as context:
         reader = NativeReader(ctx, context.trap, adapters=prepare_adapters(ctx, model, catalog))
-        reader.prepare(
-            model,
-            catalog,
-            {id(model.transformer): declaration},
-            {"transformer": model.transformer},
-            expected_manifest(catalog),
-        )
+        _prepare_transformer(reader, model, catalog, declaration)
         value = dict(reader.iter_tensors("transformer"))["bias"]
         out = torch.empty(6)
         out.copy_(value)

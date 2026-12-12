@@ -16,12 +16,10 @@ from vllm_omni.diffusion.weight_management.components import (
     repeated_block_paths,
 )
 from vllm_omni.diffusion.weight_management.errors import ConstructionError, LifecycleError, PlanningError
-from vllm_omni.diffusion.weight_management.interfaces import WeightStack
 from vllm_omni.diffusion.weight_management.loader.catalog import build_catalog
 from vllm_omni.diffusion.weight_management.offload.discovery import _expand_containers, discover_blocks
 from vllm_omni.diffusion.weight_management.offload.planner import UnifiedOffloader
 from vllm_omni.diffusion.weight_management.policy import HostPolicy, parse_policy_choice
-from vllm_omni.diffusion.weight_management.startup import clear_process_weight_stack, set_process_weight_stack
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -64,16 +62,6 @@ def assemble(body, *, repeated=None, extra=()):
     model.body = body
     declare_components(model, (ComponentDecl("body", "dit", "body", repeated_blocks=repeated), *extra))
     return model, build_catalog(model)
-
-
-@pytest.fixture
-def unified():
-    owner = object()
-    set_process_weight_stack(WeightStack.UNIFIED, owner=owner)
-    try:
-        yield
-    finally:
-        clear_process_weight_stack(owner=owner)
 
 
 def forbidden_legacy():

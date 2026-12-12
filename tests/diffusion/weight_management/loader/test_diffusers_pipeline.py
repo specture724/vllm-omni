@@ -97,16 +97,6 @@ class LoadHooks(BasePipelineUtils):
         pipeline.post_load_applied = True
 
 
-@pytest.fixture
-def unified():
-    owner = object()
-    set_process_weight_stack(WeightStack.UNIFIED, owner=owner)
-    try:
-        yield
-    finally:
-        clear_process_weight_stack(owner=owner)
-
-
 def config_for(root, **kwargs):
     config = OmniDiffusionConfig(
         model=str(root),
