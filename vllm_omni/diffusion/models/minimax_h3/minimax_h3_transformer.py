@@ -59,6 +59,7 @@ from .minimax_h3_blocks import (
     MiniMaxH3DiTBlock,
     MiniMaxH3MLP,
     _norm,
+    _refiner_norm,
     _ring_sequence_parallel_is_active,
 )
 from .reference_isolation import reference_isolation_enabled
@@ -504,14 +505,6 @@ def _sdpa_varlen_attention(
         )
         out[start:stop] = seg_out.squeeze(0).transpose(0, 1)
     return out
-
-
-def _refiner_norm(norm: nn.Module, x: torch.Tensor) -> torch.Tensor:
-    # Keep the same fused RMS reduction in eager and compiled refiner blocks.
-    # A 5376-wide Inductor reduction can autotune to different accumulation orders.
-    if torch.compiler.is_compiling() and x.is_cuda and torch.version.hip is None and x.numel() != 0:
-        return norm._forward_fused(x)
-    return norm(x)
 
 
 class MiniMaxH3TokenRefinerBlock(nn.Module):

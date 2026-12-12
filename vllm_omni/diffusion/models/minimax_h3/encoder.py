@@ -624,9 +624,7 @@ class MiniMaxH3Qwen3VLVisionAttention(nn.Module):
 
         lengths = cu_seqlens[1:] - cu_seqlens[:-1]
         splits = [torch.split(tensor, lengths.tolist(), dim=2) for tensor in (query_states, key_states, value_states)]
-        attn_outputs = [
-            encoder_sdpa(q, k, v, is_causal=False) for q, k, v in zip(*splits)
-        ]
+        attn_outputs = [encoder_sdpa(q, k, v, is_causal=False) for q, k, v in zip(*splits)]
         attn_output = torch.cat(attn_outputs, dim=2)
         # The SDPA kernel may return a non-contiguous (1, num_heads, seq_len, head_dim)
         # tensor whose memory layout is seq-major; transpose before flattening exactly

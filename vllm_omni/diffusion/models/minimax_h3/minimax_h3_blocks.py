@@ -199,6 +199,14 @@ def _norm(size: int, *, eps: float, dtype: torch.dtype = _BF16_DTYPE) -> RMSNorm
     return RMSNorm(size, eps=eps, dtype=dtype)
 
 
+def _refiner_norm(norm: RMSNorm, x: torch.Tensor) -> torch.Tensor:
+    # Keep the same fused CUDA reduction in compiled and eager refiner blocks.
+    # Inductor can tune both token and per-head RMS to different accumulation orders.
+    if torch.compiler.is_compiling() and x.is_cuda and torch.version.hip is None and x.numel() != 0:
+        return norm._forward_fused(x)
+    return norm(x)
+
+
 class MiniMaxH3Attention(nn.Module):
     # Full sparse checkpoints pin a ratio; legacy adapters use backend top-k.
     vsa_sparsity: float | None = None
@@ -497,8 +505,8 @@ class MiniMaxH3Attention(nn.Module):
         if rope_table is None:
             packed = qkv.unflatten(-1, (-1, self.head_dim))
             q_raw, k_raw, v = packed.split(head_counts, dim=1)
-            q = self.q_norm(q_raw)
-            k = self.k_norm(k_raw)
+            q = _refiner_norm(self.q_norm, q_raw)
+            k = _refiner_norm(self.k_norm, k_raw)
             return q, k, v, q_raw, k_raw
 
         q, k, v, q_raw, k_raw = fused_qkv_split_norm_rope(

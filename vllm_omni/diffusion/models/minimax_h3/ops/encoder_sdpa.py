@@ -3,6 +3,7 @@
 """cuDNN attention for the native H3 Qwen encoder."""
 
 from functools import lru_cache
+from weakref import finalize
 
 import torch
 import torch.nn.functional as F
@@ -25,6 +26,7 @@ def _plan(device, stream, layouts, causal):
             compute_data_type=cudnn.data_type.FLOAT,
             handle=handle,
         )
+        finalize(graph, cudnn.destroy_handle, handle)
         q, k, v = [
             graph.tensor(name=name, dim=shape, stride=stride, data_type=cudnn.data_type.BFLOAT16)
             for name, (shape, stride) in zip("qkv", layouts)
