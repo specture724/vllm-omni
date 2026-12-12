@@ -3,6 +3,8 @@
 """Native preflight inspects actual safetensors headers and streams trusted reads."""
 
 import json
+import os
+import threading
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -662,3 +664,50 @@ def test_copying_reshape_selection_crosses_multiple_bounded_tiles(tmp_path):
         target.copy_(view)
         assert torch.equal(target, expected)
         context.check_violations()
+
+
+@pytest.mark.parametrize("format", ["safetensors", "torch"])
+def test_release_checkpoint_cache_between_reads_and_at_close(tmp_path, monkeypatch, format):
+    """Only payload reads count, and unsupported advice cannot fail a load."""
+    path = tmp_path / ("model.safetensors" if format == "safetensors" else "model.pt")
+    values = {"a": torch.arange(8), "b": torch.arange(2)}
+    (save_file if format == "safetensors" else torch.save)(values, path)
+    calls = []
+    advised = threading.Event()
+
+    def advise(fd, offset, length, advice):
+        calls.append((os.fstat(fd).st_ino, offset, length, advice))
+        advised.set()
+        raise OSError("unsupported filesystem")
+
+    monkeypatch.setattr(os, "posix_fadvise", advise)
+    monkeypatch.setattr("vllm_omni.diffusion.weight_management.loader.reader._CACHE_BATCH_BYTES", 32)
+    with StructureContext() as context:
+        reader = NativeReader(context_for(tmp_path), context.trap)
+        reader.streams = (reader.resolve("part", WeightSource(str(path), format=format)),)
+        tensors = dict(reader.iter_tensors("part"))
+        assert not calls
+        assert torch.equal(torch.empty_like(values["a"]).copy_(tensors["a"]), values["a"])
+        assert not calls
+        assert torch.equal(torch.empty_like(values["b"]).copy_(tensors["b"]), values["b"])
+        expected = (path.stat().st_ino, 0, 0, os.POSIX_FADV_DONTNEED)
+        assert advised.wait(timeout=5)
+        assert calls == [expected]
+        reader.close()
+        reader.close()
+        assert calls == [expected, expected]
+
+
+def test_cache_release_skips_replaced_checkpoint(tmp_path, monkeypatch):
+    path = tmp_path / "model.safetensors"
+    save_file({"weight": torch.ones(2)}, path)
+    monkeypatch.setattr(os, "posix_fadvise", lambda *args: pytest.fail("advised a replacement"))
+    with StructureContext() as context:
+        reader = NativeReader(context_for(tmp_path), context.trap)
+        reader.streams = (reader.resolve("part", WeightSource(str(path))),)
+        _, lazy = next(reader.iter_tensors("part"))
+        torch.empty(2).copy_(lazy)
+        replacement = tmp_path / "new"
+        save_file({"weight": torch.zeros(2)}, replacement)
+        replacement.replace(path)
+        reader.close()

@@ -15,8 +15,9 @@ import inspect
 import json
 import logging
 import math
+import os
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
 from dataclasses import asdict, dataclass, replace
@@ -66,6 +67,7 @@ _DTYPES = {
     "F8_E5M2": torch.float8_e5m2,
 }
 logger = logging.getLogger(__name__)
+_CACHE_BATCH_BYTES = 1024**3
 _FOR_META: ContextVar[bool] = ContextVar("native_reader_for_meta", default=False)
 _VIEW_OPS = frozenset(
     {
@@ -614,6 +616,10 @@ class NativeReader:
         self._quantized_roots: tuple[str, ...] = ()
         self._synchronous_keys: set[tuple[int, str]] = set()
         self._natural_bindings: set[tuple[str, bool]] = set()
+        self._reclaimer: ThreadPoolExecutor | None = None
+        self._pending_release: Future[None] | None = None
+        self._cache_files: dict[str, tuple[int, int, int]] = {}
+        self._cache_bytes = 0
 
     def _threads(
         self, source: WeightSource | BufferSource, binding: str, *, component: str | None = None
@@ -1510,10 +1516,35 @@ class NativeReader:
             del selected
         return _convert(weight, plan.dtypes)
 
+    @staticmethod
+    def _release_cache(files: dict[str, tuple[int, int, int]]) -> None:
+        """Ask Linux to reclaim clean checkpoint pages, including mmap readahead."""
+        for path, stamp in files.items():
+            try:
+                with open(path, "rb", buffering=0) as source:
+                    stat = os.fstat(source.fileno())
+                    if (stat.st_ino, stat.st_mtime_ns, stat.st_size) == stamp:
+                        os.posix_fadvise(source.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+            except OSError:
+                logger.debug("Cannot release checkpoint cache for %s", path, exc_info=True)
+
     def _read(self, file: ResolvedFile, header: TensorHeader, plan: _SlicePlan) -> torch.Tensor:
         """Run eligible selected reads on workers, with per-thread trust and observations."""
         if self._closed:
             raise LifecycleError("native reader is closed")
+        # A returned tensor can still alias its mmap. Advise on the next read,
+        # after its consumer has had a chance to finish, without cloning it.
+        if self._cache_bytes >= _CACHE_BATCH_BYTES:
+            if self._reclaimer is None:
+                self._reclaimer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="checkpoint-reclaim")
+            if self._pending_release is not None:
+                self._pending_release.result()
+            self._pending_release = self._reclaimer.submit(self._release_cache, self._cache_files)
+            self._cache_files = {}
+            self._cache_bytes = 0
+        if plan.meta.numel() and hasattr(os, "POSIX_FADV_DONTNEED"):
+            self._cache_files[file.path] = file.stamp
+            self._cache_bytes += plan.meta.numel() * header.dtype.itemsize
         if (
             file.path in self._threaded_files
             and not self._synchronous
@@ -1610,6 +1641,12 @@ class NativeReader:
         if self._executor is not None:
             self._executor.shutdown(wait=True, cancel_futures=True)
             self._executor = None
+        if self._reclaimer is not None:
+            self._reclaimer.shutdown(wait=True)
+            self._reclaimer = None
+            self._pending_release = None
+        self._release_cache(self._cache_files)
+        self._cache_files.clear()
         self._threaded_files.clear()
         self._read_components.clear()
         self._quantized_components = frozenset()

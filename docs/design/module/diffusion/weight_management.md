@@ -419,10 +419,20 @@ instead of allocating the source view's unused gaps. Storage-based
 reshapes remain lazy; advanced tensor indexing materializes its input first.
 Every read releases its file owner, and Loader close invalidates retained lazy
 tensors and drains its workers. Torch mmap owners last only for the selected
-operation so touched pages do not accumulate across Units. `meta_materialized`
-events report zero per component and actual selected bytes when an unsupported
-lazy operation forces values despite an explicit meta destination. Meta `copy_`
-continues to read no payload.
+operation. Releasing a mapping alone leaves clean file pages in the kernel
+cache. On Linux, each unified reader requests `POSIX_FADV_DONTNEED` for the
+checkpoint files touched by a batch before the next payload read and at close.
+The 1 GiB trigger counts selected source bytes per rank. One background worker
+reclaims the previous batch while the next loads. The reader waits for that
+worker before queuing another batch and drains it at close. A single read can
+exceed it, and the kernel can keep mapped or busy pages. Whole-file advice
+also covers readahead and can reduce cache hits for other readers of the same
+checkpoint. The reader checks file identity before advising and ignores
+unsupported filesystem errors. HWM weight mappings are separate.
+
+`meta_materialized` events report zero per component and actual selected bytes
+when an unsupported lazy operation forces values despite an explicit meta
+destination. Meta `copy_` continues to read no payload.
 
 `loader/test_reader.py`, `test_torch_sources.py`, `test_checkpoint_formats.py`,
 `test_reader_scheduling.py` and `test_manifest.py` use generated checkpoints to
