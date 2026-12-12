@@ -3040,6 +3040,7 @@ class MiniMaxH3Pipeline(
         with self._resident_dit_layers_on_device(enabled=transformer is self.transformer):
             with self.progress_bar(total=len(inputs["sigmas_video"]) - 1) as progress:
                 video_rows, audio_rows = minimax_h3_denoise_loop(
+                    unified_weights=getattr(self, "_unified_weights", False),
                     sampler=inputs["sampler"],
                     model=transformer,
                     positive=branch,

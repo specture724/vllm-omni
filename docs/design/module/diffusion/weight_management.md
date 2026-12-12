@@ -1296,10 +1296,11 @@ required. Ring execution uses `no_grad`; resident/module execution uses
 `inference_mode`, with HSDP retaining `no_grad`. C17 scopes include request
 preparation, cache refresh, forward, and stepwise work. Unified dummy loads keep
 their existing gradient behavior without querying the legacy offload resolver.
-Native H3 encoder entry points preserve the unified caller's inference state,
-so ring activations retain version counters and module calls retain inference
-mode. Legacy encoder calls still enter inference mode. The actual ring controls
-are in `offload/test_h3_encoder_grad_mode.py`.
+Native H3 encoder entry points and the denoise sampler preserve the unified
+caller's inference state, so ring activations retain version counters and
+module calls retain inference mode. Legacy encoder and denoise calls still
+enter inference mode. The actual ring controls are in
+`offload/test_h3_encoder_grad_mode.py` and `offload/test_h3_denoise_grad_mode.py`.
 C19 dispatch scopes extension methods, including unchanged DreamZero decode
 methods, and excludes custom pipeline reinitialization so it can close runtime.
 

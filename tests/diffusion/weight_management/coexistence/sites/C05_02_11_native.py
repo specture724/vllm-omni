@@ -5,6 +5,7 @@
 ROW = "C05"
 PR = "02-11-native"
 SITES = (
+    "vllm_omni/diffusion/models/minimax_h3/denoise_loop.py::minimax_h3_denoise_loop",
     "vllm_omni/diffusion/models/minimax_h3/unified_build.py::using_unified_weights",
     "vllm_omni/diffusion/models/minimax_h3/unified_build.py::declare_native_components",
     "vllm_omni/diffusion/models/minimax_h3/vae.py::MiniMaxH3VideoVAE.__init__",
