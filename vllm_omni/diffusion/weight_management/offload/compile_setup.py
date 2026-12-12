@@ -80,6 +80,10 @@ def setup_compile(ctx: StartupContext, model: nn.Module, catalog: ComponentCatal
                 getattr(root, "enable_cuda_graph_decode", False) for root in roots
             ):
                 kwargs["options"] = {"triton.cudagraphs": False, "triton.cudagraph_trees": False}
+            for root in roots:
+                options = getattr(root, "inductor_compile_options", None)
+                if options:
+                    kwargs["options"] = {**options, **kwargs.get("options", {})}
             if ctx.od_config.diffusion_compile_granularity == "full":
                 for root in roots:
                     resolved, _ = resolve_compile_mode((root,), kwargs)
