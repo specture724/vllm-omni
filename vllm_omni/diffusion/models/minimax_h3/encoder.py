@@ -45,6 +45,7 @@ from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMetho
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
 from vllm_omni.diffusion.layers.norm import RMSNorm as DiffusionRMSNorm
+from vllm_omni.diffusion.models.minimax_h3.ops.encoder_sdpa import encoder_sdpa
 from vllm_omni.diffusion.models.minimax_h3.qwen3vl_offload import Qwen3VLBlockOffloader
 from vllm_omni.diffusion.offloader.module_residency import (
     BoundedAllocatorCache,
@@ -441,13 +442,7 @@ def _scaled_dot_product_attention(
     if num_key_value_groups != 1:
         key = key.repeat_interleave(num_key_value_groups, dim=1)
         value = value.repeat_interleave(num_key_value_groups, dim=1)
-    return F.scaled_dot_product_attention(
-        query,
-        key,
-        value,
-        dropout_p=0.0,
-        is_causal=True,
-    )
+    return encoder_sdpa(query, key, value, is_causal=True)
 
 
 def _apply_interleaved_mrope(freqs: torch.Tensor, mrope_section: list[int]) -> torch.Tensor:
@@ -630,7 +625,7 @@ class MiniMaxH3Qwen3VLVisionAttention(nn.Module):
         lengths = cu_seqlens[1:] - cu_seqlens[:-1]
         splits = [torch.split(tensor, lengths.tolist(), dim=2) for tensor in (query_states, key_states, value_states)]
         attn_outputs = [
-            F.scaled_dot_product_attention(q, k, v, dropout_p=0.0, is_causal=False) for q, k, v in zip(*splits)
+            encoder_sdpa(q, k, v, is_causal=False) for q, k, v in zip(*splits)
         ]
         attn_output = torch.cat(attn_outputs, dim=2)
         # The SDPA kernel may return a non-contiguous (1, num_heads, seq_len, head_dim)

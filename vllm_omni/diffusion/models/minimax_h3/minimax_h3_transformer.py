@@ -506,6 +506,14 @@ def _sdpa_varlen_attention(
     return out
 
 
+def _refiner_norm(norm: nn.Module, x: torch.Tensor) -> torch.Tensor:
+    # Keep the same fused RMS reduction in eager and compiled refiner blocks.
+    # A 5376-wide Inductor reduction can autotune to different accumulation orders.
+    if torch.compiler.is_compiling() and x.is_cuda and torch.version.hip is None and x.numel() != 0:
+        return norm._forward_fused(x)
+    return norm(x)
+
+
 class MiniMaxH3TokenRefinerBlock(nn.Module):
     """Standard pre-norm transformer block without AdaLN or RoPE."""
 
@@ -545,13 +553,13 @@ class MiniMaxH3TokenRefinerBlock(nn.Module):
         num_requests: int = 1,
     ) -> torch.Tensor:
         x = x + self.attn(
-            self.norm1(x),
+            _refiner_norm(self.norm1, x),
             rope_table=None,
             cu_seqlens=cu_seqlens,
             max_seqlen=max_seqlen,
             num_requests=num_requests,
         )
-        x = x + self.mlp(self.norm2(x))
+        x = x + self.mlp(_refiner_norm(self.norm2, x))
         return x
 
 
