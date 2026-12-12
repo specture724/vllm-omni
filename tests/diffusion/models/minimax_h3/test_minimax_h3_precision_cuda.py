@@ -48,3 +48,32 @@ def test_compiled_refiner_norm_matches_cuda(width):
     for length in (10, 130):
         x = torch.randn(length, 3, 4, width, device="cuda", dtype=torch.bfloat16)[:, 0]
         assert torch.equal(compiled(norm, x), norm._forward_fused(x))
+
+
+@torch.inference_mode()
+def test_audio_projection_matches_sharded_rows():
+    from types import SimpleNamespace
+
+    from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import MiniMaxH3FinalLayer
+
+    torch.manual_seed(42)
+    x = torch.randn(4224, 5376, device="cuda", dtype=torch.bfloat16)
+    head = torch.nn.Linear(5376, 32, device="cuda", dtype=torch.float32)
+    zeros = x.new_zeros((1, x.size(1)))
+    layer = SimpleNamespace(
+        pdd_steps=None,
+        fused_pdd_heads=None,
+        norm=torch.clone,
+        adaln_proj=lambda t: (zeros, zeros),
+        video_out=lambda h: (h[:, :96], None),
+        audio_out=lambda h: (head(h), None),
+    )
+
+    def project(rows):
+        indices = torch.zeros(len(rows), device=rows.device, dtype=torch.long)
+        return MiniMaxH3FinalLayer.forward(layer, rows, t_emb=zeros, inverse_indices=indices)[1]
+
+    expected = project(x)
+    for shards in (2, 4, 8):
+        assert torch.equal(expected, torch.cat([project(rows) for rows in x.chunk(shards)]))
+    torch.testing.assert_close(expected, head(x.float()), atol=1e-5, rtol=1e-5)
