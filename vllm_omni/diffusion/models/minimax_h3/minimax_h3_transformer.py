@@ -790,6 +790,11 @@ class MiniMaxH3DiTModel(nn.Module):
     vdn_config: VDNConfig | None = None
 
     @property
+    def _omni_compile_only_blocks(self) -> nn.ModuleList:
+        """Match legacy regional compilation without offloading the resident refiner."""
+        return self.token_refiner.blocks
+
+    @property
     def inductor_compile_options(self) -> dict[str, bool]:
         """Keep eager BF16 rounding in compiled blocks on ROCm.
 

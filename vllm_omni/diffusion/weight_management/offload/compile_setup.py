@@ -51,11 +51,12 @@ def register_residency(catalog: ComponentCatalog, ledger: ResourceLedger) -> Non
         for path in entry.roots:
             root = attrgetter(path)(pipeline) if path else pipeline
             descendants = set(root.modules())
+            extra = () if entry.hsdp_managed else getattr(root, "_omni_compile_only_blocks", ())
             register_component_residency(
                 root,
                 component=component,
                 fully_resident=resident,
-                blocks=tuple(block for block in blocks if block in descendants),
+                blocks=tuple(block for block in (*blocks, *extra) if block in descendants),
             )
             cleanup = partial(clear_component_residency, root)
             ledger.register(cleanup, ResourceKind.HOOKS, cleanup)
