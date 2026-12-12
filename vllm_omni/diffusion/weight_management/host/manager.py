@@ -180,7 +180,7 @@ class HostWeightManagerImpl:
             raise LifecycleError("host allocation requires its confirmed sharing plan")
         role = resolve_roles(share_plan, elections.records)[self._ctx.rank]
         shared = share_plan.set_for(self._ctx.rank)
-        owners = assign_groups(self._groups, shared.members) if shared is not None else {}
+        owners: dict[str, int] = {}
         assert self._fingerprints is not None
         if any(group.collective == "tp" for fingerprint in self._fingerprints for group in fingerprint.write_groups):
             selected = assign_collective_groups(self._topology, share_plan, elections.records, self._fingerprints)
@@ -194,6 +194,9 @@ class HostWeightManagerImpl:
                     assert shared is not None
                     (owner,) = set(shared.members).intersection(selected[group.key])
                     owners.update((name, owner) for name in group.tensors)
+        if shared is not None and role in ("coordinator", "producer"):
+            sizes = {t.name: t.nbytes for file in layout.local_files for t in file.tensors}
+            owners = assign_groups(self._groups, shared.members, sizes, owners)
         if role in ("none", "private") and not layout.sharded:
             private = PrivateHostStorage(layout)
             elections.local.take_resources().close()
@@ -227,7 +230,5 @@ class HostWeightManagerImpl:
 def create_host_weight_manager(ctx: StartupContext) -> HostWeightManagerImpl:
     """Create the Linux host manager without acquiring system resources."""
     if sys.platform != "linux":
-        raise StackUnavailableError(
-            "Unified host weight management requires Linux; use --weight-backend legacy"
-        )
+        raise StackUnavailableError("Unified host weight management requires Linux; use --weight-backend legacy")
     return HostWeightManagerImpl(ctx)

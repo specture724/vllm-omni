@@ -90,7 +90,7 @@ def test_atomic_output_groups_do_not_change_physical_or_content_sharing_identity
     second = build_layout(request(*(entry.name for entry in entries)), grouped)
     assert first.plan_fingerprint == second.plan_fingerprint
     groups = contribution_groups(frozenset(entry.name for entry in entries), grouped)
-    owners = assign_groups(groups, (0, 1))
+    owners = assign_groups(groups, (0, 1), {entry.name: 4 for entry in entries}, {})
     assert owners["encoder.a"] == owners["encoder.b"]
     assert owners["encoder.c"] != owners["encoder.a"]
     key = LocalKey("boot", (1, 2), (3, 4), (5, 6), os.geteuid())
@@ -108,3 +108,15 @@ def test_partial_local_host_group_rejects_before_assignment():
     )
     with pytest.raises(PreflightError, match="mixes local host"):
         contribution_groups(frozenset({"encoder.a"}), expected)
+
+
+def test_balance_whole_writes_after_fixed_tp_ownership():
+    """Large matrices interleaved with small tensors must not pile up on one producer."""
+    sizes = {"a": 99, "scale": 1, "b": 1, "c": 100, "d": 1}
+    groups = (("a", "scale"), ("b",), ("c",), ("d",))
+    for fixed in ({}, {"a": 3, "scale": 3}):
+        owners = assign_groups(groups, (2, 3), sizes, fixed)
+        assert owners == assign_groups(groups[::-1], (2, 3), sizes, fixed)
+        assert fixed.items() <= owners.items()
+        assert owners["a"] == owners["scale"] != owners["c"]
+        assert [sum(size for name, size in sizes.items() if owners[name] == rank) for rank in (2, 3)] == [101, 101]

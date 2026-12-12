@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal
 
@@ -188,6 +188,20 @@ def contribution_groups(local_names: frozenset[str], expected: ExpectedManifest)
     return tuple(sorted(groups))
 
 
-def assign_groups(groups: tuple[tuple[str, ...], ...], members: tuple[int, ...]) -> dict[str, int]:
-    """Assign disjoint complete semantic groups after the replica writer election."""
-    return {name: members[index % len(members)] for index, group in enumerate(groups) for name in group}
+def assign_groups(
+    groups: tuple[tuple[str, ...], ...],
+    members: tuple[int, ...],
+    sizes: Mapping[str, int],
+    fixed: Mapping[str, int],
+) -> dict[str, int]:
+    """Balance whole writes by final bytes after accounting for TP cohort ownership."""
+    owners = dict(fixed)
+    loads = dict.fromkeys(members, 0)
+    for name, rank in fixed.items():
+        loads[rank] += sizes[name]
+    jobs = [(sum(sizes[name] for name in group), group) for group in groups if group[0] not in fixed]
+    for size, group in sorted(jobs, key=lambda job: (-job[0], job[1])):
+        rank = min(members, key=loads.__getitem__)
+        owners.update((name, rank) for name in group)
+        loads[rank] += size
+    return owners
