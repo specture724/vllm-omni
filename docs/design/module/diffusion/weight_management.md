@@ -622,9 +622,9 @@ after every preweight is complete. Writes that bypass an unallocated preweight's
 loader fail. The real method initializes runtime attributes; Loader checks its
 outputs against the declarations, copies into final storage, rebinds the original
 parameter objects, and releases preweight storage before starting another layer.
-Incomplete layers and output layout mismatches fail startup. Entirely meta
-outputs skip checkpoint reads but still process bounded dummy inputs to establish
-runtime attributes, then discard the computed outputs.
+Incomplete layers and output layout mismatches fail startup. The write tracker
+updates only the current layer’s temporary bindings. Final destinations stay
+indexed across layers.
 
 `ExpectedManifest.write_groups` declares opaque sets of final outputs that need
 one producer. Their separate control digest includes any actual TP collective
@@ -655,9 +655,10 @@ logical output width and the padded reload loader. Aliases and original
 packed/TP loaders retain their ordinary coverage and validation.
 
 Complete local, resident, HSDP and full-then-trim producers retain the complete
-method. Their real outputs require full preweights; entirely meta outputs use
-no-read dummy processing. Quantization work events distinguish owned processing
-from complete processing. Process-group timeouts and the existing startup
+method. Entirely meta outputs skip checkpoint reads. The Cutlass FP8 consumer
+uses the same preprocessed initialization as thin shards, without allocating
+zero-filled device preweights or running quantization. Methods without that
+initializer retain bounded dummy processing. Process-group timeouts and startup
 confirmation bound peer failures; local abort and close add no collectives.
 The generic AllGather runtime is described below.
 
@@ -826,8 +827,10 @@ local-backend canonical names. Groups identify outputs that must have one
 producer and may declare a real TP collective. This scheduling metadata has its
 own digest and does not alter content or physical-layout fingerprints. HWM
 rejects groups split between local host and other targets. Uncovered dense
-outputs form singleton groups. It assigns whole groups after election without
-interpreting checkpoint, layer, or quantization names.
+outputs form singleton groups. After election, HWM accounts for fixed TP cohort
+assignments first. It assigns the remaining groups in descending order of final
+bytes to the least loaded producer, breaking ties by group name and member order.
+The estimate excludes checkpoint conversions and runtime compute costs.
 
 For local TP-dependent outputs, sharing identity also includes the opaque input
 identities of their complete TP tile. The physical layout fingerprint is unchanged.
@@ -1174,9 +1177,10 @@ fully registered Unit needs them. Unregister failures fail commit and retain
 ledger responsibility for abort. Malformed metadata never becomes a fallback.
 Late fallback allocates staging before publishing residency or hooks.
 
-Registered Units copy retained final host storage spans nonblocking on the
-compute stream. Adjacent host/device spans coalesce; strided layouts and aliases
-retain their planned views. Staged Units keep the existing alternating bounded
+At commit each Unit records zero-copy byte spans, merging adjacent ranges in
+the same host storage only when their device offsets also line up. Registered
+and staged transfers reuse these spans on every activation. Registered copies
+are nonblocking. Staged Units keep the existing alternating bounded
 chunks and completion waits. Close drains device work before unregistering and
 detaches live views before releasing host storage. Per-Unit transfer logs report
 `registered` or `staging` and `limit`, `unsupported`, `failed`, or `pin_disabled`;
@@ -1457,6 +1461,16 @@ is unchanged. Native external cache, backend and quantization gates remain in
 force. Other model C12 migrations are separate work. CPU eager-backend tests establish helper behavior and argument validity;
 real native H3 compiler and accelerator validation require a matching frozen
 source revision.
+
+### Native H3 audio VAE
+
+The unified audio decoder retains the original weight normalization parameters
+so the native writer can bind the released checkpoint keys. The fused CUDA
+activation reads the current filter and SnakeBeta parameters after the Unit is
+resident. It retains no derived tensor across a yield. Legacy installation folds
+materialized weight norms and captures the activation coefficients up front.
+The CUDA regression in `test_minimax_h3_audio_vae_cuda.py` installs on meta,
+then exercises two different parameter bindings.
 
 ### Native H3 latent upscaler
 

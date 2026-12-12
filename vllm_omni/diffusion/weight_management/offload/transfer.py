@@ -63,9 +63,8 @@ class _Stage:
 
 @dataclass
 class _Binding:
-    """Independent host storage plus the stable canonical/alias tensor objects."""
+    """Stable canonical/alias tensor objects and their empty placeholder."""
 
-    source: torch.Tensor | None
     targets: tuple[torch.Tensor, ...]
     placeholder: torch.Tensor
 
@@ -88,7 +87,6 @@ class _Binding:
         try:
             self.empty()
         finally:
-            self.source = None
             self.targets = ()
 
 
@@ -138,9 +136,40 @@ class UnitRecord:
     positions: tuple[dict[str, torch.Tensor], ...] = ()
     groups: tuple[ShardGroup, ...] = ()
     sources: tuple[torch.Tensor, ...] = ()
+    spans: list[tuple[torch.Tensor, int]] = field(default_factory=list)
+    copy_bytes: int = 0
     shard_views: tuple[tuple[torch.Tensor, ...], ...] = ()
     assembled_views: tuple[tuple[torch.Tensor, ...], ...] = ()
     order: torch.Tensor | None = None
+
+    def prepare_spans(self) -> None:
+        """Merge only physically adjacent ranges with contiguous destination offsets."""
+        if self.unit.transport is Transport.RANK_LOCAL:
+            segments = [(extent.nbytes, offset) for extent, offset in self.layout]
+        else:
+            segments = [(g.segment_bytes, g.slot_offset) for g in self.groups if g.segment_bytes]
+        if len(self.sources) != len(segments):
+            raise CommitError("Unit source count differs from final layout", where=self.unit.unit_id)
+        for source, (size, offset) in zip(self.sources, segments):
+            if not size:
+                continue
+            self.copy_bytes = offset + size
+            raw = source.as_strided((size // source.dtype.itemsize,), (1,)).view(torch.uint8)
+            if self.spans:
+                previous, start = self.spans[-1]
+                if (
+                    start + previous.numel() == offset
+                    and previous.untyped_storage().data_ptr() == raw.untyped_storage().data_ptr()
+                    and previous.data_ptr() + previous.numel() == raw.data_ptr()
+                ):
+                    self.spans[-1] = (previous.as_strided((offset + size - start,), (1,)), start)
+                    continue
+            self.spans.append((raw, offset))
+
+    def release_sources(self) -> None:
+        """Drop all host views before HWM unmaps their backing storage."""
+        self.spans.clear()
+        self.sources = ()
 
     def close(self) -> None:
         """Release retained typed views before their backing allocation."""
@@ -605,31 +634,24 @@ class UnitTransfer:
         if self._bound:
             raise LifecycleError("Unit transfer bindings already committed")
         self._registered_units = registered_units
-        source = None
         try:
             for state in self._units.values():
-                state.sources = () if shard_sources is None else shard_sources.get(state.unit.unit_id, ())
-                self._ledger.register(
-                    (state, "sources"), ResourceKind.PLACEHOLDER, partial(setattr, state, "sources", ())
-                )
+                self._ledger.register((state, "sources"), ResourceKind.PLACEHOLDER, state.release_sources)
                 for name in state.unit.tensors:
                     decl = self._plan._tensors[name]
                     targets = tuple({id(t): t for alias in (name, *decl.aliases) for t in live(alias)}.values())
-                    source = live(name)[0].detach() if state.unit.transport is Transport.RANK_LOCAL else None
-                    dtype = live(name)[0].dtype
-                    binding = _Binding(source, targets, self._placeholders[dtype])
+                    binding = _Binding(targets, self._placeholders[targets[0].dtype])
                     self._bindings[name] = binding
                     self._ledger.register(binding, ResourceKind.PLACEHOLDER, binding.close)
-                    source = None
                 if state.unit.transport is Transport.RANK_LOCAL:
-                    state.sources = tuple(
-                        source for name in state.unit.tensors if (source := self._bindings[name].source) is not None
-                    )
+                    state.sources = tuple(self._bindings[t.name].targets[0].detach() for t, _ in state.layout)
+                elif shard_sources is not None:
+                    state.sources = shard_sources[state.unit.unit_id]
+                state.prepare_spans()
             for binding in self._bindings.values():
                 binding.empty()
             self._bound = True
         except BaseException:
-            source = None
             try:
                 if self._owns_ledger:
                     self.close()
@@ -723,43 +745,20 @@ class UnitTransfer:
         raise RuntimeFault; native copy failures propagate after dropping views.
         """
         state = self._unit(unit_id)
-        segments = (
-            tuple((extent.nbytes, offset) for extent, offset in state.layout)
-            if state.unit.transport is Transport.RANK_LOCAL
-            else tuple((group.segment_bytes, group.slot_offset) for group in state.groups if group.segment_bytes)
-        )
-        required = max((offset + size for size, offset in segments), default=0)
         if (
             destination.dtype != torch.uint8
             or destination.device != self._ctx.device
             or destination.dim() != 1
             or not destination.is_contiguous()
-            or destination.numel() < required
+            or destination.numel() < state.copy_bytes
         ):
             raise RuntimeFault("invalid Unit copy destination", component=state.unit.component, where=unit_id)
-        if len(state.sources) != len(segments):
-            raise RuntimeFault("Unit source count differs from final layout", where=unit_id)
-        spans: list[tuple[torch.Tensor, int]] = []
-        source = raw = previous = chunk = incoming = outgoing = None
+        raw = chunk = incoming = outgoing = None
         try:
-            for source, (size, offset) in zip(state.sources, segments):
-                if not size:
-                    continue
-                raw = source.as_strided((size // source.dtype.itemsize,), (1,)).view(torch.uint8)
-                if unit_id in self._registered_units and spans:
-                    previous, start = spans[-1]
-                    if (
-                        previous.untyped_storage().data_ptr() == raw.untyped_storage().data_ptr()
-                        and previous.data_ptr() + previous.numel() == raw.data_ptr()
-                        and start + previous.numel() == offset
-                    ):
-                        spans[-1] = (previous.as_strided((previous.numel() + raw.numel(),), (1,)), start)
-                        continue
-                spans.append((raw, offset))
             if self._ctx.faults is not None:
                 self._ctx.faults.hit("offload_runtime_load", self._ctx.rank)
             with current_omni_platform.stream(stream) if stream is not None else nullcontext():
-                for raw, offset in spans:
+                for raw, offset in state.spans:
                     if unit_id in self._registered_units:
                         destination.narrow(0, offset, raw.numel()).copy_(raw, non_blocking=True)
                         continue
@@ -781,8 +780,7 @@ class UnitTransfer:
                                 current_omni_platform.synchronize()
                         self._position += 1
         finally:
-            spans.clear()
-            source = raw = previous = chunk = incoming = outgoing = None
+            raw = chunk = incoming = outgoing = None
             del destination
 
     def load(self, unit_id: str) -> None:

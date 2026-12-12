@@ -275,3 +275,28 @@ def test_transfer_preserves_transposed_storage_span(transfer_case, registered):
     assert torch.equal(case.model.text.transposed, expected)
     assert case.model.text.transposed.stride() == stride == (1, 3)
     case.transfer.close()
+
+
+@pytest.mark.parametrize("registered", [False, True])
+def test_contiguous_host_views_share_one_copy_span(transfer_case, registered):
+    """Both transports from local host memory reuse one zero-copy span across activations."""
+    case = transfer_case
+    key = "text/module"
+    arena = torch.arange(64, dtype=torch.float32)
+    offset = 0
+    for name in ("text.strided", "text.transposed", "text.weight"):
+        tensor = case.refs[name][0]
+        tensor.data = arena.as_strided(tensor.shape, tensor.stride(), offset)
+        case.expected[name] = tensor.detach().clone()
+        offset += 1 + sum((n - 1) * stride for n, stride in zip(tensor.shape, tensor.stride()))
+    case.transfer.bind(case.refs.__getitem__, frozenset([key]) if registered else frozenset())
+    record = case.transfer.record(key)
+    ((span, start),) = record.spans
+    assert start == 0 and span.data_ptr() == arena.data_ptr() and span.numel() == offset * arena.element_size()
+    for _ in range(2):
+        case.transfer.load(key)
+        for extent, _ in record.layout:
+            assert torch.equal(case.refs[extent.name][0], case.expected[extent.name])
+        case.transfer.release(key)
+    case.transfer.close()
+    assert not record.spans and not record.sources
