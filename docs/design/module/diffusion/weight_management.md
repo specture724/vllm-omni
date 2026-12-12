@@ -419,16 +419,19 @@ instead of allocating the source view's unused gaps. Storage-based
 reshapes remain lazy; advanced tensor indexing materializes its input first.
 Every read releases its file owner, and Loader close invalidates retained lazy
 tensors and drains its workers. Torch mmap owners last only for the selected
-operation. Releasing a mapping alone leaves clean file pages in the kernel
-cache. On Linux, each unified reader requests `POSIX_FADV_DONTNEED` for the
-checkpoint files touched by a batch before the next payload read and at close.
-The 1 GiB trigger counts selected source bytes per rank. One background worker
-reclaims the previous batch while the next loads. The reader waits for that
-worker before queuing another batch and drains it at close. A single read can
-exceed it, and the kernel can keep mapped or busy pages. Whole-file advice
-also covers readahead and can reduce cache hits for other readers of the same
-checkpoint. The reader checks file identity before advising and ignores
-unsupported filesystem errors. HWM weight mappings are separate.
+operation. Releasing a mapping alone leaves clean pages in the kernel cache.
+On Linux each rank tracks the source byte ranges selected by its own reads.
+Safetensors offsets come from the validated header. Torch ZIP offsets come
+from fake storage metadata when available. Unknown offsets are skipped.
+The reader combines touching or overlapping runs and rounds inward to whole
+pages before requesting `POSIX_FADV_DONTNEED`. Gaps and partial boundary pages
+remain cached. File identity is checked again before issuing the advice.
+
+Each rank queues one background batch after 1 GiB of eligible source reads
+and drains pending work at close. The threshold controls scheduling and
+does not cap memory. The kernel may retain busy pages and readahead beyond the selected
+range. The page cache is shared, so readers of the same bytes can still
+experience cache misses. HWM mappings are separate.
 
 `meta_materialized` events report zero per component and actual selected bytes
 when an unsupported lazy operation forces values despite an explicit meta

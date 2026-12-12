@@ -25,6 +25,7 @@ class CheckpointTensor:
 
     shape: tuple[int, ...]
     dtype: torch.dtype
+    data_offset: int | None = None
 
 
 @dataclass(frozen=True)
@@ -94,7 +95,10 @@ def inspect_file(
             if nested_key is not None:
                 raise ValueError("nested_key requires a torch checkpoint")
             headers, _, stamp, digest = _headers(path)
-            tensors = {name: CheckpointTensor(header.shape, header.dtype) for name, header in headers.items()}
+            tensors = {
+                name: CheckpointTensor(header.shape, header.dtype, header.data_offset)
+                for name, header in headers.items()
+            }
             mappings: tuple[str, ...] = ()
             is_tensor = False
         else:
@@ -121,7 +125,8 @@ def inspect_file(
                 if isinstance(tensor, torch.Tensor):
                     if type(tensor) is not FakeTensor or tensor.layout != torch.strided:
                         raise ValueError(f"unsupported checkpoint tensor subclass/layout at {name!r}")
-                    tensors[name] = CheckpointTensor(tuple(tensor.shape), tensor.dtype)
+                    offset = getattr(tensor.untyped_storage(), "_checkpoint_offset", None)
+                    tensors[name] = CheckpointTensor(tuple(tensor.shape), tensor.dtype, offset)
             mappings = tuple(sorted(name for name, child in items.items() if isinstance(child, Mapping)))
             digest = metadata_digest(
                 {

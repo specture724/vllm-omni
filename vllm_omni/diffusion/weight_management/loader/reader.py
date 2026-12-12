@@ -15,6 +15,7 @@ import inspect
 import json
 import logging
 import math
+import mmap
 import os
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -22,7 +23,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
 from dataclasses import asdict, dataclass, replace
 from functools import partial
-from itertools import chain
+from itertools import chain, product
 from pathlib import Path
 from types import FunctionType, SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal
@@ -68,6 +69,7 @@ _DTYPES = {
 }
 logger = logging.getLogger(__name__)
 _CACHE_BATCH_BYTES = 1024**3
+_CacheRanges = dict[tuple[str, tuple[int, int, int]], list[tuple[int, int]]]
 _FOR_META: ContextVar[bool] = ContextVar("native_reader_for_meta", default=False)
 _VIEW_OPS = frozenset(
     {
@@ -100,6 +102,7 @@ class TensorHeader:
     name: str
     shape: tuple[int, ...]
     dtype: torch.dtype
+    data_offset: int | None = None
 
 
 @dataclass(frozen=True)
@@ -220,7 +223,7 @@ def _headers(path: Path) -> tuple[dict[str, TensorHeader], int, tuple[int, int, 
             if offsets[1] - offsets[0] != math.prod(shape) * element_size:
                 raise ValueError(f"invalid tensor byte extent {key!r}")
             extents.append(tuple(offsets))
-            result[key] = TensorHeader(key, key, tuple(shape), dtype)
+            result[key] = TensorHeader(key, key, tuple(shape), dtype, 8 + length + offsets[0])
         cursor = 0
         for begin, end in sorted(extents):
             if begin != cursor:
@@ -618,7 +621,7 @@ class NativeReader:
         self._natural_bindings: set[tuple[str, bool]] = set()
         self._reclaimer: ThreadPoolExecutor | None = None
         self._pending_release: Future[None] | None = None
-        self._cache_files: dict[str, tuple[int, int, int]] = {}
+        self._cache_files: _CacheRanges = {}
         self._cache_bytes = 0
 
     def _threads(
@@ -808,7 +811,8 @@ class NativeReader:
                     "weight source must select a tensor state mapping; declare nested_key", where=str(path)
                 )
             headers = {
-                key: TensorHeader(key, key, tensor.shape, tensor.dtype) for key, tensor in metadata.tensors.items()
+                key: TensorHeader(key, key, tensor.shape, tensor.dtype, tensor.data_offset)
+                for key, tensor in metadata.tensors.items()
             }
             size, stamp, digest = metadata.stamp[2], metadata.stamp, metadata.digest
             selected = []
@@ -830,7 +834,7 @@ class NativeReader:
                 if key not in headers:
                     raise PreflightError("buffer source key is missing or ambiguous", where=f"{path}:{source.key}")
                 header = headers[key]
-                selected.append(TensorHeader(header.key, source.buffer, header.shape, header.dtype))
+                selected.append(replace(header, name=source.buffer))
             else:
                 for key in sorted(headers, key=_natural_key):
                     if source.include and not any(fnmatch.fnmatchcase(key, pattern) for pattern in source.include):
@@ -841,7 +845,7 @@ class NativeReader:
                         raise PreflightError("selected key lacks strip_prefix", where=f"{path}:{key}")
                     name = source.add_prefix + key[len(source.strip_prefix) :]
                     header = headers[key]
-                    selected.append(TensorHeader(key, name, header.shape, header.dtype))
+                    selected.append(replace(header, name=name))
             for header in selected:
                 if header.name in seen:
                     raise PreflightError("duplicate selected checkpoint key", where=f"{path}:{header.name}")
@@ -1516,15 +1520,45 @@ class NativeReader:
             del selected
         return _convert(weight, plan.dtypes)
 
+    def _record_read(self, file: ResolvedFile, header: TensorHeader, layout: torch.Tensor) -> None:
+        """Track source storage runs, never the gaps in a sliced or transposed view."""
+        if header.data_offset is None or not hasattr(os, "POSIX_FADV_DONTNEED"):
+            return
+        itemsize = header.dtype.itemsize
+        blocks = _address_blocks(tuple(layout.shape), tuple(layout.stride()))
+        if not blocks or blocks[0][0] != 1:
+            return
+        width = blocks[0][1] * itemsize
+        if width < mmap.PAGESIZE:
+            return
+        base = header.data_offset + layout.storage_offset() * itemsize
+        ranges = self._cache_files.setdefault((file.path, file.stamp), [])
+        for indices in product(*(range(size) for _, size in blocks[1:])):
+            start = base + sum(i * step for i, (step, _) in zip(indices, blocks[1:])) * itemsize
+            ranges.append((start, start + width))
+            self._cache_bytes += width
+
     @staticmethod
-    def _release_cache(files: dict[str, tuple[int, int, int]]) -> None:
-        """Ask Linux to reclaim clean checkpoint pages, including mmap readahead."""
-        for path, stamp in files.items():
+    def _release_cache(files: _CacheRanges) -> None:
+        """Reclaim only complete pages covered by this rank's successful reads."""
+        page = mmap.PAGESIZE
+        for (path, stamp), ranges in files.items():
             try:
                 with open(path, "rb", buffering=0) as source:
                     stat = os.fstat(source.fileno())
-                    if (stat.st_ino, stat.st_mtime_ns, stat.st_size) == stamp:
-                        os.posix_fadvise(source.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+                    if (stat.st_ino, stat.st_mtime_ns, stat.st_size) != stamp:
+                        continue
+                    merged: list[tuple[int, int]] = []
+                    for start, end in sorted(ranges):
+                        if merged and start <= merged[-1][1]:
+                            merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
+                        else:
+                            merged.append((start, end))
+                    for start, end in merged:
+                        start = (start + page - 1) // page * page
+                        end = end // page * page
+                        if start < end <= stat.st_size:
+                            os.posix_fadvise(source.fileno(), start, end - start, os.POSIX_FADV_DONTNEED)
             except OSError:
                 logger.debug("Cannot release checkpoint cache for %s", path, exc_info=True)
 
@@ -1542,9 +1576,6 @@ class NativeReader:
             self._pending_release = self._reclaimer.submit(self._release_cache, self._cache_files)
             self._cache_files = {}
             self._cache_bytes = 0
-        if plan.meta.numel() and hasattr(os, "POSIX_FADV_DONTNEED"):
-            self._cache_files[file.path] = file.stamp
-            self._cache_bytes += plan.meta.numel() * header.dtype.itemsize
         if (
             file.path in self._threaded_files
             and not self._synchronous
@@ -1577,17 +1608,28 @@ class NativeReader:
                 layout = plan.layout
                 selection = _rectangle(layout, header.shape) if layout is not None else None
                 if selection is not None and layout is not None:
-                    value = _convert(source[selection], plan.dtypes).contiguous()
+                    raw = source[selection]
+                    value = _convert(raw, plan.dtypes).contiguous()
+                    self._record_read(file, header, raw if file.format == "torch" else layout)
                     order = _physical_dims(layout)
                     value = value.reshape(tuple(plan.meta.shape[dim] for dim in order))
                     return value.permute(tuple(order.index(dim) for dim in range(value.ndim)))
                 result = torch.empty(plan.meta.numel(), dtype=plan.meta.dtype)
+
+                def read_region(region: tuple[int | slice, ...]) -> torch.Tensor:
+                    raw = source[region]
+                    value = _convert(raw, plan.dtypes).reshape(-1)
+                    if raw.numel() * header.dtype.itemsize >= mmap.PAGESIZE:
+                        view = raw if file.format == "torch" else torch.empty(header.shape, device="meta")[region]
+                        self._record_read(file, header, view)
+                    return value
+
                 intervals = _regular_intervals(plan)
                 if intervals is not None:
                     cursor = 0
                     for begin, end in intervals:
                         for region, length in _interval_selections(begin, end, header.shape):
-                            result[cursor : cursor + length] = _convert(source[region], plan.dtypes).reshape(-1)
+                            result[cursor : cursor + length] = read_region(region)
                             cursor += length
                     return result.reshape(plan.meta.shape)
                 for start in range(0, result.numel(), 65536):
@@ -1599,7 +1641,7 @@ class NativeReader:
                         for region, length in _interval_selections(
                             int(indices[begin]), int(indices[end - 1]) + 1, header.shape
                         ):
-                            tile[cursor : cursor + length] = _convert(source[region], plan.dtypes).reshape(-1)
+                            tile[cursor : cursor + length] = read_region(region)
                             cursor += length
                     result[start + permutation] = tile
                 return result.reshape(plan.meta.shape)

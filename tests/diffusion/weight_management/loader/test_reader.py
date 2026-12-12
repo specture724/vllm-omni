@@ -3,6 +3,7 @@
 """Native preflight inspects actual safetensors headers and streams trusted reads."""
 
 import json
+import mmap
 import os
 import threading
 from dataclasses import replace
@@ -670,7 +671,7 @@ def test_copying_reshape_selection_crosses_multiple_bounded_tiles(tmp_path):
 def test_release_checkpoint_cache_between_reads_and_at_close(tmp_path, monkeypatch, format):
     """Only payload reads count, and unsupported advice cannot fail a load."""
     path = tmp_path / ("model.safetensors" if format == "safetensors" else "model.pt")
-    values = {"a": torch.arange(8), "b": torch.arange(2)}
+    values = {"a": torch.arange(mmap.PAGESIZE), "b": torch.arange(mmap.PAGESIZE)}
     (save_file if format == "safetensors" else torch.save)(values, path)
     calls = []
     advised = threading.Event()
@@ -690,24 +691,50 @@ def test_release_checkpoint_cache_between_reads_and_at_close(tmp_path, monkeypat
         assert torch.equal(torch.empty_like(values["a"]).copy_(tensors["a"]), values["a"])
         assert not calls
         assert torch.equal(torch.empty_like(values["b"]).copy_(tensors["b"]), values["b"])
-        expected = (path.stat().st_ino, 0, 0, os.POSIX_FADV_DONTNEED)
+        page = mmap.PAGESIZE
+        expected = []
+        for header in reader.streams[0].files[0].tensors:
+            begin = (header.data_offset + page - 1) // page * page
+            end = (header.data_offset + values[header.key].nbytes) // page * page
+            expected.append((path.stat().st_ino, begin, end - begin, os.POSIX_FADV_DONTNEED))
         assert advised.wait(timeout=5)
-        assert calls == [expected]
+        assert calls == expected[:1]
         reader.close()
         reader.close()
-        assert calls == [expected, expected]
+        assert calls == expected
 
 
 def test_cache_release_skips_replaced_checkpoint(tmp_path, monkeypatch):
     path = tmp_path / "model.safetensors"
-    save_file({"weight": torch.ones(2)}, path)
+    save_file({"weight": torch.ones(4096)}, path)
     monkeypatch.setattr(os, "posix_fadvise", lambda *args: pytest.fail("advised a replacement"))
     with StructureContext() as context:
         reader = NativeReader(context_for(tmp_path), context.trap)
         reader.streams = (reader.resolve("part", WeightSource(str(path))),)
         _, lazy = next(reader.iter_tensors("part"))
-        torch.empty(2).copy_(lazy)
+        torch.empty(4096).copy_(lazy)
         replacement = tmp_path / "new"
         save_file({"weight": torch.zeros(2)}, replacement)
         replacement.replace(path)
         reader.close()
+
+
+@pytest.mark.parametrize("format", ["safetensors", "torch"])
+def test_cache_release_preserves_other_rank_columns(tmp_path, monkeypatch, format):
+    """Two disjoint rows must not evict intervening columns or shared boundary pages."""
+    page = mmap.PAGESIZE
+    path = tmp_path / ("model.safetensors" if format == "safetensors" else "model.pt")
+    weight = torch.arange(2 * page, dtype=torch.float32).view(2, page)
+    (save_file if format == "safetensors" else torch.save)({"weight": weight}, path)
+    calls = []
+    monkeypatch.setattr(os, "posix_fadvise", lambda fd, start, size, advice: calls.append((start, size)))
+    with StructureContext() as context:
+        reader = NativeReader(context_for(tmp_path), context.trap)
+        reader.streams = (reader.resolve("part", WeightSource(str(path), format=format)),)
+        _, lazy = next(reader.iter_tensors("part"))
+        part = lazy[:, page // 4 : 3 * page // 4].T.half()
+        dest = torch.empty(part.shape, dtype=part.dtype)
+        dest.copy_(part)
+        assert torch.equal(dest, weight[:, page // 4 : 3 * page // 4].T.half())
+        reader.close()
+        assert calls == [(2 * page, page), (6 * page, page)]
