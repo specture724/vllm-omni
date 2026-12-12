@@ -81,7 +81,7 @@ LEGACY_READERS = (
     LegacyReader(
         _H3 + "minimax_h3_transformer.MiniMaxH3DiTModel.load_weights",
         "minimax_h3",
-        "3029ac2227a95d31303335f9ee4eafa10839488594c79210f966be237629b7f5",
+        "d89d88038f798fbb8cfcbbd975dafad0b819bfd94e4eeb3706b963ea8d35838b",
         _H3 + "minimax_h3_transformer.MiniMaxH3DiTModel.load_weights",
         "Shared packed DiT writer.",
     ),

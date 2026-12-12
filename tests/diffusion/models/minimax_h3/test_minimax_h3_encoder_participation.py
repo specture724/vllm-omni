@@ -414,7 +414,8 @@ def _participation_worker(rank, world, dit_tp, te_tp, rendezvous, native_identit
                     {"prompt": "external"}, SimpleNamespace(extra_args={}), require_external_text=True
                 )
             assert conditioning.hidden_states.shape == (2, 5120) and windows is None
-            assert len(observed) == calls and cache.stats()["bypassed"] == 8
+            # Rank zero counts the failed presentation above before tokenization.
+            assert len(observed) == calls and cache.stats()["bypassed"] == (9 if rank == 0 else 0)
             with pytest.raises(Exception, match="non-empty prompt"):
                 with runtime.execution(), runtime.grad_mode():
                     model._prepare_local_conditioning({"prompt": ""}, SimpleNamespace(extra_args={}))

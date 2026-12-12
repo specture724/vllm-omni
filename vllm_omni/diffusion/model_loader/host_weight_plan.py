@@ -480,7 +480,7 @@ def build_checkpoint_binding_plan(
             )
         else:
             planned_source_prefixes = frozenset(f"{name}." for name, _ in component_modules)
-            model_to_ckpt = dict(selected_sources)
+            model_to_ckpt = {name: [source] for name, source in selected_sources.items()}
         required = _collect_required_component_tensors(component_modules)
         if selected_sources is not None:
             for dit_name, dit in component_modules:
