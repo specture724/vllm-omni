@@ -15,12 +15,13 @@ import inspect
 import json
 import logging
 import math
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
 from dataclasses import asdict, dataclass, replace
 from functools import partial
+from itertools import chain
 from pathlib import Path
 from types import FunctionType, SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal
@@ -124,6 +125,17 @@ class ResolvedStream:
     files: tuple[ResolvedFile, ...]
     pipeline: bool = False
     checkpoint_adapter: object | None = None
+
+
+def _serialized_quantization(path: Path) -> bool:
+    """Check the source configuration once per checkpoint directory."""
+    if not path.is_file():
+        return False
+    quant = json.loads(path.read_text(encoding="utf-8")).get("quantization_config")
+    return isinstance(quant, dict) and any(
+        quant.get(key) is True
+        for key in ("is_checkpoint_fp8_serialized", "is_checkpoint_nvfp4_serialized", "load_in_8bit", "load_in_4bit")
+    )
 
 
 def _format_namespace(stream: ResolvedStream) -> str:
@@ -1125,42 +1137,28 @@ class NativeReader:
         """
         if self._closed:
             raise LifecycleError("native reader is closed")
-        if binding in self.rules and not pipeline:
-            values = self._rule_values(binding, self.streams)
-            names = (
-                sorted(values, key=partial(self._order_key, binding))
-                if self._synchronous or self._unit_order or (binding, pipeline) in self._natural_bindings
-                else values.keys()
-            )
-            for name in names:
-                yield name, values[name]
-            return
-        values = self._values(binding, self.streams, pipeline=pipeline)
-        prefixes = {_format_namespace(stream) for stream in self.streams if stream.pipeline} - {""}
-        namespace_by_name = {
-            name: max(
-                (prefix for prefix in prefixes if name.startswith(prefix)),
-                key=len,
-                default=name.partition(".")[0],
-            )
-            for name in values
-        }
-        namespaces = dict.fromkeys(namespace_by_name.values())
-        namespace_order = {name: index for index, name in enumerate(namespaces)}
-        names = (
-            sorted(
-                values,
-                key=lambda name: (
-                    namespace_order[namespace_by_name[name]] if pipeline else 0,
-                    self._order_key(binding, name),
-                ),
-            )
-            if self._synchronous
-            or self._unit_order
-            or (binding, pipeline) in self._natural_bindings
-            or (pipeline and self.adapters is not None and self.adapters.assignments)
-            else values.keys()
+        values = (
+            self._rule_values(binding, self.streams)
+            if not pipeline and binding in self.rules
+            else self._values(binding, self.streams, pipeline=pipeline)
         )
+        ordered = self._synchronous or self._unit_order or (binding, pipeline) in self._natural_bindings
+        order_key = partial(self._order_key, binding)
+        names: Iterable[str] = values
+        if pipeline and (ordered or (self.adapters is not None and self.adapters.assignments)):
+            # Keep each pipeline namespace together in first-seen order.
+            prefixes = {_format_namespace(stream) for stream in self.streams if stream.pipeline} - {""}
+            groups: dict[str, list[str]] = {}
+            for name in values:
+                namespace = max(
+                    (prefix for prefix in prefixes if name.startswith(prefix)),
+                    key=len,
+                    default=name.partition(".")[0],
+                )
+                groups.setdefault(namespace, []).append(name)
+            names = (name for group in groups.values() for name in sorted(group, key=order_key))
+        elif ordered:
+            names = sorted(values, key=order_key)
         for name in names:
             if self._closed:
                 raise LifecycleError("native reader is closed")
@@ -1184,17 +1182,12 @@ class NativeReader:
             for file in stream.files
             for header in file.tensors
         }
-        if not any(stream.checkpoint_adapter is not None for stream in selected):
-            return {
-                header.name: self._source_value(file, header, binding=binding, meta=meta)
-                for index, stream in enumerate(selected)
-                for file in stream.files
-                for header in file.tensors
-                if winners[header.name] == index
-            }
+        # Unformatted streams must retain source order even across namespaces.
+        formatted = any(stream.checkpoint_adapter is not None for stream in selected)
         groups: dict[str, list[tuple[int, ResolvedStream]]] = {}
         for index, stream in enumerate(selected):
-            groups.setdefault(_format_namespace(stream), []).append((index, stream))
+            namespace = _format_namespace(stream) if formatted else ""
+            groups.setdefault(namespace, []).append((index, stream))
         result = {}
         for group in groups.values():
             adapters = {
@@ -1217,6 +1210,8 @@ class NativeReader:
                 values = adapt_checkpoint(next(iter(adapters.values())), values.items())
                 if not meta:
                     values = {name: self._fuse_formatted(binding, name, value) for name, value in values.items()}
+            if len(groups) == 1:
+                return values
             result.update(values)
         return result
 
@@ -1254,108 +1249,78 @@ class NativeReader:
                 values[name] = tensor.to(dtype=dtype)
         return values
 
-    def _adapter_sources(self, streams: list[ResolvedStream], modules: Mapping[str, nn.Module]) -> list[ResolvedStream]:
-        """Validate every target and merge assignment headers before any writing."""
-        if self.adapters is None or not self.adapters.manifests:
-            return streams
-        from vllm_omni.diffusion.weight_management.loader.adapters.types import Difference, LowRank, TensorRef
-
+    def _adapter_headers(self, streams: list[ResolvedStream]) -> dict[str, tuple[ResolvedFile, TensorHeader, bool]]:
+        """Index source winners once, then resolve any names produced by format conversion."""
         headers = {}
         groups: dict[tuple[str, bool], list[ResolvedStream]] = {}
         for stream in streams:
             groups.setdefault((stream.binding, stream.pipeline), []).append(stream)
         for (binding, pipeline), group in groups.items():
-            adapter = next(
-                (stream.checkpoint_adapter for stream in group if stream.checkpoint_adapter is not None), None
-            )
-            if adapter is None:
-                for stream in group:
-                    for file in stream.files:
-                        for header in file.tensors:
-                            name = f"{binding}.{header.name}" if binding else header.name
-                            headers[name] = (stream, file, header)
-            else:
-                values = self._values(binding, group, pipeline=pipeline, meta=True)
-                for name, value in values.items():
-                    header_owners = [
-                        (stream, file)
-                        for stream in group
-                        for file in stream.files
-                        if any(header.name == name for header in file.tensors)
-                    ]
-                    header_origin = max(
+            prefix = f"{binding}." if binding else ""
+            raw = {h.name: (stream, file, h) for stream in group for file in stream.files for h in file.tensors}
+            formatted = {_format_namespace(stream) for stream in group if stream.checkpoint_adapter is not None}
+            if not formatted:
+                for name, (_, file, header) in raw.items():
+                    headers[prefix + name] = file, header, False
+                continue
+            # Converted keys without an exact match belong to the longest matching namespace.
+            for name, value in self._values(binding, group, pipeline=pipeline, meta=True).items():
+                if name in raw:
+                    owner, file, _ = raw[name]
+                else:
+                    owner = max(
                         reversed(group),
-                        key=lambda stream: (
-                            len(_format_namespace(stream)) if name.startswith(_format_namespace(stream)) else -1
-                        ),
+                        key=lambda s: len(_format_namespace(s)) if name.startswith(_format_namespace(s)) else -1,
                     )
-                    owner, file = header_owners[-1] if header_owners else (header_origin, header_origin.files[0])
-                    namespace = _format_namespace(owner)
-                    selected_adapter = next(
-                        (
-                            candidate.checkpoint_adapter
-                            for candidate in group
-                            if candidate.checkpoint_adapter is not None and _format_namespace(candidate) == namespace
-                        ),
-                        None,
-                    )
-                    full_name = f"{binding}.{name}" if binding else name
-                    headers[full_name] = (
-                        replace(owner, checkpoint_adapter=selected_adapter),
-                        file,
-                        TensorHeader(name, name, tuple(value.shape), value.dtype),
-                    )
+                    file = owner.files[0]
+                header = TensorHeader(name, name, tuple(value.shape), value.dtype)
+                headers[prefix + name] = file, header, _format_namespace(owner) in formatted
+        return headers
+
+    def _adapter_sources(self, streams: list[ResolvedStream], modules: Mapping[str, nn.Module]) -> list[ResolvedStream]:
+        """Validate every target and merge assignment headers before any writing."""
+        if self.adapters is None or not self.adapters.manifests:
+            return streams
+        from vllm_omni.diffusion.weight_management.loader.adapters.types import Difference
+
+        headers = self._adapter_headers(streams)
         errors = []
         checked_files = set()
+        assignments = {}
         for manifest in self.adapters.manifests:
             for entry in manifest.entries:
-                for term in entry.terms:
-                    refs = (term.a, term.b) if isinstance(term, LowRank) else (term.value,)
-                    if isinstance(term, LowRank) and isinstance(term.scale, TensorRef):
-                        refs += (term.scale,)
-                    for ref in refs:
-                        if ref.file.path in checked_files:
-                            continue
-                        checked_files.add(ref.file.path)
-                        try:
-                            stat = Path(ref.file.path).stat()
-                            stamp = stat.st_ino, stat.st_mtime_ns, stat.st_size
-                        except OSError as exc:
-                            raise PreflightError(f"cannot stat adapter source: {exc}", where=ref.file.path) from exc
-                        if stamp != ref.file.stamp:
-                            errors.append(f"{ref.file.relative}: adapter file changed after header preparation")
+                if entry.assignment:
+                    assignments[entry.checkpoint_name] = manifest
+                for ref in entry.references():
+                    file = ref.file
+                    if file.path in checked_files:
+                        continue
+                    checked_files.add(file.path)
+                    try:
+                        stat = Path(file.path).stat()
+                    except OSError as exc:
+                        raise PreflightError(f"cannot stat adapter source: {exc}", where=file.path) from exc
+                    if (stat.st_ino, stat.st_mtime_ns, stat.st_size) != file.stamp:
+                        errors.append(f"{file.relative}: adapter file changed after header preparation")
+
+        quantized_configs: dict[Path, bool] = {}
         for name, operations in self.adapters.operations.items():
             if name not in headers:
                 errors.append(f"{name}: required adapter checkpoint key is missing")
                 continue
-            stream, file, header = headers[name]
+            file, header, formatted = headers[name]
+            config_file = Path(file.path).parent / "config.json"
+            if not formatted and config_file not in quantized_configs:
+                quantized_configs[config_file] = _serialized_quantization(config_file)
+            prefix = name.removesuffix("weight")
             quantized = (
                 not header.dtype.is_floating_point
                 or header.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
                 or any(
-                    candidate in headers
-                    for candidate in (
-                        name.removesuffix("weight") + "weight_scale",
-                        name.removesuffix("weight") + "weight_scale_inv",
-                        name.removesuffix("weight") + "qweight",
-                        name.removesuffix("weight") + "qzeros",
-                    )
+                    prefix + suffix in headers for suffix in ("weight_scale", "weight_scale_inv", "qweight", "qzeros")
                 )
+                or (not formatted and quantized_configs[config_file])
             )
-            config_file = Path(file.path).parent / "config.json"
-            if stream.checkpoint_adapter is None and config_file.is_file():
-                config = json.loads(config_file.read_text(encoding="utf-8"))
-                source_quant = config.get("quantization_config") or {}
-                if isinstance(source_quant, dict):
-                    quantized = quantized or any(
-                        source_quant.get(key) is True
-                        for key in (
-                            "is_checkpoint_fp8_serialized",
-                            "is_checkpoint_nvfp4_serialized",
-                            "load_in_8bit",
-                            "load_in_4bit",
-                        )
-                    )
             if quantized:
                 errors.append(f"{name}: cannot fuse into an already quantized source")
             for operation in operations:
@@ -1366,16 +1331,19 @@ class NativeReader:
         tensors = {
             f"{path}.{name}" if path else name: tensor
             for path, module in modules.items()
-            for name, tensor in module.named_parameters(recurse=False)
+            for name, tensor in chain(module.named_parameters(recurse=False), module.named_buffers(recurse=False))
         }
-        tensors.update(
-            {
-                f"{path}.{name}" if path else name: tensor
-                for path, module in modules.items()
-                for name, tensor in module.named_buffers(recurse=False)
-            }
-        )
         tp = getattr(getattr(self.ctx.od_config, "parallel_config", None), "tensor_parallel_size", 1)
+        # Preserve first-source precedence without rescanning all headers per assignment.
+        owners: dict[str, ResolvedStream] = {}
+        if self.adapters.assignments:
+            for stream in streams:
+                if stream.binding:
+                    owners.setdefault(stream.binding + ".", stream)
+                if stream.pipeline:
+                    for file in stream.files:
+                        for header in file.tensors:
+                            owners.setdefault(header.name.partition(".")[0] + ".", stream)
         for entry in self.adapters.assignments:
             name = entry.checkpoint_name
             if name in headers or name in self.adapters.operations:
@@ -1391,26 +1359,13 @@ class NativeReader:
                     errors.append(f"{name}: assignment shape {entry.shape} differs from source shape {expected_shape}")
             term = entry.terms[0]
             assert isinstance(term, Difference)
-            owners = [
-                stream
-                for stream in streams
-                if (
-                    stream.pipeline
-                    and any(
-                        name.startswith(header.name.partition(".")[0] + ".")
-                        for file in stream.files
-                        for header in file.tensors
-                    )
-                )
-                or (stream.binding and name.startswith(stream.binding + "."))
-            ]
-            if not owners:
+            owner = next((stream for prefix, stream in owners.items() if name.startswith(prefix)), None)
+            if owner is None:
                 errors.append(f"{name}: adapter assignment has no component source")
                 continue
-            owner = owners[0]
             header = replace(term.value.header, name=name[len(owner.binding) + 1 :] if owner.binding else name)
             file = replace(term.value.file, tensors=(header,))
-            manifest = next(manifest for manifest in self.adapters.manifests if entry in manifest.entries)
+            manifest = assignments[name]
             origin = manifest.location
             source = (
                 manifest.extra_sources[0]
@@ -1420,22 +1375,18 @@ class NativeReader:
             streams.append(ResolvedStream(owner.binding, source, (file,), owner.pipeline))
 
         for manifest in self.adapters.manifests:
+            actual = {entry.checkpoint_name for entry in manifest.entries if entry.assignment}
             if manifest.format == "vdn":
-                expected = {name for name in tensors if ".attn.vdn." in name}
-                actual = {entry.checkpoint_name for entry in manifest.entries if entry.assignment}
-                if expected != actual:
-                    errors.append(
-                        f"VDN branch mismatch: missing={sorted(expected - actual)}, "
-                        f"unexpected={sorted(actual - expected)}"
-                    )
-            elif manifest.format == "fasth3" and any(entry.assignment for entry in manifest.entries):
-                expected_gates = {name for name in tensors if ".attn.to_gate_compress." in name}
-                actual_gates = {entry.checkpoint_name for entry in manifest.entries if entry.assignment}
-                if expected_gates != actual_gates:
-                    errors.append(
-                        f"FastH3 gate mismatch: missing={sorted(expected_gates - actual_gates)}, "
-                        f"unexpected={sorted(actual_gates - expected_gates)}"
-                    )
+                label, marker = "VDN branch", ".attn.vdn."
+            elif manifest.format == "fasth3" and actual:
+                label, marker = "FastH3 gate", ".attn.to_gate_compress."
+            else:
+                continue
+            expected = {name for name in tensors if marker in name}
+            if expected != actual:
+                errors.append(
+                    f"{label} mismatch: missing={sorted(expected - actual)}, unexpected={sorted(actual - expected)}"
+                )
         if errors:
             raise PreflightError("invalid adapter targets:\n" + "\n".join(errors))
         return streams

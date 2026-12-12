@@ -50,12 +50,16 @@ def prepare_adapters(ctx: StartupContext, model: nn.Module, catalog: ComponentCa
         return PreparedAdapters(MappingProxyType({}), (), (), 0)
     registry = formats()
     operations: dict[str, list[Operation]] = defaultdict(list)
-    assignments: list[AdapterEntry] = []
+    assignments: dict[str, AdapterEntry] = {}
     manifests: list[AdapterManifest] = []
     requests: list[tuple[AdapterLocation, CatalogEntry | None, tuple[str, ...], str | None, bool]] = []
     paths = getattr(ctx.od_config, "lora_path", None)
     if catalog.dynamic_lora is not None and catalog.dynamic_lora.startup_adapter is not None:
         paths = None
+    transformers = (
+        getattr(model, "transformer_name", "transformer"),
+        getattr(model, "transformer_2_name", "transformer_2"),
+    )
     if paths:
         paths = [paths] if isinstance(paths, str) else list(paths)
         scales = getattr(ctx.od_config, "lora_scale", 1.0)
@@ -69,10 +73,7 @@ def prepare_adapters(ctx: StartupContext, model: nn.Module, catalog: ComponentCa
             if getattr(model, "has_transformer_2", False):
                 if len(paths) != 2:
                     raise PreflightError("two-transformer fusion requires two positional adapter paths")
-                positional = (
-                    getattr(model, "transformer_name", "transformer"),
-                    getattr(model, "transformer_2_name", "transformer_2"),
-                )[index]
+                positional = transformers[index]
             requests.append((AdapterLocation(path, None, None, ""), None, (), positional, distill))
     for component_name in catalog.declaration_order:
         entry = catalog.entries[component_name]
@@ -80,6 +81,11 @@ def prepare_adapters(ctx: StartupContext, model: nn.Module, catalog: ComponentCa
             if fixed.apply != "fuse":
                 continue
             requests.append((fixed.source, entry, fixed.targets, None, True))
+    roots = tuple(root for entry in catalog.entries.values() for root in entry.roots)
+    dit_roots = [root for entry in catalog.entries.values() if entry.decl.role == "dit" for root in entry.roots]
+    component_names = {root.partition(".")[0] for root in roots}
+    component_names.update(("transformer", "transformer_2", "text_encoder", "text_encoder_2", "text_encoder_3"))
+    component_names.update(transformers)
     unloaded = []
     for location, component, targets, positional, distill in requests:
         converter = next(
@@ -100,14 +106,6 @@ def prepare_adapters(ctx: StartupContext, model: nn.Module, catalog: ComponentCa
         retained = []
         for item in manifest.entries:
             name = item.checkpoint_name
-            component_names = {root.partition(".")[0] for entry in catalog.entries.values() for root in entry.roots}
-            component_names.update(("transformer", "transformer_2", "text_encoder", "text_encoder_2", "text_encoder_3"))
-            component_names.update(
-                (
-                    getattr(model, "transformer_name", "transformer"),
-                    getattr(model, "transformer_2_name", "transformer_2"),
-                )
-            )
             qualified = name.partition(".")[0] in component_names
             if positional is not None:
                 name = positional + "." + (name.partition(".")[2] if qualified else name)
@@ -125,23 +123,18 @@ def prepare_adapters(ctx: StartupContext, model: nn.Module, catalog: ComponentCa
                 ):
                     raise PreflightError("fixed adapter key is outside declared targets", where=name)
             elif positional is None and not qualified:
-                roots = [root for entry in catalog.entries.values() if entry.decl.role == "dit" for root in entry.roots]
-                if len(roots) != 1:
+                if len(dit_roots) != 1:
                     raise PreflightError("adapter key needs an unambiguous component prefix", where=name)
-                name = roots[0] + "." + name
-            if not any(
-                name == root or name.startswith(root + ".")
-                for entry in catalog.entries.values()
-                for root in entry.roots
-            ):
+                name = dit_roots[0] + "." + name
+            if not any(name == root or name.startswith(root + ".") for root in roots):
                 unloaded.append(name)
                 continue
             item = replace(item, checkpoint_name=name)
             retained.append(item)
             if item.assignment:
-                if name in operations or any(value.checkpoint_name == name for value in assignments):
+                if name in operations or name in assignments:
                     raise PreflightError("duplicate adapter assignment", where=name)
-                assignments.append(item)
+                assignments[name] = item
             else:
                 operations[name].append(Operation(converter, item))
         manifests.append(replace(manifest, entries=tuple(retained)))
@@ -149,7 +142,7 @@ def prepare_adapters(ctx: StartupContext, model: nn.Module, catalog: ComponentCa
         logger.warning("Skipping adapter keys for unloaded components: %s", sorted(set(unloaded)))
     return PreparedAdapters(
         MappingProxyType({name: tuple(items) for name, items in operations.items()}),
-        tuple(assignments),
+        tuple(assignments.values()),
         tuple(manifests),
         max((peak_bytes(item) for manifest in manifests for item in manifest.entries), default=0),
     )

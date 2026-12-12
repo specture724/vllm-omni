@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -57,6 +57,17 @@ class AdapterEntry:
     shape: tuple[int, ...]
     head_dim: int = 0
     assignment: bool = False
+
+    def references(self) -> Iterator[TensorRef]:
+        """Yield all input tensors, including any tensor-valued scale."""
+        for term in self.terms:
+            if isinstance(term, LowRank):
+                yield term.a
+                yield term.b
+                if isinstance(term.scale, TensorRef):
+                    yield term.scale
+            else:
+                yield term.value
 
 
 @dataclass(frozen=True)
@@ -188,10 +199,5 @@ def peak_bytes(entry: AdapterEntry) -> int:
     The same conservative bound covers host factor reads. It deliberately allows
     grouped QKV products and their concatenation to coexist with W and casts.
     """
-    factors = 0
-    for term in entry.terms:
-        refs = (term.a, term.b) if isinstance(term, LowRank) else (term.value,)
-        if isinstance(term, LowRank) and isinstance(term.scale, TensorRef):
-            refs += (term.scale,)
-        factors += sum(ref.nbytes + math.prod(ref.header.shape) * 4 for ref in refs)
+    factors = sum(ref.nbytes + math.prod(ref.header.shape) * 4 for ref in entry.references())
     return factors + math.prod(entry.shape) * 4 * 6 + min(math.prod(entry.shape), 65536) * 128
