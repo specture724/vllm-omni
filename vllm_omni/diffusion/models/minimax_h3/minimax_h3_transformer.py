@@ -746,6 +746,18 @@ class MiniMaxH3FinalLayer(nn.Module):
             return video, h.new_empty((h.shape[0], 0))
         if self.fused_pdd_heads is not None:
             return video, self._fused_pdd_project(h, "audio_out", pdd_step)
+        # Sequence parallelism changes the local row count. For the narrow FP32
+        # audio head this can change the GEMM reduction order across ranks.
+        # Reuse the final full tile for the tail instead of padding the sequence.
+        if h.is_cuda and h.shape[0] and torch.version.hip is None:
+            rows = 1024
+            count = h.shape[0]
+            if count < rows:
+                return video, self.audio_out(F.pad(h, (0, 0, 0, rows - count)))[0][:count]
+            chunks = [self.audio_out(x)[0] for x in h[: count // rows * rows].split(rows)]
+            if tail := count % rows:
+                chunks.append(self.audio_out(h[-rows:])[0][-tail:])
+            return video, torch.cat(chunks)
         audio, _ = self.audio_out(h)
         return video, audio
 
