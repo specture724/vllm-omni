@@ -983,7 +983,7 @@
         {
           "path": "vllm_omni/diffusion/models/minimax_h3/unified_build.py",
           "selection": "native component declarations and profile guards",
-          "sha256": "d381a5079627debd11630db6333c25a5a973a56c6204fbe7a45b093678d905f2"
+          "sha256": "bc382e28dea3cb45970717e0daea78964f8c2f87bc23d70fff72a816ee445e6c"
         },
         {
           "path": "tests/diffusion/weight_management/policy/test_constructed_translation.py",
@@ -1075,7 +1075,7 @@
         {
           "path": "vllm_omni/diffusion/models/minimax_h3/unified_build.py",
           "selection": "native component declarations and profile guards",
-          "sha256": "d381a5079627debd11630db6333c25a5a973a56c6204fbe7a45b093678d905f2"
+          "sha256": "bc382e28dea3cb45970717e0daea78964f8c2f87bc23d70fff72a816ee445e6c"
         },
         {
           "path": "tests/diffusion/weight_management/policy/test_constructed_translation.py",
