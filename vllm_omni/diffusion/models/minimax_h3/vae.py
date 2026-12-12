@@ -1529,7 +1529,9 @@ class MiniMaxH3AudioVAE(nn.Module):
             )
 
             if resolve_audio_vae_fast_options(device, additional_config=additional_config):
-                folded, patched = install_audio_vae_fast_ops(self.remote, device=device)
+                folded, patched = install_audio_vae_fast_ops(
+                    self.remote, device=device, live_weights=self._unified_weights
+                )
                 logger.info(
                     "MiniMax-H3 audio VAE fast ops installed: weight_norms_folded=%d activations_patched=%d",
                     folded,
