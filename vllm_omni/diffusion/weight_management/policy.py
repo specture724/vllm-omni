@@ -12,11 +12,12 @@ import json
 import logging
 import math
 import os
-from collections.abc import Collection, Iterator, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import TYPE_CHECKING, Literal, get_args
 
+from vllm_omni.diffusion.offload_config import FrozenMapping, parse_diffusion_offload_config
 from vllm_omni.diffusion.weight_management.errors import ConfigError, PlanningError
 
 if TYPE_CHECKING:
@@ -164,28 +165,6 @@ class SelectedComponent:
     if_no_blocks: Literal["error", "skip"]
 
 
-@dataclass(frozen=True, eq=False)
-class _ResidentLayers(Mapping[str, int]):
-    """Tuple-owned role counts preserving immutable worker transport."""
-
-    _items: tuple[tuple[str, int], ...]
-
-    def __getitem__(self, key: str) -> int:
-        """Return one role's count, or raise KeyError."""
-        for candidate, value in self._items:
-            if candidate == key:
-                return value
-        raise KeyError(key)
-
-    def __iter__(self) -> Iterator[str]:
-        """Iterate stored roles in order."""
-        return (key for key, _ in self._items)
-
-    def __len__(self) -> int:
-        """Return the number of stored roles."""
-        return len(self._items)
-
-
 @dataclass(frozen=True)
 class Selection:
     """Declaration-ordered matches and locally unmatched strict selectors."""
@@ -196,7 +175,7 @@ class Selection:
 
     def __post_init__(self) -> None:
         """Own resident counts without retaining a caller's mutable mapping."""
-        object.__setattr__(self, "resident_layers", _ResidentLayers(tuple(self.resident_layers.items())))
+        object.__setattr__(self, "resident_layers", FrozenMapping(self.resident_layers))
 
 
 @dataclass(frozen=True)
@@ -412,8 +391,7 @@ def resolve_selection(
         if ref.hsdp_managed:
             suggested = json.dumps({"components": {ref.name: {"mode": "layer", "weight_transfer": "allgather"}}})
             raise PlanningError(
-                f"component {ref.name!r} is managed by HSDP and cannot be offloaded "
-                "under --weight-backend unified",
+                f"component {ref.name!r} is managed by HSDP and cannot be offloaded under --weight-backend unified",
                 fix=f"either keep HSDP and remove {selector.key!r} from the offload policy, "
                 f"or disable HSDP and use '{suggested}'",
             )
@@ -475,107 +453,25 @@ LEGACY_RESIDENT_DIT_MODELS: frozenset[str] = frozenset(
 )
 
 
-def _legacy_enum(value: object, choices: tuple[str, ...], label: str) -> str:
-    """Return a validated old enum string, raising ConfigError with its original text."""
-    if not isinstance(value, str):
-        raise ConfigError(f"{label} must be a string, got {type(value).__name__}")
-    if value not in choices:
-        raise ConfigError(f"Unknown {label} {value!r}; choose from: {', '.join(choices)}")
-    return value
-
-
-def _legacy_keys(value: Mapping[object, object], label: str) -> None:
-    """Validate old mapping keys, raising ConfigError with the supplied label."""
-    if any(not isinstance(key, str) for key in value):
-        raise ConfigError(f"{label} keys must be strings")
-
-
 def parse_legacy_offload_config(value: object, *, host: HostPolicy) -> OffloadPolicy | None:
-    """Translate the old structured schema independently, preserving its diagnostics.
-
-    Host pinning uses explicit old pin_memory when supplied. All translated
-    selectors require presence and repeated blocks. Raise ConfigError on invalid
-    old schema/combination values; never import or invoke the legacy Offloader.
-    """
-    if value is None:
+    """Translate the shared compact schema into strict unified role selectors."""
+    try:
+        parsed = parse_diffusion_offload_config(value)
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(str(exc)) from exc
+    if parsed is None:
         return None
-    if not isinstance(value, Mapping):
-        raise ConfigError(f"diffusion_offload_config must be a mapping, got {type(value).__name__}")
-    _legacy_keys(value, "diffusion_offload_config")
-    unknown = sorted(set(value) - {"mode", "components", "layer_options", "pin_memory"})
-    if unknown:
-        raise ConfigError(
-            f"Unknown diffusion_offload_config field(s): {', '.join(unknown)}; "
-            "choose from: mode, components, layer_options, pin_memory"
-        )
-    for required in ("mode", "components"):
-        if required not in value:
-            raise ConfigError(f"diffusion_offload_config requires '{required}'")
-    mode = Mode(_legacy_enum(value["mode"], ("module", "layer"), "diffusion offload mode"))
-    components = value["components"]
-    if isinstance(components, (str, Mapping)) or not isinstance(components, Collection):
-        raise ConfigError("diffusion_offload_config.components must be a non-empty list of component names")
-    if any(not isinstance(item, str) for item in components):
-        raise ConfigError("offload component entries must be strings")
-    if not components:
-        raise ConfigError("offload components must not be empty")
-    unknown = sorted(set(components) - {"dit", "text_encoder"})
-    if unknown:
-        raise ConfigError(
-            f"Unknown diffusion offload component(s): {', '.join(unknown)}; choose from: dit, text_encoder"
-        )
-    options = value.get("layer_options", {})
-    if not isinstance(options, Mapping):
-        raise ConfigError("diffusion_offload_config.layer_options must be a mapping")
-    _legacy_keys(options, "diffusion_offload_config.layer_options")
-    unselected = sorted(set(options) - set(components))
-    if unselected:
-        raise ConfigError(
-            "diffusion_offload_config.layer_options requires selecting the same component(s): " + ", ".join(unselected)
-        )
+    if parsed.pin_memory is not None:
+        host = replace(host, pin_cpu_memory=parsed.pin_memory)
+    mode = Mode(parsed.mode.value)
     selectors = []
-    for component in sorted(set(components)):
-        raw = options.get(component, {})
-        label = f"diffusion_offload_config.layer_options[{component!r}]"
-        if not isinstance(raw, Mapping):
-            raise ConfigError(f"{label} must be a mapping, got {type(raw).__name__}")
-        _legacy_keys(raw, label)
-        unknown = sorted(set(raw) - {"weight_transfer", "resident_layers"})
-        if unknown:
-            raise ConfigError(
-                f"Unknown diffusion offload setting(s) for {component}: {', '.join(unknown)}; "
-                "choose from: weight_transfer, resident_layers"
-            )
+    for role, options in parsed.layer_options.items():
         transfer = (
-            WeightTransfer(_legacy_enum(raw["weight_transfer"], ("allgather", "rank-local"), "offload transfer"))
-            if "weight_transfer" in raw
-            else WeightTransfer.RANK_LOCAL
+            WeightTransfer(options.weight_transfer.value) if options.weight_transfer else WeightTransfer.RANK_LOCAL
         )
-        count = raw.get("resident_layers", 0)
-        if type(count) is not int or count < 0:
-            raise ConfigError(f"resident_layers for {component} must be a non-negative integer")
-        if component != "dit" and count:
-            raise ConfigError("resident_layers currently supports only the 'dit' component")
-        selectors.append(Selector(component, "role", ComponentSetting(mode, transfer, count), "error", "error"))
-    pin = value.get("pin_memory")
-    if pin is not None and type(pin) is not bool:
-        raise ConfigError("diffusion_offload_config.pin_memory must be a bool")
-    if mode is Mode.MODULE and options:
-        raise ConfigError(
-            "diffusion_offload_config.layer_options requires mode='layer'; configured for: "
-            + ", ".join(sorted(options))
-        )
-    if any(
-        s.setting and s.setting.resident_layers and s.setting.weight_transfer is WeightTransfer.ALLGATHER
-        for s in selectors
-    ):
-        raise ConfigError("resident_layers requires dit.weight_transfer='rank-local'")
-    return _policy(
-        selectors,
-        replace(host, pin_cpu_memory=host.pin_cpu_memory if pin is None else pin),
-        kind="legacy",
-        legacy_fields=("diffusion_offload_config",),
-    )
+        setting = ComponentSetting(mode, transfer, options.resident_layers)
+        selectors.append(Selector(role, "role", setting, "error", "error"))
+    return _policy(selectors, host, kind="legacy", legacy_fields=("diffusion_offload_config",))
 
 
 def translate_legacy_flags(
@@ -746,8 +642,7 @@ def _parse_config(config: object) -> OffloadPolicy | None:
     limit = registration_limit(limit_value)
     numerator, denominator = limit.as_integer_ratio()
     host = HostPolicy(_value(config, "pin_cpu_memory", True), numerator * (1 << 30) // denominator)
-    old_document = _value(config, "diffusion_offload_config")
-    structured = parse_legacy_offload_config(old_document, host=host)
+    structured = parse_legacy_offload_config(_value(config, "diffusion_offload_config"), host=host)
     flags = translate_legacy_flags(
         host=host,
         enable_cpu_offload=_value(config, "enable_cpu_offload", False),
@@ -756,7 +651,7 @@ def _parse_config(config: object) -> OffloadPolicy | None:
         dlo_use_allgather=_value(config, "dlo_use_allgather", True),
         dlo_resident_layers=_value(config, "dlo_resident_layers", 0),
     )
-    if old_document is not None:
+    if structured is not None:
         conflicts = []
         if _value(config, "dlo_use_allgather", True) is not True:
             conflicts.append("dlo_use_allgather")
@@ -766,7 +661,7 @@ def _parse_config(config: object) -> OffloadPolicy | None:
             raise ConfigError(
                 "diffusion_offload_config cannot be combined with legacy DLO option(s): " + ", ".join(conflicts)
             )
-        if structured is not None and flags is not None:
+        if flags is not None:
             old_setting = structured.selectors[0].setting
             flag_setting = flags.selectors[0].setting
             assert old_setting is not None and flag_setting is not None
@@ -778,15 +673,13 @@ def _parse_config(config: object) -> OffloadPolicy | None:
                 old_setting.mode is Mode.LAYER and old_distributed != flag_distributed
             ):
                 raise ConfigError("diffusion_offload_config cannot be combined with legacy enable_*_offload flags")
-        if structured is not None:
-            if host.pin_cpu_memory is False and structured.host.pin_cpu_memory is True:
-                raise ConfigError(
-                    "diffusion_offload_config.pin_memory=true conflicts with pin_cpu_memory=false",
-                    fix="remove pin_memory from --diffusion-offload-config and use "
-                    "--pin-cpu-memory or --no-pin-cpu-memory",
-                )
-            host = structured.host
-    legacy = structured if old_document is not None else flags
+        if host.pin_cpu_memory is False and structured.host.pin_cpu_memory is True:
+            raise ConfigError(
+                "diffusion_offload_config.pin_memory=true conflicts with pin_cpu_memory=false",
+                fix="remove pin_memory from --diffusion-offload-config and use --pin-cpu-memory or --no-pin-cpu-memory",
+            )
+        host = structured.host
+    legacy = structured or flags
     preset = _value(config, "diffusion_offload")
     document = _value(config, "diffusion_offload_policy")
     policy = parse_policy_choice(preset, document, host=host)
@@ -915,9 +808,9 @@ def startup_policy(config: object, *, log: bool) -> OffloadPolicy | None:
     resolved = policy.resolve_for_model(model) if policy is not None else None
     if not log:
         return resolved
-    if resolved is not None:
-        from vllm_omni.diffusion.weight_management.observability import log_event
+    from vllm_omni.diffusion.weight_management.observability import log_event
 
+    if resolved is not None:
         log_event(
             logger,
             "policy",
@@ -942,16 +835,12 @@ def startup_policy(config: object, *, log: bool) -> OffloadPolicy | None:
     if count and (
         not _value(config, "enable_distributed_layerwise_offload", False) or model not in LEGACY_RESIDENT_DIT_MODELS
     ):
-        from vllm_omni.diffusion.weight_management.observability import log_event
-
         log_event(logger, "legacy_resident_ignored", level=logging.WARNING, model=model, resident_layers=count)
 
     if resolved is not None and resolved.origin.kind == "legacy" and model in LEGACY_VAE_LIFECYCLE_MODELS:
         suggested = _canonical(
             resolved.selectors + (Selector("vae", "role", ComponentSetting(Mode.MODULE), "error", "error"),)
         )
-        from vllm_omni.diffusion.weight_management.observability import log_event
-
         log_event(
             logger,
             "legacy_vae_hint",
