@@ -234,3 +234,24 @@ def test_real_startup_compiles_after_commit_only_when_enabled(unified, resident_
     finally:
         handle.close()
     assert not compilation._component_residency
+
+
+def test_compile_only_blocks_leave_offload_units_unchanged(unified, resident, monkeypatch):
+    r = resident
+    root = r.model.body
+    root._omni_compile_only_blocks = (root[1],)
+    runtime = commit(r)
+    r.offloader.ctx = compile_context()
+    targets = []
+
+    def compile_fn(fn, **kwargs):
+        targets.append(fn)
+        return fn
+
+    monkeypatch.setattr(compilation.torch, "compile", compile_fn)
+    try:
+        r.offloader.setup_compile(r.model, r.catalog, runtime)
+        assert targets == [root[1].forward]
+        assert not r.catalog.entries["body"].decl.repeated_blocks
+    finally:
+        runtime.close()
