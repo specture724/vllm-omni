@@ -4,10 +4,10 @@
 
 import torch
 
-from vllm_omni.diffusion.weight_management.components import AdapterLocation, ComponentCatalog
-from vllm_omni.diffusion.weight_management.errors import PreflightError
-from vllm_omni.diffusion.weight_management.loader.adapters.diffusers import DiffusersFormat, adapter_file
-from vllm_omni.diffusion.weight_management.loader.adapters.types import (
+from ...components import AdapterLocation, ComponentCatalog
+from ...errors import PreflightError
+from .diffusers import DiffusersFormat, adapter_file
+from .types import (
     AdapterEntry,
     AdapterReader,
     Difference,

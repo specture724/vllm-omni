@@ -11,30 +11,54 @@ import weakref
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
-from functools import partial
 from typing import TYPE_CHECKING
 
 import torch
 
-from vllm_omni.diffusion.weight_management.errors import CommitError, LifecycleError, RuntimeFault
-from vllm_omni.diffusion.weight_management.interfaces import StartupContext
-from vllm_omni.diffusion.weight_management.offload.layout import plan_rings, service_use_bytes
-from vllm_omni.diffusion.weight_management.offload.plan import (
+from vllm_omni.platforms import current_omni_platform
+
+from ..errors import CommitError, LifecycleError, RuntimeFault
+from ..interfaces import StartupContext
+from ..startup import ResourceKind, ResourceLedger, fail_weight_runtime
+from .layout import plan_rings, service_use_bytes
+from .plan import (
     PlacementPlan,
     Transport,
     Trigger,
     Unit,
     unit_layout,
 )
-from vllm_omni.diffusion.weight_management.offload.registration import validate_ranges
-from vllm_omni.diffusion.weight_management.startup import ResourceKind, ResourceLedger, fail_weight_runtime
-from vllm_omni.platforms import current_omni_platform
+from .registration import validate_ranges
 
 if TYPE_CHECKING:
-    from vllm_omni.diffusion.weight_management.components import TensorDecl
-    from vllm_omni.diffusion.weight_management.host.local_storage import MemoryRange
+    from ..components import TensorDecl
+    from ..host.local_storage import MemoryRange
 
 logger = logging.getLogger(__name__)
+
+
+def complete(
+    actions: Iterable[Callable[[], None]],
+    on_error: Callable[[str], None] | None = None,
+    *,
+    log_secondary: logging.Logger | None = None,
+) -> None:
+    """Finish independent cleanup actions, giving interruptions precedence."""
+    failures = []
+    for action in actions:
+        try:
+            action()
+        except BaseException as exc:
+            failures.append(exc)
+            if on_error is not None:
+                on_error(str(exc))
+    if failures:
+        first = next((exc for exc in failures if not isinstance(exc, Exception)), failures[0])
+        if log_secondary is not None:
+            for failure in failures:
+                if failure is not first:
+                    log_secondary.error("module release failed: %s", failure, exc_info=failure)
+        raise first
 
 
 @dataclass
@@ -118,6 +142,7 @@ class ShardSlot:
     buffer: torch.Tensor | None = None
     h2d: torch.Event | None = None
     assembled: torch.Event | None = None
+    used: bool = False
 
 
 @dataclass
@@ -191,6 +216,7 @@ class UnitRecord:
         self.shard_views = ()
         self.assembled_views = ()
         self.buffer = None
+        self.order = None
 
 
 class UnitTransfer:
@@ -201,16 +227,14 @@ class UnitTransfer:
         ctx: StartupContext,
         plan: PlacementPlan,
         *,
-        ledger: ResourceLedger | None = None,
+        ledger: ResourceLedger,
     ) -> None:
         """Create the resource owner; ordered preparation phases acquire allocations."""
         self._ctx = ctx
         self._plan = plan
-        self._owns_ledger = ledger is None
-        self._ledger = ResourceLedger() if ledger is None else ledger
+        self._ledger = ledger
         self._closed = False
-        self._bound = False
-        self._registered_units: frozenset[str] = frozenset()
+        self._registered_units: frozenset[str] | None = None
         self._position = 0
         self._staging: list[_Stage] = []
         self._bindings: dict[str, _Binding] = {}
@@ -225,8 +249,8 @@ class UnitTransfer:
         self.unsafe_assembly = False
         self._last_assembly: torch.Event | None = None
         self._shard_position = 0
-        self._shard_used = [False, False]
         self._ledger.register(self, ResourceKind.INFLIGHT, self.drain)
+        self._ledger.register(self._rings, ResourceKind.DEVICE, self._release_fixed)
         self._ledger.register(self._units, ResourceKind.PLACEHOLDER, self._clear)
 
     def memory_resources(self) -> tuple[int, dict[str, int]]:
@@ -253,50 +277,37 @@ class UnitTransfer:
             return
         with torch.inference_mode(False), torch.enable_grad(), ctx.memory_pools.slots():
             for transport, ring in plan.rings.items():
-                resources = RingResources()
-                self._rings[transport] = resources
-                self._allocate(resources, ring.buffer_bytes)
+                self._rings[transport] = RingResources(buffer=self._allocate(ring.buffer_bytes))
             if sharded:
                 shard_size = max(self._layout(unit)[2] for unit in sharded)
                 for _ in range(2):
-                    slot = ShardSlot()
-                    self.shard_slots.append(slot)
-                    self._allocate(slot, shard_size)
+                    self.shard_slots.append(ShardSlot(buffer=self._allocate(shard_size)))
                 for component in plan.components.values():
                     if component.group_size is not None:
-                        tensor = torch.empty(component.group_size, dtype=torch.int64, device=ctx.device)
-                        self.order_receives[component.name] = tensor
-                        self._ledger.register(
-                            tensor,
-                            ResourceKind.DEVICE,
-                            partial(self.order_receives.pop, component.name, None),
+                        self.order_receives[component.name] = torch.empty(
+                            component.group_size, dtype=torch.int64, device=ctx.device
                         )
 
     def prepare_copies(self, *, staging: bool) -> None:
         """Create streams/events and planned staging after overlays are allocated."""
         self._require_live()
+        platform = current_omni_platform
         for resources in self._rings.values():
-            self._stream(resources, "copy_stream")
-            self._events(resources, "ready", 2)
-            self._events(resources, "done", 2)
+            resources.copy_stream = platform.Stream()
+            resources.ready = (platform.Event(), platform.Event())
+            resources.done = (platform.Event(), platform.Event())
         if self.shard_slots:
-            self._stream(self, "assembly_stream")
+            self.assembly_stream = platform.Stream()
             if Transport.ALLGATHER not in self._rings:
-                resources = RingResources()
-                self._rings[Transport.ALLGATHER] = resources
-                self._stream(resources, "copy_stream")
+                self._rings[Transport.ALLGATHER] = RingResources(copy_stream=platform.Stream())
             for slot in self.shard_slots:
-                self._events(slot, "h2d", 1)
-                self._events(slot, "assembled", 1)
+                slot.h2d = platform.Event()
+                slot.assembled = platform.Event()
         if staging:
             self.ensure_staging()
 
     def prepare_views(self) -> None:
-        """Create normal typed views/placeholders and weights-pool order tensors.
-
-        Call after unsourced buffers move, outside inference/no-grad modes.
-        Fixed slots must already exist. Allocation failures remain ledger-owned.
-        """
+        """Build typed views after moving unsourced buffers, keeping version counters enabled."""
         self._require_live()
         ctx, plan = self._ctx, self._plan
         with torch.inference_mode(False), torch.enable_grad():
@@ -308,21 +319,21 @@ class UnitTransfer:
                 self._units[unit.unit_id] = state
                 self._ledger.register(state, ResourceKind.DEVICE, state.close)
                 self._views(state)
+            if not self.shard_slots:
+                return
             identities: dict[int, str] = {}
-            with ctx.memory_pools.weights() if self.shard_slots else nullcontext():
-                for state in self._units.values():
-                    if state.unit.transport is Transport.ALLGATHER:
-                        identity = int.from_bytes(
-                            hashlib.blake2b(state.unit.unit_id.encode(), digest_size=8).digest(), "little", signed=True
+            with ctx.memory_pools.weights():
+                for key, state in self._units.items():
+                    if state.unit.transport is not Transport.ALLGATHER:
+                        continue
+                    digest = hashlib.blake2b(key.encode(), digest_size=8).digest()
+                    identity = int.from_bytes(digest, "little", signed=True)
+                    if identity in identities:
+                        raise LifecycleError(
+                            f"AllGather Unit identity collision with {identities[identity]}", where=key
                         )
-                        if identity in identities:
-                            raise LifecycleError(
-                                f"AllGather Unit identity collision with {identities[identity]}",
-                                where=state.unit.unit_id,
-                            )
-                        identities[identity] = state.unit.unit_id
-                        state.order = torch.tensor([identity], dtype=torch.int64, device=ctx.device)
-                        self._ledger.register(state.order, ResourceKind.DEVICE, partial(setattr, state, "order", None))
+                    identities[identity] = key
+                    state.order = torch.tensor([identity], dtype=torch.int64, device=ctx.device)
 
     def track_device_tensors(self, tensors: Iterable[torch.Tensor]) -> None:
         """Observe permanent bindings without retaining model graphs or host mappings."""
@@ -379,14 +390,14 @@ class UnitTransfer:
 
     def gather_into(self, unit_id: str, position: int, *, wait_done: bool) -> None:
         """Assemble one Unit from alternating H2D slots on the ordered assembly stream."""
-        state = self._unit(unit_id)
+        state = self.record(unit_id)
         resources = self._rings[Transport.ALLGATHER]
         stream = self.assembly_stream
         assert stream is not None and resources.copy_stream is not None and state.order is not None
         slot_index = self._shard_position
         slot = self.shard_slots[slot_index]
         assert slot.buffer is not None and slot.h2d is not None and slot.assembled is not None
-        if self._shard_used[slot_index]:
+        if slot.used:
             self._wait_assembly(slot.assembled)
         self._shard_position = 1 - slot_index
         self.copy_into(unit_id, slot.buffer, stream=resources.copy_stream)
@@ -395,8 +406,6 @@ class UnitTransfer:
         receive = self.order_receives[state.unit.component]
         try:
             with current_omni_platform.stream(stream):
-                if self._ctx.faults is not None:
-                    self._ctx.faults.hit("offload_runtime_gather", self._ctx.rank)
                 self.collective_count += 1
                 self._last_assembly = None
                 torch.distributed.all_gather_into_tensor(receive, state.order, group=group)
@@ -412,39 +421,28 @@ class UnitTransfer:
                 resources.ready[position].record(stream)
                 slot.assembled.record(stream)
                 self._last_assembly = slot.assembled
-                self._shard_used[slot_index] = True
+                slot.used = True
         except BaseException as exc:
             if self._last_assembly is None and self.collective_count:
                 self.quarantine(str(exc))
             raise
 
-    def _allocate(self, owner: RingResources | ShardSlot, size: int) -> None:
-        """Allocate one fixed uint8 slot and register its single release callback."""
-        if self._ctx.faults is not None:
-            self._ctx.faults.hit("offload_prepare_slots", self._ctx.rank)
-        tensor = torch.empty(size, dtype=torch.uint8, device=self._ctx.device)
-        owner.buffer = tensor
-        self._ledger.register(tensor, ResourceKind.DEVICE, partial(setattr, owner, "buffer", None))
+    def _allocate(self, size: int) -> torch.Tensor:
+        """Allocate a fixed slot owned by the device pool."""
+        return torch.empty(size, dtype=torch.uint8, device=self._ctx.device)
 
-    def _stream(self, owner: RingResources | UnitTransfer, field: str) -> None:
-        """Create one platform stream and keep its lifetime in the resource ledger."""
-        stream = current_omni_platform.Stream()
-        setattr(owner, field, stream)
-        self._ledger.register(stream, ResourceKind.DEVICE, lambda: setattr(owner, field, None))
-
-    def _events(self, owner: RingResources | ShardSlot, field: str, count: int) -> None:
-        """Create an owned event group, releasing partial groups on preparation failure."""
-        events: list[torch.Event] = []
-
-        def close() -> None:
-            """Release even an incompletely constructed event group exactly once."""
-            setattr(owner, field, () if count == 2 else None)
-            events.clear()
-
-        self._ledger.register(events, ResourceKind.DEVICE, close)
-        for _ in range(count):
-            events.append(current_omni_platform.Event())
-        setattr(owner, field, tuple(events) if count == 2 else events[0])
+    def _release_fixed(self) -> None:
+        """Release the fixed pool, including any partially prepared stream or event sets."""
+        for ring in self._rings.values():
+            ring.buffer = ring.copy_stream = None
+            ring.ready = ring.done = ()
+        for slot in self.shard_slots:
+            slot.buffer = slot.h2d = slot.assembled = None
+        self._rings.clear()
+        self.shard_slots.clear()
+        self.order_receives.clear()
+        self.assembly_stream = None
+        self._last_assembly = None
 
     def _layout(
         self, unit: Unit, tensors: Mapping[str, TensorDecl] | None = None
@@ -455,7 +453,7 @@ class UnitTransfer:
         if unit.transport is Transport.RANK_LOCAL:
             layout, size = unit_layout(members, kind=unit.kind)
             return layout, size, 0, ()
-        from vllm_omni.diffusion.weight_management.host.layout import flatten_shard_unit
+        from ..host.layout import flatten_shard_unit
 
         component = self._plan.components[unit.component]
         assert component.group_size is not None
@@ -474,13 +472,7 @@ class UnitTransfer:
         """Build both ring positions without allocating per-Unit device storage."""
         for extent, _ in state.layout:
             if extent.dtype not in self._placeholders:
-                placeholder = torch.empty(0, dtype=extent.dtype, device=self._ctx.device)
-                self._placeholders[extent.dtype] = placeholder
-                self._ledger.register(
-                    placeholder,
-                    ResourceKind.PLACEHOLDER,
-                    partial(self._placeholders.pop, extent.dtype, None),
-                )
+                self._placeholders[extent.dtype] = torch.empty(0, dtype=extent.dtype, device=self._ctx.device)
         state.shard_views = tuple(
             tuple(slot.buffer.narrow(0, group.slot_offset, group.segment_bytes) for group in state.groups)
             for slot in self.shard_slots
@@ -499,11 +491,7 @@ class UnitTransfer:
         state.positions = tuple(state.typed_views(buffer, start) for start in starts)
 
     def rebuild(self, tensors: Mapping[str, TensorDecl]) -> None:
-        """Validate final admission, then rebuild views using the original fixed addresses.
-
-        Raises CommitError before replacing records when rings, shards or service
-        use exceed preparation's admission.
-        """
+        """Check final demand before rebuilding views at the admitted addresses."""
         layouts = {key: self._layout(state.unit, tensors) for key, state in self._units.items()}
         units = {
             key: replace(
@@ -518,9 +506,8 @@ class UnitTransfer:
         for transport, ring in rings.items():
             if ring.buffer_bytes > self._plan.rings[transport].buffer_bytes:
                 raise CommitError("final ring demand exceeds admission", where=transport.value)
-        if max((value[2] for value in layouts.values()), default=0) > (
-            self.shard_slots[0].buffer.numel() if self.shard_slots and self.shard_slots[0].buffer is not None else 0
-        ):
+        slot = self.shard_slots[0].buffer if self.shard_slots else None
+        if max((value[2] for value in layouts.values()), default=0) > (0 if slot is None else slot.numel()):
             raise CommitError("final shard-slot demand exceeds admission")
         if service_use_bytes(units, self._plan.components) > self._plan.device_demand.service_use_bytes:
             raise CommitError("final use demand exceeds admission")
@@ -535,22 +522,8 @@ class UnitTransfer:
         self._require_live()
         return self._rings[transport]
 
-    @property
-    def registered_units(self) -> frozenset[str]:
-        """Return final whole-Unit direct-copy decisions while resources are live."""
-        self._require_live()
-        return self._registered_units
-
-    def record(self, unit_id: str) -> UnitRecord:
-        """Return a committed final Unit record for the later runtime scheduler."""
-        return self._unit(unit_id)
-
     def shard_sources(self, ranges: Mapping[str, Sequence[MemoryRange]]) -> dict[str, tuple[torch.Tensor, ...]]:
-        """Validate owned segment counts/bounds before creating zero-copy uint8 views.
-
-        No full tensor or out-of-range shard payload is read. Raises CommitError
-        for an invalid flattened segment or mapping supplied by HostStorage.
-        """
+        """Validate flattened segment bounds before constructing zero-copy byte views."""
         sources = {}
         for key, spans in ranges.items():
             state = self._units[key]
@@ -599,38 +572,27 @@ class UnitTransfer:
     ) -> None:
         """Capture sealed final host views before publishing execution-device placeholders."""
         self._require_live()
-        if self._bound:
+        if self._registered_units is not None:
             raise LifecycleError("Unit transfer bindings already committed")
+        for state in self._units.values():
+            for name in state.unit.tensors:
+                decl = self._plan._tensors[name]
+                targets = tuple({id(t): t for alias in (name, *decl.aliases) for t in live(alias)}.values())
+                binding = _Binding(targets, self._placeholders[targets[0].dtype])
+                self._bindings[name] = binding
+            if state.unit.transport is Transport.RANK_LOCAL:
+                state.sources = tuple(self._bindings[t.name].targets[0].detach() for t, _ in state.layout)
+            elif shard_sources is not None:
+                state.sources = shard_sources[state.unit.unit_id]
+            state.prepare_spans()
+        for binding in self._bindings.values():
+            binding.empty()
         self._registered_units = registered_units
-        try:
-            for state in self._units.values():
-                self._ledger.register((state, "sources"), ResourceKind.PLACEHOLDER, state.release_sources)
-                for name in state.unit.tensors:
-                    decl = self._plan._tensors[name]
-                    targets = tuple({id(t): t for alias in (name, *decl.aliases) for t in live(alias)}.values())
-                    binding = _Binding(targets, self._placeholders[targets[0].dtype])
-                    self._bindings[name] = binding
-                    self._ledger.register(binding, ResourceKind.PLACEHOLDER, binding.close)
-                if state.unit.transport is Transport.RANK_LOCAL:
-                    state.sources = tuple(self._bindings[t.name].targets[0].detach() for t, _ in state.layout)
-                elif shard_sources is not None:
-                    state.sources = shard_sources[state.unit.unit_id]
-                state.prepare_spans()
-            for binding in self._bindings.values():
-                binding.empty()
-            self._bound = True
-        except BaseException:
-            try:
-                if self._owns_ledger:
-                    self.close()
-            except Exception:
-                logger.exception("Unit transfer binding cleanup failed")
-            raise
 
-    def _unit(self, unit_id: str) -> UnitRecord:
+    def record(self, unit_id: str) -> UnitRecord:
         """Resolve one committed Unit, preserving useful lifecycle diagnostics."""
         self._require_live()
-        if not self._bound:
+        if self._registered_units is None:
             raise LifecycleError("Unit transfer has no committed host bindings")
         try:
             return self._units[unit_id]
@@ -639,39 +601,22 @@ class UnitTransfer:
 
     def resident(self, unit_id: str) -> bool:
         """Report whether a committed Unit currently owns a device allocation."""
-        return self._unit(unit_id).buffer is not None
+        return self.record(unit_id).buffer is not None
 
     def activate(self, unit_id: str, views: Mapping[str, torch.Tensor]) -> None:
-        """Bind canonical prepared views to every committed alias without allocating.
-
-        The scheduler supplies the Unit's normal typed views after readiness.
-        Unknown/uncommitted Units raise LifecycleError; absent views raise KeyError.
-        """
-        for name in self._unit(unit_id).unit.tensors:
+        """Bind ready typed views to every committed alias."""
+        for name in self.record(unit_id).unit.tensors:
             for tensor in self._bindings[name].targets:
                 tensor.data = views[name]
 
     def detach(self, unit_id: str) -> None:
         """Reset committed aliases to placeholders without releasing fixed backing."""
-        for name in self._unit(unit_id).unit.tensors:
+        for name in self.record(unit_id).unit.tensors:
             self._bindings[name].empty()
-
-    def _complete(self, actions: Iterable[Callable[[], None]], *, quarantine: bool = False) -> None:
-        """Attempt every completion, prioritizing interrupts over ordinary failures."""
-        failures = []
-        for action in actions:
-            try:
-                action()
-            except BaseException as exc:
-                failures.append(exc)
-                if quarantine and self.collective_count:
-                    self.quarantine(str(exc))
-        if failures:
-            raise next((exc for exc in failures if not isinstance(exc, Exception)), failures[0])
 
     def _wait(self) -> None:
         """Attempt every staging completion before propagating the first failure."""
-        self._complete(stage.wait for stage in self._staging)
+        complete(stage.wait for stage in self._staging)
 
     def _drain_device(self) -> None:
         """Avoid waiting on a potentially stuck collective after any copy failure."""
@@ -687,7 +632,7 @@ class UnitTransfer:
         if self._closed:
             return
         copies = [ring.copy_stream.synchronize for ring in self._rings.values() if ring.copy_stream is not None]
-        self._complete([self._wait, *copies, self._drain_device], quarantine=True)
+        complete([self._wait, *copies, self._drain_device], self.quarantine if self.collective_count else None)
 
     def _release(self, state: UnitRecord) -> None:
         """Restore every alias to placeholders before releasing a Unit allocation."""
@@ -697,15 +642,8 @@ class UnitTransfer:
             state.close()
 
     def copy_into(self, unit_id: str, destination: torch.Tensor, *, stream: torch.Stream | None = None) -> None:
-        """Enqueue final host bytes into a Unit buffer or AllGather shard slot.
-
-        Destination is a contiguous uint8 buffer on the execution device. Its
-        offsets come from the final record. The optional platform stream selects
-        where copies are enqueued. This does not bind tensors, schedule Units or
-        record readiness; the caller owns completion policy. Invalid destinations
-        raise RuntimeFault; native copy failures propagate after dropping views.
-        """
-        state = self._unit(unit_id)
+        """Enqueue final byte spans. The caller owns readiness and binding."""
+        state = self.record(unit_id)
         if (
             destination.dtype != torch.uint8
             or destination.device != self._ctx.device
@@ -716,12 +654,12 @@ class UnitTransfer:
             raise RuntimeFault("invalid Unit copy destination", component=state.unit.component, where=unit_id)
         raw = chunk = None
         pinned = self._plan.pin_cpu_memory
+        assert self._registered_units is not None
+        direct = unit_id in self._registered_units
         try:
-            if self._ctx.faults is not None:
-                self._ctx.faults.hit("offload_runtime_load", self._ctx.rank)
             with current_omni_platform.stream(stream) if stream is not None else nullcontext():
                 for raw, offset in state.spans:
-                    if unit_id in self._registered_units:
+                    if direct:
                         destination.narrow(0, offset, raw.numel()).copy_(raw, non_blocking=True)
                         continue
                     for start in range(0, raw.numel(), self._plan.host_request().staging_bytes // 2):
@@ -743,7 +681,7 @@ class UnitTransfer:
 
     def load(self, unit_id: str) -> None:
         """Copy retained host spans directly or through bounded chunks on the compute stream."""
-        state = self._unit(unit_id)
+        state = self.record(unit_id)
         if state.unit.trigger is Trigger.RING or state.unit.transport is Transport.ALLGATHER:
             raise RuntimeFault(
                 "use loading requires a rank-local use Unit", component=state.unit.component, where=unit_id
@@ -774,7 +712,7 @@ class UnitTransfer:
 
     def release(self, unit_id: str) -> None:
         """Drop device storage after its compute completes, with no host writeback."""
-        state = self._unit(unit_id)
+        state = self.record(unit_id)
         if state.buffer is not None:
             if self._ctx.device.type != "cpu" and not self.unsafe_assembly:
                 current_omni_platform.synchronize()
@@ -783,18 +721,13 @@ class UnitTransfer:
     def _clear(self) -> None:
         """Drop record containers after placeholder/source callbacks and before storage."""
         self._closed = True
-        self._bindings.clear()
-        self._units.clear()
-        self._rings.clear()
-        self.shard_slots.clear()
-        self.order_receives.clear()
-        self.assembly_stream = None
-        self._last_assembly = None
-        self._device_tensors.clear()
-        self._staging.clear()
-        self._placeholders.clear()
-
-    def close(self) -> None:
-        """Drain and release all local allocations once, even after partial binding."""
-        if not self._closed:
-            self._ledger.close()
+        try:
+            complete(binding.close for binding in reversed(self._bindings.values()))
+        finally:
+            self._bindings.clear()
+            for state in self._units.values():
+                state.release_sources()
+            self._units.clear()
+            self._device_tensors.clear()
+            self._staging.clear()
+            self._placeholders.clear()

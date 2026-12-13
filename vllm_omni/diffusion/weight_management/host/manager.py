@@ -44,8 +44,7 @@ class HostWeightManagerImpl:
         self._expected_digest = ""
         self._groups: tuple[tuple[str, ...], ...] = ()
         self._group_digest = ""
-        self._admitted = False
-        self._allocated = False
+        self._admission = "pending"
 
     def local_record(self) -> LocalRecord:
         """Sample fresh values on every call, including the memfd capability probe."""
@@ -65,7 +64,7 @@ class HostWeightManagerImpl:
         if self._layout is not None:
             raise LifecycleError("host layout already computed")
         layout = build_layout(plan.host_request(), expected_manifest)
-        names = frozenset(tensor.name for file in layout.local_files for tensor in file.tensors)
+        names = frozenset(layout.local_tensors)
         groups = contribution_groups(names, expected_manifest)
         self._expected_digest = expected_manifest.digest(names)
         self._group_digest = expected_manifest.write_groups_digest()
@@ -98,9 +97,23 @@ class HostWeightManagerImpl:
         if share_plan is not self._share_plan or self._topology is None:
             raise LifecycleError("host election requires its confirmed sharing plan")
         topology = self._topology
-        local = self.local_record()
-        shared = share_plan.set_for(self._ctx.rank)
-        if shared is not None:
+        rank = self._ctx.rank
+        shared = share_plan.set_for(rank)
+        record = ElectionRecord(
+            rank,
+            "private" if shared is None and layout.local_files else "none",
+            shared.share_fingerprint if shared else None,
+            None,
+            None,
+            None,
+            None,
+            self.local_record().available_bytes,
+            layout.demand(),
+            share_plan.private_reasons[rank] if shared is None else None,
+        )
+        if shared is None:
+            self._election = Election(record, cohort_plans=share_plan.cohorts)
+        else:
             cohort = next(
                 (item for item in share_plan.cohorts if shared.share_fingerprint in item.share_fingerprints), None
             )
@@ -112,95 +125,62 @@ class HostWeightManagerImpl:
                     shared,
                     deployment_id=share_plan.deployment_id,
                     expected_digest=self._expected_digest,
-                    rank=self._ctx.rank,
+                    rank=rank,
                     stage_id=topology.stage_id,
-                    demand=layout.demand(),
-                    available_bytes=local.available_bytes,
+                    demand=record.demand,
+                    available_bytes=record.available_bytes,
                     file_count=len(layout.local_files),
-                    member_pids={record.rank: record.pid for record in topology.records},
+                    member_pids={r.rank: r.pid for r in topology.records},
                     component_digest="" if claim is None else claim.component_digest,
                     owner_startup_id="" if claim is None else claim.owner_startup_id,
                     owner=None if claim is None else claim.owner_startup_id == share_plan.startup_id,
                     cohort_plans=share_plan.cohorts,
-                    faults=self._ctx.faults,
                 )
 
             if cohort is None:
                 self._election = finish({})
             else:
-                resources = ElectionResources()
-                claims: tuple[CohortClaim, ...] = ()
-                if self._ctx.rank == cohort.anchor_rank:
-                    resources.anchor = elect_anchor(cohort, share_plan.deployment_id, share_plan.startup_id)
-                    claims = (resources.anchor.claim,)
-                record = ElectionRecord(
-                    self._ctx.rank,
-                    "none",
-                    shared.share_fingerprint,
-                    None,
-                    None,
-                    None,
-                    None,
-                    local.available_bytes,
-                    layout.demand(),
-                    None,
+                anchor = (
+                    elect_anchor(cohort, share_plan.deployment_id, share_plan.startup_id)
+                    if rank == cohort.anchor_rank
+                    else None
                 )
                 self._election = Election(
                     record,
                     shared,
-                    resources,
+                    ElectionResources(anchor=anchor),
                     cohort_plans=share_plan.cohorts,
-                    claims=claims,
+                    claims=(anchor.claim,) if anchor else (),
                     finish=finish,
                 )
-            return self._election
-        has_local = bool(layout.local_files)
-        record = ElectionRecord(
-            self._ctx.rank,
-            "private" if has_local else "none",
-            None,
-            None,
-            None,
-            None,
-            None,
-            local.available_bytes,
-            layout.demand(),
-            share_plan.private_reasons[self._ctx.rank],
-        )
-        self._election = Election(record, cohort_plans=share_plan.cohorts)
         return self._election
 
     def allocate(self, layout: HostLayout, share_plan: SharePlan, elections: Elections) -> HostStorage:
         """Allocate once and take election resources only after allocation succeeds."""
         if layout is not self._require_layout() or elections.local is not self._election:
             raise LifecycleError("host allocation does not match confirmed layout and election")
-        if not self._admitted or self._allocated:
+        if self._admission != "admitted":
             raise LifecycleError("host allocation requires unused successful admission")
         if share_plan is not self._share_plan or self._topology is None:
             raise LifecycleError("host allocation requires its confirmed sharing plan")
         role = resolve_roles(share_plan, elections.records)[self._ctx.rank]
         shared = share_plan.set_for(self._ctx.rank)
-        owners: dict[str, int] = {}
         assert self._fingerprints is not None
-        if any(group.collective == "tp" for fingerprint in self._fingerprints for group in fingerprint.write_groups):
+        selected = {}
+        if any(g.collective == "tp" for fp in self._fingerprints for g in fp.write_groups):
             selected = assign_collective_groups(self._topology, share_plan, elections.records, self._fingerprints)
-            local_names = frozenset(name for group in self._groups for name in group)
+        owners: dict[str, int] = {}
+        if shared is not None and role in ("coordinator", "producer"):
+            sizes = {name: t.nbytes for name, t in layout.local_tensors.items()}
             for group in self._fingerprints[self._ctx.rank].write_groups:
-                if (
-                    role in ("coordinator", "producer")
-                    and group.collective == "tp"
-                    and set(group.tensors) <= local_names
-                ):
-                    assert shared is not None
+                if group.collective == "tp" and set(group.tensors) <= sizes.keys():
                     (owner,) = set(shared.members).intersection(selected[group.key])
                     owners.update((name, owner) for name in group.tensors)
-        if shared is not None and role in ("coordinator", "producer"):
-            sizes = {t.name: t.nbytes for file in layout.local_files for t in file.tensors}
             owners = assign_groups(self._groups, shared.members, sizes, owners)
         if role in ("none", "private") and not layout.sharded:
             private = PrivateHostStorage(layout)
             elections.local.take_resources().close()
-            self._allocated = True
+            self._admission = "allocated"
             return private
         storage = CompositeHostStorage(
             self._ctx,
@@ -214,17 +194,17 @@ class HostWeightManagerImpl:
             self._sysapi,
         )
         storage.adopt_resources(elections.local.take_resources())
-        self._allocated = True
+        self._admission = "allocated"
         return storage
 
     def admit(self, topology: Topology, share_plan: SharePlan, elections: Elections, layout: HostLayout) -> None:
         """Admit role-resolved demand using only collected capacity observations."""
         if layout is not self._require_layout() or elections.local is not self._election:
             raise LifecycleError("host admission does not match confirmed layout and election")
-        if self._admitted:
+        if self._admission != "pending":
             raise LifecycleError("host capacity already admitted")
         admit(topology, share_plan, elections.records)
-        self._admitted = True
+        self._admission = "admitted"
 
 
 def create_host_weight_manager(ctx: StartupContext) -> HostWeightManagerImpl:

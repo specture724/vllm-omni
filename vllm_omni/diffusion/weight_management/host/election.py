@@ -15,7 +15,7 @@ import time
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Literal, cast
+from typing import Literal, cast
 
 from ..errors import FinalizeError, LifecycleError
 from . import forksafe
@@ -37,9 +37,6 @@ from .protocol import (
 from .share import SharePlan as SharePlan
 from .share import ShareSet, data_endpoint
 from .sysapi import F_GET_SEALS, REQUIRED_SEALS
-
-if TYPE_CHECKING:
-    from ..startup import FaultPlan
 
 logger = logging.getLogger(__name__)
 
@@ -72,6 +69,15 @@ class ElectionResources:
     connection: socket.socket | None = None
     handoff: HandoffReceiver | None = None
     anchor: CohortAnchor | None = None
+
+    def receive_files(self, count: int, *, grant: tuple[int, str] | None = None) -> HandoffReceiver:
+        """Own partial batches through failure and reuse any early sealed handoff."""
+        assert self.connection is not None
+        if self.handoff is None:
+            self.handoff = HandoffReceiver(count, grant=grant)
+        while not self.handoff.complete:
+            self.handoff.receive(self.connection)
+        return self.handoff
 
     def close(self) -> None:
         """Release all locally held resources without a collective."""
@@ -111,7 +117,6 @@ class Election:
         self.outcome = record.outcome
         self.share_set = share_set
         self._resources: ElectionResources | None = resources if resources is not None else ElectionResources()
-        self._closed = False
 
     def cohort_record(self) -> tuple[CohortClaim, ...]:
         """Return only this rank's kernel-authenticated component anchor claims."""
@@ -119,7 +124,7 @@ class Election:
 
     def complete(self, records: Sequence[tuple[CohortClaim, ...]]) -> None:
         """Fix perSet ownership after propagating all component claims replica-wide."""
-        if self._pid != os.getpid() or self._closed or self._resources is None:
+        if self._pid != os.getpid() or self._resources is None:
             raise LifecycleError("cannot complete a closed or transferred election")
         claims = confirmed_claims(self._cohort_plans, records)
         if self._finish is not None:
@@ -141,7 +146,7 @@ class Election:
 
     def take_resources(self) -> ElectionResources:
         """Move resource ownership after successful allocation, exactly once."""
-        if self._pid != os.getpid() or self._closed or self._resources is None or self._finish is not None:
+        if self._pid != os.getpid() or self._resources is None or self._finish is not None:
             raise LifecycleError("election resources already closed or transferred, or awaiting cohort completion")
         resources = self._resources
         self._resources = None
@@ -149,11 +154,9 @@ class Election:
 
     def close(self) -> None:
         """Abort preallocation ownership locally; transferred ownership is untouched."""
-        if not self._closed:
-            self._closed = True
-            if self._resources is not None:
-                self._resources.close()
-                self._resources = None
+        if self._resources is not None:
+            self._resources.close()
+            self._resources = None
 
 
 @dataclass
@@ -186,12 +189,10 @@ class WriterListener:
         total_bytes: int,
         file_count: int,
         member_pids: Mapping[int, int],
-        faults: FaultPlan | None = None,
         component_digest: str = "",
         owner_startup_id: str = "",
     ) -> None:
         """Take the bound socket and start the daemon that owns its socket I/O."""
-        self._faults = faults
         self._socket = bound_socket
         self._set = share_set
         self._deployment_id = deployment_id
@@ -336,8 +337,6 @@ class WriterListener:
 
     def _accept(self) -> None:
         """Accept and verify one kernel peer without waiting for HELLO."""
-        if self._faults is not None:
-            self._faults.hit("hwm_writer_listen", self._rank)
         connection = forksafe.accept_socket(self._socket)
         try:
             connection.setblocking(False)
@@ -474,8 +473,6 @@ class WriterListener:
                             if events & selectors.EVENT_READ:
                                 self._hello(client)
                             if events & selectors.EVENT_WRITE and client.outgoing:
-                                if self._faults is not None and client.outgoing[0].message["type"] == "HANDOFF":
-                                    self._faults.hit("hwm_handoff_send", self._rank)
                                 send_packet(client.socket, client.outgoing[0])
                                 client.outgoing.popleft()
                                 if client.close_after_send and not client.outgoing:
@@ -539,7 +536,7 @@ class WriterListener:
         self._held_fds = ()
 
 
-def _connect_remote(
+def connect_peer(
     share_set: ShareSet,
     *,
     deployment_id: str,
@@ -551,14 +548,18 @@ def _connect_remote(
     component_digest: str = "",
     owner_startup_id: str = "",
     timeout: float = 30.0,
+    writer: ElectionRecord | None = None,
+    access: str = "waiter",
+    resources: ElectionResources | None = None,
 ) -> tuple[ElectionResources, Mapping[str, object]]:
     """Connect to an occupied name and authenticate STATUS before adopting it."""
-    connection = forksafe.create_socket()
-    resources = ElectionResources(connection=connection)
+    if resources is None:
+        resources = ElectionResources()
+    connection = resources.connection = forksafe.create_socket()
     try:
         connection.settimeout(timeout)
-        connection.connect(share_set.socket_name)
-        pid, _, _ = peer_credentials(connection)
+        connection.connect(share_set.socket_name if writer is None else data_endpoint(share_set, owner_startup_id))
+        pid, _, _ = peer_credentials(connection, expected_pid=None if writer is None else writer.writer_pid)
         send_packet(
             connection,
             make_packet(
@@ -569,7 +570,7 @@ def _connect_remote(
                 pid=os.getpid(),
                 stage_id=stage_id,
                 rank=rank,
-                access="waiter",
+                access=access,
                 component_digest=component_digest,
                 owner_startup_id=owner_startup_id,
             ),
@@ -581,18 +582,19 @@ def _connect_remote(
             or message["writer_pid"] != pid
             or message["component_digest"] != component_digest
             or message["owner_startup_id"] != owner_startup_id
+            or (writer is not None and message["writer_stage_id"] != writer.writer_stage_id)
+            or (access == "producer" and (message["writer_rank"] != share_set.representative or message["sealed"]))
             or message["file_count"] != file_count
             or message["total_bytes"] != demand.local_bytes
             or cast(int, message["bytes_remaining"]) > demand.local_bytes
             or (message["sealed"] and message["bytes_remaining"] != 0)
         ):
             close_fds(packet.fds)
-            raise ProtocolError("writer STATUS mismatch")
-        if message["sealed"]:
-            resources.handoff = HandoffReceiver(file_count)
-            while not resources.handoff.complete:
-                resources.handoff.receive(connection)
-        connection.settimeout(None)
+            raise ProtocolError("writer STATUS mismatch" if writer is None else "fixed writer STATUS mismatch")
+        if writer is None:
+            if message["sealed"]:
+                resources.receive_files(file_count)
+            connection.settimeout(None)
         return resources, message
     except BaseException:
         resources.close()
@@ -610,7 +612,6 @@ def elect_shared(
     available_bytes: int | None,
     file_count: int,
     member_pids: Mapping[int, int],
-    faults: FaultPlan | None = None,
     component_digest: str = "",
     owner_startup_id: str = "",
     owner: bool | None = None,
@@ -637,7 +638,7 @@ def elect_shared(
         return Election(record, share_set, cohort_plans=cohort_plans)
 
     def connect(timeout: float = 30.0) -> Election:
-        resources, status = _connect_remote(
+        resources, status = connect_peer(
             share_set,
             deployment_id=deployment_id,
             expected_digest=expected_digest,
@@ -680,8 +681,6 @@ def elect_shared(
                 raise
             return Election(replace(record, outcome="private", reason=str(error)), share_set, cohort_plans=cohort_plans)
         try:
-            if faults is not None:
-                faults.hit("hwm_elect_bind", rank)
             bound.bind(share_set.socket_name)
         except OSError as error:
             forksafe.close_resource(bound)
@@ -707,7 +706,6 @@ def elect_shared(
                     total_bytes=demand.local_bytes,
                     file_count=file_count,
                     member_pids=member_pids,
-                    faults=faults,
                     component_digest=component_digest,
                     owner_startup_id=owner_startup_id,
                 )

@@ -10,8 +10,8 @@ from operator import attrgetter
 import torch
 from torch import nn
 
-from vllm_omni.diffusion.weight_management.components import ComponentCatalog
-from vllm_omni.diffusion.weight_management.errors import RuntimeFault
+from ..components import ComponentCatalog
+from ..errors import RuntimeFault
 
 
 def owned_modules(model: nn.Module, catalog: ComponentCatalog) -> tuple[tuple[str, str, nn.Module], ...]:

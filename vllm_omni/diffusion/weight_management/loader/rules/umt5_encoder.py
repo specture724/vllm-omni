@@ -4,7 +4,7 @@
 
 import torch
 
-from vllm_omni.diffusion.weight_management.loader.rules.types import KeepFp32, RuleTable
+from .types import KeepFp32, RuleTable
 
 TABLE = RuleTable(
     cls="transformers.UMT5EncoderModel",

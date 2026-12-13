@@ -12,9 +12,9 @@ from typing import Literal, NoReturn
 
 import torch
 
-from vllm_omni.diffusion.weight_management.components import ComponentCatalog
-from vllm_omni.diffusion.weight_management.errors import FinalizeError, PreflightError
-from vllm_omni.diffusion.weight_management.interfaces import storage_span, valid_layout
+from ..components import ComponentCatalog
+from ..errors import FinalizeError, PreflightError
+from ..interfaces import storage_span, valid_layout
 
 
 @dataclass(frozen=True)
@@ -46,6 +46,28 @@ class WriteGroup:
     key: str
     tensors: tuple[str, ...]
     collective: Literal["tp"] | None = None
+
+
+def _digest(
+    version: int,
+    entries: tuple[ManifestEntry | FinalEntry, ...],
+    names: Iterable[str] | None,
+    *,
+    final: bool,
+) -> str:
+    selected = None if names is None else frozenset(names)
+    if selected is not None and selected - {entry.name for entry in entries}:
+        if final:
+            raise FinalizeError("final manifest digest requested unknown tensor names")
+        raise PreflightError("manifest digest requested unknown tensor names")
+    layouts = []
+    for entry in sorted(entries, key=lambda entry: entry.name):
+        if selected is None or entry.name in selected:
+            layout = asdict(entry)
+            layout.pop("written", None)
+            layout["dtype"] = str(entry.dtype)
+            layouts.append(layout)
+    return metadata_digest({"version": version, "entries": layouts})
 
 
 @dataclass(frozen=True)
@@ -95,15 +117,7 @@ class ExpectedManifest:
 
     def digest(self, names: Iterable[str] | None = None) -> str:
         """Digest all entries or an exact set of canonical names in stable order."""
-        selected = None if names is None else frozenset(names)
-        if selected is not None and selected - {entry.name for entry in self.entries}:
-            raise PreflightError("manifest digest requested unknown tensor names")
-        entries = [
-            {**asdict(entry), "dtype": str(entry.dtype)}
-            for entry in sorted(self.entries, key=lambda entry: entry.name)
-            if selected is None or entry.name in selected
-        ]
-        return metadata_digest({"version": self.version, "entries": entries})
+        return _digest(self.version, self.entries, names, final=False)
 
 
 @dataclass(frozen=True)
@@ -132,17 +146,7 @@ class FinalManifest:
 
     def digest(self, names: Iterable[str] | None = None) -> str:
         """Digest selected final layouts, excluding write provenance and live objects."""
-        selected = None if names is None else frozenset(names)
-        if selected is not None and selected - {entry.name for entry in self.entries}:
-            raise FinalizeError("final manifest digest requested unknown tensor names")
-        entries = []
-        for entry in sorted(self.entries, key=lambda entry: entry.name):
-            if selected is None or entry.name in selected:
-                value = asdict(entry)
-                value.pop("written")
-                value["dtype"] = str(entry.dtype)
-                entries.append(value)
-        return metadata_digest({"version": self.version, "entries": entries})
+        return _digest(self.version, self.entries, names, final=True)
 
     def live(self, name: str) -> tuple[torch.Tensor, ...]:
         """Return the actual bound canonical and alias objects for a tensor name."""

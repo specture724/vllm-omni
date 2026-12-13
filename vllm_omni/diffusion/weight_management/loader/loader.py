@@ -16,39 +16,43 @@ import torch
 from torch import nn
 
 from vllm_omni.diffusion.model_loader.construct import BufferSource, WeightDeclaration, WeightSource
-from vllm_omni.diffusion.weight_management.components import (
-    _DECLARATIONS,
+
+from ..components import (
     ComponentCatalog,
     OverlaySlotDecl,
     TransientNeed,
+    pipeline_of,
 )
-from vllm_omni.diffusion.weight_management.errors import (
+from ..errors import (
     ConstructionError,
     LifecycleError,
     PreflightError,
     StackUnavailableError,
     WeightStackError,
 )
-from vllm_omni.diffusion.weight_management.interfaces import HostStorage, LoadTransaction, StartupContext
-from vllm_omni.diffusion.weight_management.loader.adapters import prepare_adapters
-from vllm_omni.diffusion.weight_management.loader.adapters.types import PreparedAdapters
-from vllm_omni.diffusion.weight_management.loader.catalog import (
+from ..interfaces import HostStorage, LoadTransaction, StartupContext
+from .adapters import prepare_adapters
+from .adapters.types import PreparedAdapters
+from .catalog import (
     ComponentFacts,
-    _infer,
+    _canonical,
+    _declarations,
+    _index_modules,
+    _join,
     _resolve,
     build_catalog,
 )
-from vllm_omni.diffusion.weight_management.loader.context import StructureContext, swap_meta_parameter
-from vllm_omni.diffusion.weight_management.loader.finalize import FinalizationPlan
-from vllm_omni.diffusion.weight_management.loader.hsdp import HSDPPlan
-from vllm_omni.diffusion.weight_management.loader.manifest import FinalManifest, expected_manifest
-from vllm_omni.diffusion.weight_management.loader.overlay import OverlayPlan
-from vllm_omni.diffusion.weight_management.loader.quant import QuantizationPlan
-from vllm_omni.diffusion.weight_management.loader.reader import NativeReader, Preflight
-from vllm_omni.diffusion.weight_management.loader.writer import NativeWriter
+from .context import StructureContext, swap_meta_parameter
+from .finalize import FinalizationPlan
+from .hsdp import HSDPPlan
+from .manifest import FinalManifest, expected_manifest, metadata_digest
+from .overlay import OverlayPlan
+from .quant import QuantizationPlan
+from .reader import NativeReader, Preflight
+from .writer import NativeWriter
 
 if TYPE_CHECKING:
-    from vllm_omni.diffusion.weight_management.offload import PlacementPlan
+    from ..offload import PlacementPlan
 
 
 @dataclass(frozen=True)
@@ -69,31 +73,15 @@ class StructureFacts:
 
 
 def _modules(pipeline: nn.Module) -> dict[str, nn.Module]:
-    """Resolve the same first-root ordering as catalog, including ordinary objects."""
-    declarations = _DECLARATIONS.get(pipeline)
-    if declarations is None:
-        declarations = _infer(pipeline)
-    result: dict[str, nn.Module] = {}
-    for declaration in declarations:
-        paths = (declaration.path,) if isinstance(declaration.path, str) else declaration.path
-        for path in paths:
-            module = _resolve(pipeline, path)
-            if isinstance(module, nn.Module):
-                for child_path, child in module.named_modules(prefix=path, remove_duplicate=False):
-                    result.setdefault(child_path, child)
-    for path, module in pipeline.named_modules(remove_duplicate=False):
-        result.setdefault(path, module)
-    return result
+    return _index_modules(pipeline, _declarations(pipeline))[0]
 
 
 def _sources(
     modules: Mapping[str, nn.Module], declarations: Mapping[int, WeightDeclaration]
 ) -> tuple[dict[str, str], frozenset[int]]:
     """Assign declared streams by identity and carve nested registered module roots."""
-    canonical: dict[int, str] = {}
-    for path, module in modules.items():
-        canonical.setdefault(id(module), path)
-    missing = set(declarations) - set(canonical)
+    canonical = _canonical(modules)
+    missing = declarations.keys() - canonical.keys()
     if missing:
         raise ConstructionError("declared weight module is absent from pipeline and declared component roots")
     descendants = {
@@ -134,7 +122,7 @@ def _sources(
         for name, tensor in (*module._parameters.items(), *module._buffers.items()):
             if tensor is None:
                 continue
-            key = f"{path}.{name}" if path else name
+            key = _join(path, name)
             if id(tensor) in data:
                 sources[key] = data[id(tensor)]
             elif weight_owner is not None and (
@@ -147,7 +135,7 @@ def _sources(
 def _postcheck(modules: Mapping[str, nn.Module], data_ids: frozenset[int], facts: StructureFacts) -> None:
     """Apply final meta dtypes and reject real parameters or derived meta state."""
     tensors = {
-        f"{path}.{name}" if path else name: parameter
+        _join(path, name): parameter
         for path, module in modules.items()
         for name, parameter in module._parameters.items()
         if parameter is not None
@@ -224,7 +212,7 @@ class UnifiedLoader:
     def _construct(self) -> nn.Module:
         """Invoke registered, custom or Diffusers structure constructors without placement."""
         if self.ctx.load_format == "diffusers":
-            from vllm_omni.diffusion.weight_management.loader.diffusers import build_diffusers_pipeline
+            from .diffusers import build_diffusers_pipeline
 
             return build_diffusers_pipeline(self.ctx)
         if self.ctx.load_format == "default":
@@ -250,7 +238,7 @@ class UnifiedLoader:
         """Request later rule/quant/overlay producers only when the model needs them."""
         assert self.context is not None
         if any(value.rules is not None for value in self.context.declarations.values()):
-            from vllm_omni.diffusion.weight_management.loader.rules.execution import construction_facts
+            from .rules.execution import construction_facts
 
             return construction_facts(model, self.ctx, tuple(self.context.declarations.values()))
         return StructureFacts()
@@ -321,10 +309,8 @@ class UnifiedLoader:
                 self._registry_settings_pending = False
                 context.check_violations()
             self._adapters = prepare_adapters(self.ctx, model, catalog)
-            catalog.write_transient = TransientNeed(
-                max(catalog.write_transient.adapter_delta_bytes, self._adapters.peak_bytes),
-                catalog.write_transient.quant_layer_bytes,
-            )
+            peak = max(catalog.write_transient.adapter_delta_bytes, self._adapters.peak_bytes)
+            catalog.write_transient = replace(catalog.write_transient, adapter_delta_bytes=peak)
             context.check_violations()
             context.seal()
             self._catalog = catalog
@@ -349,7 +335,6 @@ class UnifiedLoader:
         if self._preflight is not None or catalog is not self._catalog:
             raise LifecycleError("Loader preflight requires its own catalog and runs only once")
         self.context.check_violations()
-        from vllm_omni.diffusion.weight_management.components import pipeline_of
 
         reader = NativeReader(self.ctx, self.context.trap, adapters=self._adapters)
         try:
@@ -360,16 +345,15 @@ class UnifiedLoader:
                 entry = catalog.entries[component]
                 if request.cold_start == "thin" and (not entry.shapes_final or entry.finalize_replaced):
                     raise PreflightError("thin loading requires final shapes without replacements", component=component)
-            manifest = expected_manifest(
-                catalog, write_groups=() if self._quantization is None else self._quantization.write_groups
-            )
-            identities = reader.prepare(
+            assert self._quantization is not None
+            manifest = expected_manifest(catalog, write_groups=self._quantization.write_groups)
+            prepared = reader.prepare(
                 model,
                 catalog,
                 self.context.declarations,
                 _modules(model),
                 manifest,
-                None if self._quantization is None else self._quantization.content_metadata(catalog),
+                self._quantization.content_metadata(catalog),
                 unit_roots=tuple(
                     unit.roots
                     for unit in (() if plan is None else plan.units.values())
@@ -379,21 +363,15 @@ class UnifiedLoader:
             )
             assert self._hsdp is not None
             self._hsdp.prepare_sources(model, reader)
-            from vllm_omni.diffusion.weight_management.loader.manifest import metadata_digest
 
-            identities = {
-                name: metadata_digest({"base": identity, "fixed_overlays": overlays})
-                if (overlays := self._overlay.content_metadata(name))
-                else identity
-                for name, identity in identities.items()
-            }
+            identities = dict(prepared)
+            for name, identity in identities.items():
+                if overlays := self._overlay.content_metadata(name):
+                    identities[name] = metadata_digest({"base": identity, "fixed_overlays": overlays})
             if self._finalization is not None:
-                identities = {
-                    name: metadata_digest({"base": identity, "finalization": operations})
-                    if (operations := self._finalization.content_metadata(name, catalog))
-                    else identity
-                    for name, identity in identities.items()
-                }
+                for name, identity in identities.items():
+                    if operations := self._finalization.content_metadata(name, catalog):
+                        identities[name] = metadata_digest({"base": identity, "finalization": operations})
             self.context.check_violations()
             sharded_names = frozenset(
                 name
@@ -421,7 +399,6 @@ class UnifiedLoader:
             or self._writer is not None
         ):
             raise LifecycleError("Loader write requires successful preflight and runs only once")
-        from vllm_omni.diffusion.weight_management.components import pipeline_of
 
         if model is not pipeline_of(self._catalog):
             raise LifecycleError("Loader write requires its own constructed model")

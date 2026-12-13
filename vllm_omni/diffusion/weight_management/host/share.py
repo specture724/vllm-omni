@@ -4,8 +4,6 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal
@@ -64,8 +62,7 @@ def sharing_fingerprint(key: LocalKey, fingerprint: RankFingerprints, dependenci
     value = [1, key.canonical(), sorted(fingerprint.content_identities.items()), fingerprint.plan_fingerprint]
     if dependencies:
         value.append(dependencies)
-    raw = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
-    return hashlib.blake2b(raw, digest_size=16).hexdigest()
+    return identity_digest(value)
 
 
 def build_share_plan(topology: Topology, fingerprints: Fingerprints) -> SharePlan:
@@ -89,35 +86,32 @@ def build_share_plan(topology: Topology, fingerprints: Fingerprints) -> SharePla
         else:
             digest = sharing_fingerprint(record.local_key, fingerprint, dependencies[record.rank])
             grouped.setdefault(digest, []).append(record.rank)
+    prefix = b"\0vllm-omni-hwm/" + topology.deployment_id.encode() + b"/"
     sets: list[ShareSet] = []
-    for digest, members in sorted(grouped.items(), key=lambda item: item[1][0]):
+    for digest, members in grouped.items():
         if len(members) == 1 and not topology.deployment_scoped:
             reasons[members[0]] = "unscoped singleton uses private host storage"
             continue
-        for rank in members:
-            indices[rank] = len(sets)
-        name = b"\0vllm-omni-hwm/" + topology.deployment_id.encode() + b"/" + digest.encode()
-        sets.append(ShareSet(digest, name, topology.records[members[0]].machine, tuple(members), members[0]))
+        first = members[0]
+        sets.append(ShareSet(digest, prefix + digest.encode(), topology.records[first].machine, tuple(members), first))
     removed, cohorts = close_and_couple(topology, fingerprints, sets)
+    folded = {
+        fingerprint: identity_digest((fingerprint, cohort.digest))
+        for cohort in cohorts
+        for fingerprint in cohort.share_fingerprints
+    }
     eligible: list[ShareSet] = []
     for item in sets:
         if item.share_fingerprint in removed:
             for rank in item.members:
-                indices[rank] = None
                 reasons[rank] = removed[item.share_fingerprint]
-        else:
-            for rank in item.members:
-                indices[rank] = len(eligible)
-            eligible.append(item)
-    contracts = {fingerprint: cohort.digest for cohort in cohorts for fingerprint in cohort.share_fingerprints}
-    folded: dict[str, str] = {}
-    for index, item in enumerate(eligible):
-        contract = contracts.get(item.share_fingerprint)
-        if contract is not None:
-            sharing_digest = identity_digest((item.share_fingerprint, contract))
-            folded[item.share_fingerprint] = sharing_digest
-            name = b"\0vllm-omni-hwm/" + topology.deployment_id.encode() + b"/" + sharing_digest.encode()
-            eligible[index] = replace(item, share_fingerprint=sharing_digest, socket_name=name)
+            continue
+        for rank in item.members:
+            indices[rank] = len(eligible)
+        if item.share_fingerprint in folded:
+            digest = folded[item.share_fingerprint]
+            item = replace(item, share_fingerprint=digest, socket_name=prefix + digest.encode())
+        eligible.append(item)
     cohorts = tuple(
         replace(cohort, share_fingerprints=tuple(folded[value] for value in cohort.share_fingerprints))
         for cohort in cohorts

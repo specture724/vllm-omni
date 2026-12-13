@@ -20,14 +20,15 @@ from vllm_omni.diffusion.models.minimax_h3.fasth3 import (
     _reconstruct_patch,
     _resolve_adapter_file,
 )
-from vllm_omni.diffusion.weight_management.components import AdapterLocation, ComponentCatalog, pipeline_of
-from vllm_omni.diffusion.weight_management.errors import PreflightError
-from vllm_omni.diffusion.weight_management.loader.adapters.diffusers import (
+
+from ...components import AdapterLocation, ComponentCatalog, pipeline_of
+from ...errors import PreflightError
+from .diffusers import (
     DiffusersFormat,
     _configured_paths,
     adapter_file,
 )
-from vllm_omni.diffusion.weight_management.loader.adapters.types import (
+from .types import (
     AdapterEntry,
     AdapterManifest,
     AdapterReader,

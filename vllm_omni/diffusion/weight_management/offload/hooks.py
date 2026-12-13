@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import weakref
+from collections.abc import Callable
 from functools import partial
 from operator import attrgetter
 from typing import TYPE_CHECKING, Any
@@ -13,13 +14,12 @@ import torch
 from torch import nn
 
 from vllm_omni.diffusion.hooks.base import HookRegistry, ModelHook
-from vllm_omni.diffusion.weight_management.errors import CommitError, RuntimeFault
-from vllm_omni.diffusion.weight_management.interfaces import StartupContext
-from vllm_omni.diffusion.weight_management.offload.plan import PlacementPlan, Trigger, UnitKind
-from vllm_omni.diffusion.weight_management.startup import ResourceKind, ResourceLedger
+
+from ..errors import CommitError, RuntimeFault
+from .plan import PlacementPlan, Trigger, UnitKind
 
 if TYPE_CHECKING:
-    from vllm_omni.diffusion.weight_management.offload.runtime import UnifiedOffloadRuntime
+    from .runtime import UnifiedOffloadRuntime
 
 
 class _ComponentHook(ModelHook):
@@ -78,7 +78,7 @@ class _UseHook(_ComponentHook):
 
 
 def install_hooks(
-    model: nn.Module, plan: PlacementPlan, runtime: UnifiedOffloadRuntime, ledger: ResourceLedger, ctx: StartupContext
+    model: nn.Module, plan: PlacementPlan, runtime: UnifiedOffloadRuntime, restores: list[Callable[[], None]]
 ) -> None:
     """Resolve/deduplicate targets before registering owned reversible hooks."""
     targets: dict[int, tuple[nn.Module, str, ModelHook, str]] = {}
@@ -90,25 +90,15 @@ def install_hooks(
             existing = targets.get(id(module))
             if existing is not None and existing[3] != unit.unit_id:
                 raise CommitError("module belongs to multiple transfer Units", component=unit.component, where=path)
-            targets.setdefault(
-                id(module),
-                (
-                    module,
-                    "_weight_stack_ring" if unit.trigger is Trigger.RING else "_weight_stack_use",
-                    _UseHook(
-                        runtime,
-                        unit.unit_id,
-                        unit.component,
-                        path,
-                        host_embedding=(
-                            unit.kind is UnitKind.REMAINDER
-                            and unit.tensors == (f"{path}.weight",)
-                            and getattr(module, "supports_host_embedding", False) is True
-                        ),
-                    ),
-                    unit.unit_id,
-                ),
-            )
+            if existing is None:
+                name = "_weight_stack_ring" if unit.trigger is Trigger.RING else "_weight_stack_use"
+                embedding = (
+                    unit.kind is UnitKind.REMAINDER
+                    and unit.tensors == (f"{path}.weight",)
+                    and getattr(module, "supports_host_embedding", False) is True
+                )
+                use_hook = _UseHook(runtime, unit.unit_id, unit.component, path, host_embedding=embedding)
+                targets[id(module)] = (module, name, use_hook, unit.unit_id)
     for component in sorted(plan.triggers):
         for path in plan._catalog.entries[component].roots:
             module = attrgetter(path)(model) if path else model
@@ -121,7 +111,5 @@ def install_hooks(
         registry = HookRegistry.get_or_create(module)
         if registry.get_hook(name) is not None:
             raise CommitError("managed hook is already installed", where=name)
-        ledger.register(hook, ResourceKind.HOOKS, partial(registry.remove_hook, name))
-        if ctx.faults is not None:
-            ctx.faults.hit("offload_commit_hooks", ctx.rank)
+        restores.append(partial(registry.remove_hook, name))
         registry.register_hook(name, hook)

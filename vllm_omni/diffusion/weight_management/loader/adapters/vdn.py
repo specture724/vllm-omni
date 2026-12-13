@@ -27,10 +27,11 @@ from vllm_omni.diffusion.models.minimax_h3.vdnh3 import (
     _vdn_metadata,
     _vdn_spec,
 )
-from vllm_omni.diffusion.weight_management.components import AdapterLocation, ComponentCatalog, pipeline_of
-from vllm_omni.diffusion.weight_management.errors import PreflightError
-from vllm_omni.diffusion.weight_management.loader.adapters.diffusers import DiffusersFormat, _configured_paths
-from vllm_omni.diffusion.weight_management.loader.adapters.types import (
+
+from ...components import AdapterLocation, ComponentCatalog, pipeline_of
+from ...errors import PreflightError
+from .diffusers import DiffusersFormat, _configured_paths
+from .types import (
     AdapterEntry,
     AdapterManifest,
     AdapterReader,

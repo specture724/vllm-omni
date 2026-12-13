@@ -5,22 +5,23 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import torch
 from torch import nn
 
-from vllm_omni.diffusion.weight_management.components import ComponentCatalog
-from vllm_omni.diffusion.weight_management.errors import ConstructionError, PreflightError, WriteError
-from vllm_omni.diffusion.weight_management.interfaces import StartupContext
-from vllm_omni.diffusion.weight_management.loader.catalog import _resolve
+from ..components import ComponentCatalog
+from ..errors import ConstructionError, PreflightError, WriteError
+from ..interfaces import StartupContext
+from .catalog import _join, _resolve
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.distributed.hsdp import HSDPInferenceConfig
     from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader, _PreShardedHSDPLoadPlan
-    from vllm_omni.diffusion.model_loader.host_weight_plan import HostWeightPlan
-    from vllm_omni.diffusion.weight_management.loader.quant import QuantizationPlan
-    from vllm_omni.diffusion.weight_management.loader.reader import NativeReader, ResolvedFile
+    from vllm_omni.diffusion.model_loader.host_weight_plan import HostWeightPlan, TensorBinding
+
+    from .quant import QuantizationPlan
+    from .reader import NativeReader, ResolvedFile
 
 
 class HSDPPlan:
@@ -36,7 +37,7 @@ class HSDPPlan:
         self._aliases: dict[str, str] = {}
         self.initialized_buffers: frozenset[str] = frozenset()
         self._checkpoint_plan: HostWeightPlan | None = None
-        self._checkpoint_names: frozenset[str] = frozenset()
+        self.checkpoint_names: frozenset[str] = frozenset()
         self._load_plan: _PreShardedHSDPLoadPlan | None = None
         self._files: tuple[ResolvedFile, ...] = ()
         parallel = getattr(ctx.od_config, "parallel_config", None)
@@ -62,11 +63,6 @@ class HSDPPlan:
     def presharded(self) -> bool:
         """Return whether this pipeline uses direct rank-slice DCP loading."""
         return bool(self.roots) and self.strategy == "pre_sharded"
-
-    @property
-    def checkpoint_names(self) -> frozenset[str]:
-        """Return canonical names whose writes belong to DCP rather than native writers."""
-        return self._checkpoint_names
 
     def owns_checkpoint(self, name: str) -> bool:
         """Resolve source aliases before deciding which writer owns a tensor."""
@@ -147,7 +143,7 @@ class HSDPPlan:
                 (file, header, self._aliases[name])
                 for file in stream.files
                 for header in file.tensors
-                if (name := f"{stream.binding}.{header.name}" if stream.binding else header.name) in self._aliases
+                if (name := _join(stream.binding, header.name)) in self._aliases
             ]
             if not relevant:
                 continue
@@ -179,11 +175,11 @@ class HSDPPlan:
             reader._resolution_loader()._validate_pre_sharded_hsdp_bindings(result.plan)
         except ValueError as exc:
             raise PreflightError(str(exc)) from exc
-        self._checkpoint_names = frozenset(result.plan.bindings)
-        unplanned = set(self._aliases.values()) - self._checkpoint_names - self.initialized_buffers
+        self.checkpoint_names = frozenset(result.plan.bindings)
+        unplanned = set(self._aliases.values()) - self.checkpoint_names - self.initialized_buffers
         if unplanned:
             raise PreflightError("pre_sharded HSDP has unplanned destinations", where=", ".join(sorted(unplanned)))
-        required_files = {binding.file_path for binding in result.plan.bindings.values()}
+        required_files = {cast("TensorBinding", binding).file_path for binding in result.plan.bindings.values()}
         self._files = tuple(file for path, file in files.items() if path in required_files)
 
     def check_sources(self) -> None:

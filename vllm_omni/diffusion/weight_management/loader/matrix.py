@@ -14,16 +14,16 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Literal
 
-from vllm_omni.diffusion.weight_management.components import Role
-from vllm_omni.diffusion.weight_management.errors import (
+from ..components import Role
+from ..errors import (
     ConstructionError,
     LifecycleError,
     StackUnavailableError,
     WeightStackError,
 )
-from vllm_omni.diffusion.weight_management.interfaces import StartupContext, WeightStack
-from vllm_omni.diffusion.weight_management.loader import create_loader
-from vllm_omni.diffusion.weight_management.startup import process_weight_stack
+from ..interfaces import StartupContext, WeightStack
+from ..startup import process_weight_stack
+from . import create_loader
 
 
 @dataclass(frozen=True)

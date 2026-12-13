@@ -7,13 +7,13 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
-from vllm_omni.diffusion.weight_management.errors import PreflightError
+from ..errors import PreflightError
 
 if TYPE_CHECKING:
-    from vllm_omni.diffusion.weight_management.host.election import ElectionRecord
-    from vllm_omni.diffusion.weight_management.host.share import SharePlan
-    from vllm_omni.diffusion.weight_management.interfaces import Fingerprints, ParallelCoordinate, Topology
-    from vllm_omni.diffusion.weight_management.loader.manifest import WriteGroup
+    from ..interfaces import Fingerprints, ParallelCoordinate, Topology
+    from ..loader.manifest import WriteGroup
+    from .election import ElectionRecord
+    from .share import SharePlan
 
 
 def select_collective_producers(
@@ -31,16 +31,16 @@ def select_collective_producers(
     this function never interprets model names, tensor names, or quantization.
     Raise PreflightError when no coherent collective producer projection exists.
     """
-    tiles = tuple(frozenset(cohort) for cohort in cohorts)
-    sets = tuple(frozenset(members) for members in share_sets)
+    tiles = tuple(map(frozenset, cohorts))
+    sets = tuple(map(frozenset, share_sets))
     ranks = frozenset(rank for tile in tiles for rank in tile)
+    shared = frozenset(rank for members in sets for rank in members)
     if (
-        any(not tile or len(tile) != len(cohort) for tile, cohort in zip(tiles, cohorts))
-        or sum(map(len, tiles)) != len(ranks)
-        or any(not members or len(members) != len(original) for members, original in zip(sets, share_sets))
-        or sum(map(len, sets)) != len(frozenset(rank for members in sets for rank in members))
-        or (forced | forbidden) - ranks
-        or any(members - ranks for members in sets)
+        not all(tiles)
+        or sum(map(len, cohorts)) != len(ranks)
+        or not all(sets)
+        or sum(map(len, share_sets)) != len(shared)
+        or (forced | forbidden | shared) - ranks
         or forced & forbidden
     ):
         raise PreflightError("invalid collective producer constraints")
@@ -54,33 +54,27 @@ def select_collective_producers(
         raise PreflightError("no coherent collective producer assignment")
     ordered = choices[rotation % len(choices) :] + choices[: rotation % len(choices)] if choices else ()
 
-    def solve(selected: frozenset[int]) -> frozenset[int] | None:
-        """Extend a partial exact cover, choosing the most constrained remaining set."""
-        materializers = frozenset(rank for index in selected for rank in tiles[index])
-        counts = tuple(len(members & materializers) for members in sets)
-        if any(count > 1 for count in counts):
-            return None
-        missing = [index for index, count in enumerate(counts) if count == 0]
+    coverage = {i: frozenset(j for j, members in enumerate(sets) if tiles[i] & members) for i in choices}
+    covered = [j for i in mandatory for j in coverage[i]]
+    if len(covered) != len(set(covered)):
+        raise PreflightError("no coherent collective producer assignment")
+
+    def solve(missing: frozenset[int], selected: frozenset[int]) -> frozenset[int] | None:
+        """Extend an exact cover, preserving rotation and sharing-set order on ties."""
         if not missing:
             return selected
-        candidates = {
-            index: tuple(
-                choice
-                for choice in ordered
-                if choice not in selected
-                and tiles[choice] & sets[index]
-                and all(not counts[other] or not tiles[choice] & members for other, members in enumerate(sets))
-            )
-            for index in missing
-        }
-        target = min(missing, key=lambda index: len(candidates[index]))
-        for choice in candidates[target]:
-            result = solve(selected | {choice})
+        candidates: dict[int, list[int]] = {j: [] for j in sorted(missing)}
+        for i in ordered:
+            if coverage[i] <= missing:
+                for j in coverage[i]:
+                    candidates[j].append(i)
+        for choice in min(candidates.values(), key=len):
+            result = solve(missing - coverage[choice], selected | {choice})
             if result is not None:
                 return result
         return None
 
-    selected = solve(mandatory)
+    selected = solve(frozenset(range(len(sets))).difference(covered), mandatory)
     if selected is None:
         raise PreflightError("no coherent collective producer assignment")
     return tuple(sorted(rank for index in selected for rank in tiles[index]))
@@ -106,12 +100,11 @@ def collective_groups(
             raise PreflightError("confirmed coordinates do not form complete TP cohorts")
     declared: dict[str, dict[int, WriteGroup]] = {}
     for fingerprint in fingerprints:
-        keys: set[str] = set()
         for group in fingerprint.write_groups:
-            if group.key in keys:
+            members = declared.setdefault(group.key, {})
+            if fingerprint.rank in members:
                 raise PreflightError("duplicate confirmed write group", where=group.key)
-            keys.add(group.key)
-            declared.setdefault(group.key, {})[fingerprint.rank] = group
+            members[fingerprint.rank] = group
     result = []
     for key, groups in sorted(declared.items()):
         if not any(group.collective == "tp" for group in groups.values()):
@@ -139,17 +132,17 @@ def assign_collective_groups(
     RankGenerator. EP and FS may overlap TP, so they do not split its cohorts.
     Return selected replica ranks per collective group, before host allocation.
     """
-    from vllm_omni.diffusion.weight_management.host.share import resolve_roles
+    from .share import resolve_roles
 
     roles = resolve_roles(share_plan, records)
     result: dict[str, tuple[int, ...]] = {}
     for rotation, (key, exemplar, active_cohorts) in enumerate(collective_groups(topology, fingerprints)):
         participants = frozenset(rank for cohort in active_cohorts for rank in cohort)
-        groups = {rank: exemplar for rank in participants}
+        tensors = set(exemplar.tensors)
         local: set[int] = set()
-        for rank, group in groups.items():
-            selected = set(group.tensors).intersection(fingerprints[rank].local_host_tensors)
-            if selected and selected != set(group.tensors):
+        for rank in participants:
+            selected = tensors.intersection(fingerprints[rank].local_host_tensors)
+            if selected and selected != tensors:
                 raise PreflightError("collective outputs mix local-host and independent targets", where=key)
             if selected:
                 local.add(rank)

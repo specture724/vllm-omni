@@ -9,17 +9,17 @@ model graphs or allocating payloads. Runtime preparation remains a separate step
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from math import prod
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING
 
 from torch import float64, nn
 
-from vllm_omni.diffusion.weight_management.components import ComponentCatalog, pipeline_of
-from vllm_omni.diffusion.weight_management.errors import PlanningError
-from vllm_omni.diffusion.weight_management.interfaces import (
+from ..components import ComponentCatalog, pipeline_of
+from ..errors import PlanningError
+from ..interfaces import (
     HostRequest,
     HostStorage,
     HostUnitRequest,
@@ -28,9 +28,17 @@ from vllm_omni.diffusion.weight_management.interfaces import (
     StartupContext,
     Topology,
 )
-from vllm_omni.diffusion.weight_management.offload.discovery import _OwnedGraph, discover_blocks
-from vllm_omni.diffusion.weight_management.offload.layout import ENCODERS, plan_rings, service_use_bytes, shard_layout
-from vllm_omni.diffusion.weight_management.offload.plan import (
+from ..policy import (
+    ComponentRef,
+    Mode,
+    OffloadPolicy,
+    SelectedComponent,
+    Selection,
+    resolve_selection,
+)
+from .discovery import _OwnedGraph, discover_blocks
+from .layout import ENCODERS, plan_rings, service_use_bytes, shard_layout
+from .plan import (
     ComponentPlacement,
     DeviceDemand,
     PlacementPlan,
@@ -42,52 +50,27 @@ from vllm_omni.diffusion.weight_management.offload.plan import (
     UnitKind,
     unit_layout,
 )
-from vllm_omni.diffusion.weight_management.policy import (
-    ComponentRef,
-    Mode,
-    OffloadPolicy,
-    SelectedComponent,
-    Selection,
-    resolve_selection,
-)
 
 if TYPE_CHECKING:
-    from vllm_omni.diffusion.weight_management.offload.transaction import UnifiedLoadTransaction
+    from .transaction import UnifiedLoadTransaction
 
 logger = logging.getLogger(__name__)
 _FP8_SCALAR_SCRATCH_BYTES = 8 * float64.itemsize
 _CONTAINERS = (nn.ModuleList, nn.ModuleDict, nn.ParameterList)
 
 
-class _Select(Protocol):
-    """Pure policy selection seam with declaration-ordered catalog references."""
-
-    def __call__(
-        self,
-        policy: OffloadPolicy,
-        refs: Sequence[ComponentRef],
-        *,
-        pipeline: str,
-        data_parallel_size: int = 1,
-        enable_prompt_embed_cache: bool = False,
-    ) -> Selection:
-        """Resolve component choices without model or runtime resources."""
-        ...
-
-
 def _yielders(component: str, role: str, refs: Sequence[ComponentRef], selected: set[str]) -> frozenset[str]:
     """Apply the local role table without making unselected VAE/other evictors."""
-    result = set()
-    for ref in refs:
-        if ref.name == component:
-            continue
-        if role in ENCODERS:
-            yields = ref.role == "dit"
-        else:
-            yields = ref.role == "dit" or ref.role in ENCODERS or (ref.role == "vae" and ref.name in selected)
-        if yields:
-            result.add(ref.name)
-    return frozenset(result)
+    return frozenset(
+        ref.name
+        for ref in refs
+        if ref.name != component
+        and (
+            ref.role == "dit"
+            or role not in ENCODERS
+            and (ref.role in ENCODERS or ref.role == "vae" and ref.name in selected)
+        )
+    )
 
 
 def _validate_alias_owners(catalog: ComponentCatalog, movable: set[tuple[str, str]]) -> None:
@@ -129,12 +112,7 @@ def _estimate_group(catalog: ComponentCatalog, name: str, topology: Topology, ra
     )
 
 
-def _check_component_fit(
-    catalog: ComponentCatalog,
-    topology: Topology,
-    rank: int,
-    units: dict[str, Unit],
-) -> None:
+def _check_component_fit(topology: Topology, rank: int, units: dict[str, Unit]) -> None:
     """Reject rank-local host content exceeding this machine's known capacity."""
     local = next((record for record in topology.records if record.rank == rank), None)
     if local is None:
@@ -146,14 +124,11 @@ def _check_component_fit(
     ]
     if not observations:
         return
-    for name in dict.fromkeys(unit.component for unit in units.values()):
-        names = {
-            tensor
-            for unit in units.values()
-            if unit.component == name and unit.transport is Transport.RANK_LOCAL
-            for tensor in unit.tensors
-        }
-        total = sum(t.nbytes for t in catalog.entries[name].tensors if t.name in names)
+    sizes: dict[str, int] = {}
+    for unit in units.values():
+        if unit.transport is Transport.RANK_LOCAL:
+            sizes[unit.component] = sizes.get(unit.component, 0) + unit.nbytes
+    for name, total in sizes.items():
         if total > min(observations):
             raise PlanningError(
                 f"{name}: unsharded host component part {total} exceeds local capacity {min(observations)}",
@@ -162,14 +137,7 @@ def _check_component_fit(
 
 
 def _quant_scratch(catalog: ComponentCatalog) -> int:
-    """Bound native FP8 preweights, concurrent unpadded/padded outputs and scalar reductions.
-
-    Quant-layer bytes retain their published preweights-only meaning. The registered
-    Cutlass per-tensor path holds at most two output-sized allocations and scalar
-    amax/scale intermediates (at most eight float64 scalar slots, including
-    aminmax, abs, maximum, cast and division). Other quantizers require their own
-    producer bounds.
-    """
+    """Bound FP8 preweights, padded and unpadded outputs and scalar reductions."""
     outputs: dict[str, int] = {}
     for entry in catalog.entries.values():
         for tensor in entry.tensors:
@@ -228,12 +196,7 @@ def _partition(
     transport: Transport,
     events: list[PlanEvent],
 ) -> list[Unit]:
-    """Partition owned final tensors, merging ties and rejecting block/outside splits.
-
-    Named groups replace automatic blocks and leave their remainder resident.
-    Per-role initial blocks consume a shared declaration-ordered count; only
-    positive non-data extents enter transfer Units.
-    """
+    """Partition tensor owners, merging ties and rejecting block/outside splits."""
     eligible = {tensor.name for tensor in graph.entry.tensors if tensor.kind != "data"}
     if choice.setting.mode is Mode.MODULE:
         if transport is not Transport.RANK_LOCAL or choice.setting.units or choice.setting.resident_layers:
@@ -303,73 +266,54 @@ def _partition(
     result = []
     if resident:
         counts[choice.role] -= resident
-        names = set().union(*(graph.tensors(identity) & eligible for identity in targets[:resident]))
-        result.append(_make_unit(graph, UnitKind.RESIDENT_LAYERS, targets[:resident], names, transport))
+        roots = targets[:resident]
+        names = set().union(*(graph.tensors(identity) & eligible for identity in roots))
+        result.append(_make_unit(graph, UnitKind.RESIDENT_LAYERS, roots, names, transport))
         if resident == len(targets):
-            events.append(
-                PlanEvent(
-                    "unit_resident",
-                    {
-                        "component": choice.name,
-                        "unit": result[-1].unit_id,
-                        "reason": "resident_layers_cover_all_blocks",
-                    },
-                )
-            )
+            events.append(_resident_event(result[-1], "resident_layers_cover_all_blocks"))
+    kind = UnitKind.GROUP if grouped else UnitKind.BLOCK
     for order, identity in enumerate(targets[resident:]):
-        result.append(
-            _make_unit(
-                graph,
-                UnitKind.GROUP if grouped else UnitKind.BLOCK,
-                (identity,),
-                set(graph.tensors(identity) & eligible),
-                transport,
-                order,
-            )
-        )
+        names = set(graph.tensors(identity) & eligible)
+        result.append(_make_unit(graph, kind, (identity,), names, transport, order))
     if choice.role != "dit" and not grouped:
-        root_direct = set().union(*(graph.members.get(root, set()) for root in graph.roots))
-        remainder_eligible = eligible - root_direct
+        remainder = eligible - block_names
         for root in graph.roots:
-            for identity in graph.children[root]:
-                result.extend(_remainders(graph, identity, covered, block_names, remainder_eligible))
+            remainder.difference_update(graph.members.get(root, ()))
+
+        # Reverse the stack so children still become Units in registration order.
+        pending = [child for root in graph.roots for child in graph.children[root]]
+        pending.reverse()
+        while pending:
+            identity = pending.pop()
+            if identity in covered:
+                continue
+            if isinstance(graph.modules[identity], _CONTAINERS) or _descendants(graph, identity) & covered:
+                pending.extend(reversed(graph.children[identity]))
+                continue
+            names = remainder.intersection(graph.tensors(identity))
+            if any(graph.extents[name] for name in names):
+                result.append(_make_unit(graph, UnitKind.REMAINDER, (identity,), names, Transport.RANK_LOCAL))
     return _merge_ties(graph, result)
 
 
-def _remainders(
-    graph: _OwnedGraph,
-    identity: int,
-    covered: set[int],
-    block_names: set[str],
-    eligible: set[str],
-) -> list[Unit]:
-    """Find non-DiT child remainders without making registered containers Units."""
-    if identity in covered:
-        return []
-    if isinstance(graph.modules[identity], _CONTAINERS) or _descendants(graph, identity) & covered:
-        return [
-            unit
-            for child in graph.children[identity]
-            for unit in _remainders(graph, child, covered, block_names, eligible)
-        ]
-    names = set(graph.tensors(identity) & eligible) - block_names
-    if not any(graph.extents[name] for name in names):
-        return []
-    return [_make_unit(graph, UnitKind.REMAINDER, (identity,), names, Transport.RANK_LOCAL)]
+def _resident_event(unit: Unit, reason: str) -> PlanEvent:
+    """Report why a Unit stays resident."""
+    return PlanEvent("unit_resident", {"component": unit.component, "unit": unit.unit_id, "reason": reason})
 
 
 def _merge_ties(graph: _OwnedGraph, units: list[Unit]) -> list[Unit]:
     """Merge intersecting canonical memberships, preserving the earliest Unit ID."""
     merged: list[Unit] = []
     for unit in units:
-        overlaps = [index for index, previous in enumerate(merged) if set(unit.tensors) & set(previous.tensors)]
+        names = set(unit.tensors)
+        overlaps = [index for index, previous in enumerate(merged) if not names.isdisjoint(previous.tensors)]
         if not overlaps:
             merged.append(unit)
             continue
         first = overlaps[0]
         members = [merged[index] for index in overlaps] + [unit]
         earliest = members[0]
-        roots = tuple(dict.fromkeys(path for member in members for path in member.roots))
+        roots = {path for member in members for path in member.roots}
         names = {name for member in members for name in member.tensors}
         root_ids = [identity for identity in graph.modules if graph.paths[identity] in roots]
         combined = _make_unit(graph, earliest.kind, root_ids, names, earliest.transport, earliest.order)
@@ -386,17 +330,13 @@ def _merge_ties(graph: _OwnedGraph, units: list[Unit]) -> list[Unit]:
 class UnifiedOffloader:
     """Plan placement without holding any model or runtime resources."""
 
-    def __init__(self, ctx: StartupContext, *, select: _Select = resolve_selection) -> None:
+    def __init__(self, ctx: StartupContext, *, select: Callable[..., Selection] = resolve_selection) -> None:
         """Keep the startup context until planning and preparation are requested."""
         self.ctx = ctx
         self._select = select
 
     def plan(self, catalog: ComponentCatalog, topology: Topology, policy: OffloadPolicy | None) -> PlacementPlan:
-        """Return immutable placement, rejecting invalid groups, ties and local fit.
-
-        Only discovery writes catalog state. Selection receives actual configuration
-        facts; layouts and identities never depend on capacity or process IDs.
-        """
+        """Plan from catalog metadata, rejecting invalid groups, ties and local fit."""
         catalog.require_complete()
         refs = [
             ComponentRef(name, catalog.entries[name].decl.role, catalog.entries[name].hsdp_managed)
@@ -422,54 +362,40 @@ class UnifiedOffloader:
         units: dict[str, Unit] = {}
         events: list[PlanEvent] = []
         estimates: dict[str, ShardedComponentRequest] = {}
-        for ref in refs:
-            if ref.name not in selected:
-                continue
-            choice = selected[ref.name]
-            transport = Transport(choice.setting.weight_transfer.value)
-            if transport is Transport.ALLGATHER:
-                estimates[ref.name] = _estimate_group(catalog, ref.name, topology, self.ctx.rank)
-            graph = _OwnedGraph(pipeline_of(catalog), catalog, ref.name)
-            candidates = _partition(graph, choice, discovered[ref.name], resident_counts, transport, events)
-            units.update((unit.unit_id, unit) for unit in candidates)
+        tensors = {tensor.name: tensor for entry in catalog.entries.values() for tensor in entry.tensors}
         yielders = {}
-        for unit_id, unit in tuple(units.items()):
-            if unit.trigger is Trigger.RING:
+        shard_bytes = {}
+        resident_events = []
+        for ref in refs:
+            choice = selected.get(ref.name)
+            if choice is None:
                 continue
-            local = _yielders(unit.component, catalog.entries[unit.component].decl.role, refs, set(selected))
-            if local:
-                yielders[unit_id] = local
-            else:
-                del units[unit_id]
-                events.append(
-                    PlanEvent(
-                        "unit_resident",
-                        {
-                            "component": unit.component,
-                            "unit": unit_id,
-                            "reason": "no_yielding_component",
-                        },
+            transport = Transport(choice.setting.weight_transfer.value)
+            estimate = None
+            if transport is Transport.ALLGATHER:
+                estimate = _estimate_group(catalog, ref.name, topology, self.ctx.rank)
+            graph = _OwnedGraph(pipeline_of(catalog), catalog, ref.name)
+            local = _yielders(ref.name, ref.role, refs, set(selected))
+            for unit in _partition(graph, choice, discovered[ref.name], resident_counts, transport, events):
+                if unit.trigger is Trigger.USE:
+                    if not local:
+                        resident_events.append(_resident_event(unit, "no_yielding_component"))
+                        continue
+                    yielders[unit.unit_id] = local
+                if unit.transport is Transport.ALLGATHER:
+                    assert estimate is not None
+                    estimates[ref.name] = estimate
+                    size, shard_bytes[unit.unit_id] = shard_layout(
+                        [tensors[name] for name in unit.tensors], estimate.group_size
                     )
-                )
+                    unit = replace(unit, device_bytes=size)
+                units[unit.unit_id] = unit
+        events.extend(resident_events)
         _validate_alias_owners(catalog, {(u.component, name) for u in units.values() for name in u.tensors})
         movable = {unit.component for unit in units.values()}
         triggers = frozenset(name for names in yielders.values() for name in names if name not in movable)
-        tensors = {tensor.name: tensor for entry in catalog.entries.values() for tensor in entry.tensors}
-        shard_bytes = {}
-        for unit_id, unit in tuple(units.items()):
-            if unit.transport is Transport.ALLGATHER:
-                device_bytes, slot_bytes = shard_layout(
-                    [tensors[name] for name in unit.tensors], estimates[unit.component].group_size
-                )
-                units[unit_id] = replace(unit, device_bytes=device_bytes)
-                shard_bytes[unit_id] = slot_bytes
-        estimates = {
-            name: estimate
-            for name, estimate in estimates.items()
-            if any(u.component == name and u.transport is Transport.ALLGATHER for u in units.values())
-        }
         if estimates:
-            _check_component_fit(catalog, topology, self.ctx.rank, units)
+            _check_component_fit(topology, self.ctx.rank, units)
         rings = plan_rings(units, shard_bytes)
         components = {}
         placements = {}
@@ -515,26 +441,22 @@ class UnifiedOffloader:
                     span = tensor.nbytes
                     resident_bytes += (span + divisor - 1) // divisor
             if policy is not None:
-                backend = "shard" if estimate else "local" if component_units else "none"
-                events.append(
-                    PlanEvent(
-                        "component_plan",
-                        {
-                            "component": name,
-                            "role": entry.decl.role,
-                            "key": choice_for_name.key if choice_for_name else "none",
-                            "mode": setting.mode.value if setting else "none",
-                            "transfer": setting.weight_transfer.value if setting else "none",
-                            "units": len(component_units),
-                            "unit_kinds": tuple(dict.fromkeys(units[u].kind.value for u in component_units)),
-                            "trigger": tuple(dict.fromkeys(units[u].trigger.value for u in component_units)),
-                            "cold_path": estimate.cold_start if estimate else "none",
-                            "backend": backend,
-                            "cold_start": estimate.cold_start if estimate else "none",
-                            "fully_resident": components[name].fully_resident,
-                        },
-                    )
-                )
+                facts = components[name]
+                fields = {
+                    "component": name,
+                    "role": facts.role,
+                    "key": choice_for_name.key if choice_for_name else "none",
+                    "mode": facts.mode or "none",
+                    "transfer": facts.weight_transfer.value if facts.weight_transfer else "none",
+                    "units": len(component_units),
+                    "unit_kinds": tuple(dict.fromkeys(units[u].kind.value for u in component_units)),
+                    "trigger": tuple(dict.fromkeys(units[u].trigger.value for u in component_units)),
+                    "cold_path": facts.cold_start or "none",
+                    "backend": "shard" if estimate else "local" if component_units else "none",
+                    "cold_start": facts.cold_start or "none",
+                    "fully_resident": facts.fully_resident,
+                }
+                events.append(PlanEvent("component_plan", fields))
         demand = DeviceDemand(
             resident_bytes,
             sum(prod(slot.shape) * slot.dtype.itemsize for slot in catalog.overlay_slots),
@@ -558,13 +480,9 @@ class UnifiedOffloader:
             ),
             all(entry.shapes_final for entry in catalog.entries.values() if not entry.hsdp_managed),
         )
-        registration = tuple(u.unit_id for u in units.values() if u.trigger is Trigger.RING)
-        registration += tuple(u.unit_id for u in units.values() if u.kind is UnitKind.RESIDENT_LAYERS)
-        registration += tuple(
-            sorted(
-                u.unit_id for u in units.values() if u.trigger is Trigger.USE and u.kind is not UnitKind.RESIDENT_LAYERS
-            )
-        )
+        streaming = [u.unit_id for u in units.values() if u.trigger is Trigger.RING]
+        resident = [u.unit_id for u in units.values() if u.kind is UnitKind.RESIDENT_LAYERS]
+        registration = (*streaming, *resident, *sorted(set(units).difference(streaming, resident)))
         result = PlacementPlan(
             components,
             units,
@@ -584,7 +502,7 @@ class UnifiedOffloader:
             _events=tuple(events),
         )
         for event in result.describe():
-            from vllm_omni.diffusion.weight_management.observability import log_event
+            from ..observability import log_event
 
             log_event(logger, event.event, level=logging.INFO, **event.fields)
         return result
@@ -593,12 +511,12 @@ class UnifiedOffloader:
         self, model: nn.Module, plan: PlacementPlan, storage: HostStorage
     ) -> UnifiedLoadTransaction:
         """Admit device capacity and return the owning resident/module transaction."""
-        from vllm_omni.diffusion.weight_management.offload.transaction import prepare_resident
+        from .transaction import prepare_resident
 
         return prepare_resident(self.ctx, model, plan, storage)
 
     def setup_compile(self, model: nn.Module, catalog: ComponentCatalog, runtime: OffloadRuntime) -> None:
         """Compile committed catalog targets through the generic setup boundary."""
-        from vllm_omni.diffusion.weight_management.offload.compile_setup import setup_compile
+        from .compile_setup import setup_compile
 
         setup_compile(self.ctx, model, catalog, runtime)

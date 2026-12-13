@@ -21,9 +21,10 @@ from vllm_omni.diffusion.models.diffusers_adapter.pipeline_utils import (
     get_pipeline_utils_for_config,
     resolve_diffusers_pipeline_class,
 )
-from vllm_omni.diffusion.weight_management.components import ComponentDecl, Role, declare_components
-from vllm_omni.diffusion.weight_management.errors import ConstructionError
-from vllm_omni.diffusion.weight_management.interfaces import StartupContext
+
+from ..components import ComponentDecl, Role, declare_components
+from ..errors import ConstructionError
+from ..interfaces import StartupContext
 
 
 def _component_class(library: str, name: str) -> type:

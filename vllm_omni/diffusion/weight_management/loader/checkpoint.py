@@ -4,19 +4,22 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+import math
 from collections.abc import Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import Literal
+from typing import Any, Literal
 
 import torch
 from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
 
-from vllm_omni.diffusion.weight_management.errors import PreflightError
-from vllm_omni.diffusion.weight_management.loader.manifest import metadata_digest
-from vllm_omni.diffusion.weight_management.loader.trap import ReadTrap
+from ..errors import PreflightError
+from .manifest import metadata_digest
+from .trap import ReadTrap
 
 
 @dataclass(frozen=True)
@@ -41,6 +44,90 @@ class CheckpointMetadata:
     is_tensor: bool
     stamp: tuple[int, int, int]
     digest: str
+
+
+_DTYPES = {
+    "BOOL": torch.bool,
+    "U8": torch.uint8,
+    "I8": torch.int8,
+    "I16": torch.int16,
+    "I32": torch.int32,
+    "I64": torch.int64,
+    "F16": torch.float16,
+    "BF16": torch.bfloat16,
+    "F32": torch.float32,
+    "F64": torch.float64,
+    "F8_E4M3": torch.float8_e4m3fn,
+    "F8_E5M2": torch.float8_e5m2,
+}
+
+
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Reject repeated safetensors header keys instead of silently losing entries."""
+    result: dict[str, Any] = {}
+    for name, value in pairs:
+        if name in result:
+            raise ValueError(f"duplicate header key {name!r}")
+        result[name] = value
+    return result
+
+
+def read_safetensors(path: Path) -> tuple[dict[str, CheckpointTensor], tuple[int, int, int], str, dict[str, str]]:
+    """Read only the length prefix and JSON header, validating its complete extent."""
+    try:
+        with path.open("rb") as handle:
+            stat = path.stat()
+            length_bytes = handle.read(8)
+            if len(length_bytes) != 8:
+                raise ValueError("missing safetensors length prefix")
+            length = int.from_bytes(length_bytes, "little")
+            if length > 100_000_000 or length > stat.st_size - 8:
+                raise ValueError("invalid safetensors header length")
+            raw = handle.read(length)
+        header = json.loads(raw, object_pairs_hook=_unique_object)
+        if not isinstance(header, dict):
+            raise ValueError("safetensors header must be an object")
+        result = {}
+        extents = []
+        for key, info in header.items():
+            if key == "__metadata__":
+                if not isinstance(info, dict) or any(not isinstance(value, str) for value in info.values()):
+                    raise ValueError("invalid safetensors metadata")
+                continue
+            if not isinstance(info, dict):
+                raise ValueError(f"invalid tensor header {key!r}")
+            shape, offsets = info.get("shape"), info.get("data_offsets")
+            dtype_name = info.get("dtype")
+            dtype = _DTYPES.get(dtype_name) if isinstance(dtype_name, str) else None
+            if (
+                dtype is None
+                or not isinstance(shape, list)
+                or any(type(size) is not int or size < 0 for size in shape)
+                or not isinstance(offsets, list)
+                or len(offsets) != 2
+                or any(type(offset) is not int or offset < 0 for offset in offsets)
+            ):
+                raise ValueError(f"unsupported or malformed tensor header {key!r}")
+            element_size = dtype.itemsize
+            if offsets[1] - offsets[0] != math.prod(shape) * element_size:
+                raise ValueError(f"invalid tensor byte extent {key!r}")
+            extents.append(tuple(offsets))
+            result[key] = CheckpointTensor(tuple(shape), dtype, 8 + length + offsets[0])
+        cursor = 0
+        for begin, end in sorted(extents):
+            if begin != cursor:
+                raise ValueError("overlapping or incomplete tensor payload extents")
+            cursor = end
+        if cursor != stat.st_size - 8 - length:
+            raise ValueError("tensor payload size does not match file extent")
+        return (
+            result,
+            (stat.st_ino, stat.st_mtime_ns, stat.st_size),
+            hashlib.sha256(raw).hexdigest(),
+            header.get("__metadata__", {}),
+        )
+    except (OSError, ValueError, TypeError) as exc:
+        raise PreflightError(f"cannot read safetensors header: {exc}", where=str(path)) from exc
 
 
 def detect_format(path: Path) -> Literal["safetensors", "torch"]:
@@ -90,15 +177,9 @@ def inspect_file(
     """Inspect headers or Torch fake tensors; never return a payload-capable value."""
     try:
         if format == "safetensors":
-            from vllm_omni.diffusion.weight_management.loader.reader import _headers
-
             if nested_key is not None:
                 raise ValueError("nested_key requires a torch checkpoint")
-            headers, _, stamp, digest = _headers(path)
-            tensors = {
-                name: CheckpointTensor(header.shape, header.dtype, header.data_offset)
-                for name, header in headers.items()
-            }
+            tensors, stamp, digest, _ = read_safetensors(path)
             mappings: tuple[str, ...] = ()
             is_tensor = False
         else:

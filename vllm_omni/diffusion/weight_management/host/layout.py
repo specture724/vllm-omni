@@ -202,6 +202,11 @@ class HostLayout:
     sharded: tuple[ShardComponentLayout, ...] = ()
     _bound: bool = field(default=False, init=False, repr=False)
 
+    @property
+    def local_tensors(self) -> dict[str, TensorLayout]:
+        """Index canonical local tensors in file order without retaining another copy."""
+        return {t.name: t for file in self.local_files for t in file.tensors}
+
     def demand(self) -> HostDemand:
         """Return picklable capacity terms without reading machine state."""
         shard_bytes = sum(unit.owned_page_bytes for component in self.sharded for unit in component.units)

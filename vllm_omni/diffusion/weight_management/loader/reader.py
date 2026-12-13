@@ -10,7 +10,6 @@ checked against their declared destination names before allocation.
 from __future__ import annotations
 
 import fnmatch
-import hashlib
 import inspect
 import json
 import logging
@@ -34,39 +33,28 @@ from torch import nn
 from torch.utils._pytree import tree_flatten, tree_map, tree_unflatten
 
 from vllm_omni.diffusion.model_loader.construct import BufferSource, WeightDeclaration, WeightSource
-from vllm_omni.diffusion.weight_management.components import ComponentCatalog
-from vllm_omni.diffusion.weight_management.errors import LifecycleError, PreflightError
-from vllm_omni.diffusion.weight_management.loader.checkpoint import (
+
+from ..components import ComponentCatalog
+from ..errors import LifecycleError, PreflightError
+from ..observability import log_event
+from .catalog import _canonical, _contains, _join
+from .checkpoint import (
+    _unique_object,
     detect_format,
     inspect_file,
     load_torch,
     select_torch,
 )
-from vllm_omni.diffusion.weight_management.loader.context import current_context
-from vllm_omni.diffusion.weight_management.loader.manifest import ExpectedManifest, metadata_digest
-from vllm_omni.diffusion.weight_management.loader.rules.types import RuleTable
-from vllm_omni.diffusion.weight_management.loader.transient import resume_materialization
-from vllm_omni.diffusion.weight_management.observability import log_event
+from .context import current_context
+from .manifest import ExpectedManifest, metadata_digest
+from .rules.types import RuleTable
+from .transient import resume_materialization
 
 if TYPE_CHECKING:
-    from vllm_omni.diffusion.weight_management.interfaces import StartupContext
-    from vllm_omni.diffusion.weight_management.loader.adapters.types import PreparedAdapters, TensorRef
-    from vllm_omni.diffusion.weight_management.loader.trap import ReadTrap
+    from ..interfaces import StartupContext
+    from .adapters.types import PreparedAdapters, TensorRef
+    from .trap import ReadTrap
 
-_DTYPES = {
-    "BOOL": torch.bool,
-    "U8": torch.uint8,
-    "I8": torch.int8,
-    "I16": torch.int16,
-    "I32": torch.int32,
-    "I64": torch.int64,
-    "F16": torch.float16,
-    "BF16": torch.bfloat16,
-    "F32": torch.float32,
-    "F64": torch.float64,
-    "F8_E4M3": torch.float8_e4m3fn,
-    "F8_E5M2": torch.float8_e5m2,
-}
 logger = logging.getLogger(__name__)
 _CACHE_BATCH_BYTES = 1024**3
 _CacheRanges = dict[tuple[str, tuple[int, int, int]], list[tuple[int, int]]]
@@ -131,6 +119,26 @@ class ResolvedStream:
     pipeline: bool = False
     checkpoint_adapter: object | None = None
 
+    def content_metadata(self) -> dict[str, object]:
+        """Exclude local cache paths and timestamps from the shared identity."""
+        driver = type(self.checkpoint_adapter)
+        qualified = f"{driver.__module__}.{driver.__qualname__}" if self.checkpoint_adapter is not None else None
+        return {
+            "binding": self.binding,
+            "declaration": asdict(self.source),
+            "checkpoint_format": qualified,
+            "files": [
+                {
+                    "relative": file.relative,
+                    "size": file.size,
+                    "header": file.header_digest,
+                    "revision": file.revision,
+                    "selected": [(header.key, header.name) for header in file.tensors],
+                }
+                for file in self.files
+            ],
+        }
+
 
 def _serialized_quantization(path: Path) -> bool:
     """Check the source configuration once per checkpoint directory."""
@@ -159,15 +167,12 @@ class Preflight:
 
 
 def _natural_key(value: str) -> tuple[tuple[int, str | int], ...]:
-    """Sort shard suffixes numerically without introducing another regex import."""
-    chunks: list[tuple[int, str | int]] = []
+    """Sort shard suffixes numerically."""
+    parts: list[tuple[int, str | int]] = []
     for numeric, chars in groupby(value, str.isdigit):
         part = "".join(chars)
-        if numeric:
-            chunks.append((1, int(part)))
-        else:
-            chunks.append((0, part))
-    return tuple(chunks)
+        parts.append((int(numeric), int(part) if numeric else part))
+    return tuple(parts)
 
 
 def _selected(source: WeightSource, key: str) -> bool:
@@ -182,76 +187,12 @@ def _stream_headers(stream: ResolvedStream) -> Iterator[TensorHeader]:
     return chain.from_iterable(file.tensors for file in stream.files)
 
 
-def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    """Reject repeated safetensors header keys instead of silently losing entries."""
-    result: dict[str, Any] = {}
-    for name, value in pairs:
-        if name in result:
-            raise ValueError(f"duplicate header key {name!r}")
-        result[name] = value
-    return result
-
-
-def _headers(path: Path) -> tuple[dict[str, TensorHeader], int, tuple[int, int, int], str]:
-    """Read only the length prefix and JSON header, validating its complete extent."""
-    try:
-        with path.open("rb") as handle:
-            stat = path.stat()
-            length_bytes = handle.read(8)
-            if len(length_bytes) != 8:
-                raise ValueError("missing safetensors length prefix")
-            length = int.from_bytes(length_bytes, "little")
-            if length > 100_000_000 or length > stat.st_size - 8:
-                raise ValueError("invalid safetensors header length")
-            raw = handle.read(length)
-        header = json.loads(raw, object_pairs_hook=_unique_object)
-        if not isinstance(header, dict):
-            raise ValueError("safetensors header must be an object")
-        result = {}
-        extents = []
-        for key, info in header.items():
-            if key == "__metadata__":
-                if not isinstance(info, dict) or any(not isinstance(value, str) for value in info.values()):
-                    raise ValueError("invalid safetensors metadata")
-                continue
-            if not isinstance(info, dict):
-                raise ValueError(f"invalid tensor header {key!r}")
-            shape, offsets = info.get("shape"), info.get("data_offsets")
-            dtype_name = info.get("dtype")
-            dtype = _DTYPES.get(dtype_name) if isinstance(dtype_name, str) else None
-            if (
-                dtype is None
-                or not isinstance(shape, list)
-                or any(type(size) is not int or size < 0 for size in shape)
-                or not isinstance(offsets, list)
-                or len(offsets) != 2
-                or any(type(offset) is not int or offset < 0 for offset in offsets)
-            ):
-                raise ValueError(f"unsupported or malformed tensor header {key!r}")
-            element_size = dtype.itemsize
-            if offsets[1] - offsets[0] != math.prod(shape) * element_size:
-                raise ValueError(f"invalid tensor byte extent {key!r}")
-            extents.append(tuple(offsets))
-            result[key] = TensorHeader(key, key, tuple(shape), dtype, 8 + length + offsets[0])
-        cursor = 0
-        for begin, end in sorted(extents):
-            if begin != cursor:
-                raise ValueError("overlapping or incomplete tensor payload extents")
-            cursor = end
-        if cursor != stat.st_size - 8 - length:
-            raise ValueError("tensor payload size does not match file extent")
-        return result, stat.st_size, (stat.st_ino, stat.st_mtime_ns, stat.st_size), hashlib.sha256(raw).hexdigest()
-    except (OSError, ValueError, TypeError) as exc:
-        raise PreflightError(f"cannot read safetensors header: {exc}", where=str(path)) from exc
-
-
 @dataclass(frozen=True)
 class _ViewStep:
     """Map output logical indices back through one metadata operation."""
 
     before: torch.Tensor
     after: torch.Tensor
-    logical_identity: bool = False
 
 
 @dataclass(frozen=True)
@@ -313,8 +254,6 @@ def _source_indices(plan: _SlicePlan, start: int, stop: int) -> torch.Tensor:
     """Invert a bounded logical-output tile without constructing a source mask."""
     indices = torch.arange(start, stop, dtype=torch.int64)
     for step in reversed(plan.steps):
-        if step.logical_identity:
-            continue
         remaining = indices
         offsets = torch.full_like(indices, step.after.storage_offset() - step.before.storage_offset())
         for size, stride in reversed(tuple(zip(step.after.shape, step.after.stride()))):
@@ -342,8 +281,6 @@ def _regular_intervals(plan: _SlicePlan) -> list[tuple[int, int]] | None:
     """Return selected source spans, or None when composition needs the element-index fallback."""
     intervals = [(0, plan.meta.numel())]
     for step in reversed(plan.steps):
-        if step.logical_identity:
-            continue
         before, after = step.before, step.after
         if (
             before.shape == after.shape
@@ -427,7 +364,6 @@ class LazyTensor(torch.Tensor):
     def __init__(self, plan: _SlicePlan, read: Callable[[_SlicePlan], torch.Tensor]) -> None:
         """Retain only a meta view and a Loader-owned materialization callback."""
         self._plan = plan
-        self._meta = plan.meta
         self._read = read
 
     @classmethod
@@ -449,11 +385,15 @@ class LazyTensor(torch.Tensor):
             or op in _VIEW_OPS
             and (op != "aten._to_copy.default" or torch.device(kwargs.get("device") or "cpu").type == "cpu")
         ):
-            meta_args = tree_map(lambda value: value._meta if isinstance(value, LazyTensor) else value, args)
+
+            def metadata(value: Any) -> Any:
+                return value._plan.meta if isinstance(value, LazyTensor) else value
+
+            meta_args = tree_map(metadata, args)
             if meta_copy:
                 func(*meta_args, **kwargs)
                 return args[0]
-            meta_kwargs = tree_map(lambda value: value._meta if isinstance(value, LazyTensor) else value, kwargs)
+            meta_kwargs = tree_map(metadata, kwargs)
             if op == "aten._to_copy.default":
                 meta_kwargs = {**meta_kwargs, "device": torch.device("meta")}
             meta_result = func(*meta_args, **meta_kwargs)
@@ -461,7 +401,8 @@ class LazyTensor(torch.Tensor):
             parent = next(value for value in tree_flatten(args)[0] if isinstance(value, LazyTensor))
             identity = op in {"aten._to_copy.default", "aten.clone.default"}
             layouts: list[torch.Tensor | None] = [None] * len(leaves)
-            parent_layout = parent._plan.layout
+            prior = parent._plan
+            parent_layout = prior.layout
             if parent_layout is not None:
                 if identity:
                     layouts = [parent_layout]
@@ -487,8 +428,8 @@ class LazyTensor(torch.Tensor):
                 plan = _SlicePlan(
                     value,
                     layout,
-                    parent._plan.steps + (_ViewStep(parent._meta, value, identity),),
-                    parent._plan.dtypes + ((value.dtype,) if op == "aten._to_copy.default" else ()),
+                    prior.steps if identity else prior.steps + (_ViewStep(prior.meta, value),),
+                    prior.dtypes + ((value.dtype,) if op == "aten._to_copy.default" else ()),
                 )
                 wrapped.append(LazyTensor(plan, parent._read))
             return tree_unflatten(wrapped, spec)
@@ -522,7 +463,7 @@ def _materialize(value: Any) -> Any:
 
 def _lazy_cat(values: tuple[torch.Tensor, ...], dim: int) -> LazyTensor:
     """Concatenate metadata and read only selected parent runs after downstream views."""
-    metas = tuple(value._meta if isinstance(value, LazyTensor) else value.to(device="meta") for value in values)
+    metas = tuple(value._plan.meta if isinstance(value, LazyTensor) else value.to(device="meta") for value in values)
     meta = torch.cat(metas, dim=dim)
     dim %= meta.ndim
     inner = math.prod(meta.shape[dim + 1 :])
@@ -547,16 +488,12 @@ def _lazy_cat(values: tuple[torch.Tensor, ...], dim: int) -> LazyTensor:
                 for begin, end in _contiguous_runs(ordered):
                     first, length = int(ordered[begin]), end - begin
                     if isinstance(value, LazyTensor):
-                        flat = value._meta.reshape(-1)
+                        flat = value._plan.meta.reshape(-1)
                         region = flat.narrow(0, first, length)
                         selected_plan = _SlicePlan(
                             region,
                             None,
-                            value._plan.steps
-                            + (
-                                _ViewStep(value._meta, flat, False),
-                                _ViewStep(flat, region, False),
-                            ),
+                            value._plan.steps + (_ViewStep(value._plan.meta, flat), _ViewStep(flat, region)),
                             value._plan.dtypes,
                         )
                         part = value._read(selected_plan)
@@ -577,7 +514,7 @@ def lazy_transform(
     """Defer an indivisible final transform so only one target's payload is live."""
     if not any(isinstance(value, LazyTensor) for value in inputs):
         return operation(*(value.to(device) if device is not None else value for value in inputs))
-    metas = tuple(value._meta if isinstance(value, LazyTensor) else value.to(device="meta") for value in inputs)
+    metas = tuple(value._plan.meta if isinstance(value, LazyTensor) else value.to(device="meta") for value in inputs)
     meta = operation(*metas)
 
     def read(plan: _SlicePlan) -> torch.Tensor:
@@ -616,7 +553,7 @@ def _cast_rule_values(
     values: Mapping[str, torch.Tensor], table: RuleTable, stage: torch.dtype, device_type: str
 ) -> Iterator[tuple[str, torch.Tensor]]:
     """Apply identical rounding to preflight metadata and transformed writer values."""
-    from vllm_omni.diffusion.weight_management.loader.rules.execution import value_dtype
+    from .rules.execution import value_dtype
 
     for name, tensor in values.items():
         if tensor.is_floating_point():
@@ -649,7 +586,6 @@ class NativeReader:
         self._read_components: dict[tuple[int, str], str] = {}
         self._quantized_components: frozenset[str] = frozenset()
         self._quantized_roots: tuple[str, ...] = ()
-        self._synchronous_keys: set[tuple[int, str]] = set()
         self._natural_bindings: set[tuple[str, bool]] = set()
         self._reclaimer: ThreadPoolExecutor | None = None
         self._pending_release: Future[None] | None = None
@@ -665,14 +601,7 @@ class NativeReader:
         quantized = (
             component in self._quantized_components
             if component is not None
-            else any(
-                not prefix
-                or not root
-                or prefix == root
-                or prefix.startswith(root + ".")
-                or root.startswith(prefix + ".")
-                for root in self._quantized_roots
-            )
+            else any(_contains(root, prefix) or _contains(prefix, root) for root in self._quantized_roots)
         )
         if (
             self._synchronous
@@ -795,8 +724,7 @@ class NativeReader:
                     index_path = Path(root) / index
                     if index_path.is_file():
                         json.loads(index_path.read_text(encoding="utf-8"), object_pairs_hook=_unique_object)
-            paths = list(dict.fromkeys(paths))
-            return Path(root), tuple(sorted((Path(path) for path in paths), key=lambda path: _natural_key(str(path))))
+            return Path(root), tuple(map(Path, dict.fromkeys(paths)))
         except PreflightError:
             raise
         except Exception as exc:
@@ -911,9 +839,7 @@ class NativeReader:
         self._quantized_roots = tuple(
             root for name in self._quantized_components for root in catalog.entries[name].roots
         )
-        canonical: dict[int, str] = {}
-        for path, module in modules.items():
-            canonical.setdefault(id(module), path)
+        canonical = _canonical(modules)
         sources_by_name = {
             tensor.name: tensor.source for component in catalog.entries.values() for tensor in component.tensors
         }
@@ -933,8 +859,8 @@ class NativeReader:
             ]
             table = None
             if declaration.rules is not None:
-                from vllm_omni.diffusion.weight_management.loader.rules import resolve_table
-                from vllm_omni.diffusion.weight_management.loader.rules.execution import configuration
+                from .rules import resolve_table
+                from .rules.execution import configuration
 
                 table = resolve_table(declaration.rules)
                 rule_configs[binding] = {
@@ -1029,24 +955,23 @@ class NativeReader:
             tp_rank = get_tensor_model_parallel_rank()
         if getattr(parallel, "enable_expert_parallel", False):
             raise PreflightError("native reader does not support expert-parallel checkpoints")
-        from vllm_omni.diffusion.weight_management.loader.adapters.types import manifest_identity
+        from .adapters.types import manifest_identity
 
         for stream in streams:
             for file in stream.files:
                 for header in file.tensors:
-                    name = f"{stream.binding}.{header.name}" if stream.binding else header.name
+                    name = _join(stream.binding, header.name)
                     owners = [
                         (len(root), component)
                         for component, entry in catalog.entries.items()
                         for root in entry.roots
-                        if not root or name == root or name.startswith(root + ".")
+                        if _contains(root, name)
                     ]
                     if not owners:
                         continue
                     component = max(owners)[1]
                     self._read_components[id(file), header.key] = component
                     if component in self._quantized_components:
-                        self._synchronous_keys.add((id(file), header.key))
                         self._natural_bindings.add((stream.binding, stream.pipeline))
                     elif self._threads(stream.source, stream.binding, component=component) is not None:
                         self._threaded_files.add(file.path)
@@ -1102,31 +1027,7 @@ class NativeReader:
                     "shard_group": asdict(entry.decl.shard_group) if entry.decl.shard_group is not None else None,
                     "loader_rules_version": 1,
                     **({"adapters": component_adapters} if component_adapters else {}),
-                    "sources": [
-                        {
-                            "binding": stream.binding,
-                            "declaration": asdict(stream.source),
-                            "checkpoint_format": None
-                            if stream.checkpoint_adapter is None
-                            else ".".join(
-                                (
-                                    type(stream.checkpoint_adapter).__module__,
-                                    type(stream.checkpoint_adapter).__qualname__,
-                                )
-                            ),
-                            "files": [
-                                {
-                                    "relative": file.relative,
-                                    "size": file.size,
-                                    "header": file.header_digest,
-                                    "revision": file.revision,
-                                    "selected": [(header.key, header.name) for header in file.tensors],
-                                }
-                                for file in stream.files
-                            ],
-                        }
-                        for stream in relevant
-                    ],
+                    "sources": [stream.content_metadata() for stream in relevant],
                 }
             )
         return identities
@@ -1135,7 +1036,7 @@ class NativeReader:
         """Use existing per-component quantization dispatch with exact native drivers."""
         if not isinstance(stream.source, WeightSource):
             return stream
-        from vllm_omni.diffusion.weight_management.loader.checkpoint_formats import (
+        from .checkpoint_formats import (
             adapt_checkpoint,
             register_builtin_formats,
         )
@@ -1163,7 +1064,7 @@ class NativeReader:
             if not pipeline and binding in self.rules
             else self._values(binding, self.streams, pipeline=pipeline)
         )
-        ordered = self._synchronous or self._unit_order or (binding, pipeline) in self._natural_bindings
+        ordered = self._synchronous or (binding, pipeline) in self._natural_bindings
         order_key = partial(self._order_key, binding)
         names: Iterable[str] = values
         if pipeline and (ordered or (self.adapters is not None and self.adapters.assignments)):
@@ -1194,7 +1095,7 @@ class NativeReader:
         meta: bool = False,
     ) -> dict[str, torch.Tensor]:
         """Choose raw source winners, adapt checkpoint formats, then attach deltas."""
-        from vllm_omni.diffusion.weight_management.loader.checkpoint_formats import adapt_checkpoint
+        from .checkpoint_formats import adapt_checkpoint
 
         selected = [stream for stream in streams if stream.binding == binding and stream.pipeline == pipeline]
         winners = {header.name: index for index, stream in enumerate(selected) for header in _stream_headers(stream)}
@@ -1237,7 +1138,7 @@ class NativeReader:
         Return Unit position then natural checkpoint-name order, with unmatched
         names after every planned Unit. An empty root matches the whole model.
         """
-        path = f"{binding}.{name}" if binding else name
+        path = _join(binding, name)
         while path not in self._unit_order and path:
             path = path.rpartition(".")[0]
         return self._unit_order.get(path, len(self._unit_order)), _natural_key(name)
@@ -1246,7 +1147,7 @@ class NativeReader:
         self, binding: str, streams: tuple[ResolvedStream, ...] | list[ResolvedStream], *, meta: bool = False
     ) -> dict[str, torch.Tensor]:
         """Apply rules to source winners using only meta/lazy values until a final copy."""
-        from vllm_omni.diffusion.weight_management.loader.rules.execution import convert_keys, transform_values
+        from .rules.execution import convert_keys, transform_values
 
         table, stage = self.rules[binding]
         values = self._values(binding, streams, meta=meta)
@@ -1289,7 +1190,7 @@ class NativeReader:
         """Validate every target and merge assignment headers before any writing."""
         if self.adapters is None or not self.adapters.manifests:
             return streams
-        from vllm_omni.diffusion.weight_management.loader.adapters.types import Difference
+        from .adapters.types import Difference
 
         headers = self._adapter_headers(streams)
         errors = []
@@ -1337,7 +1238,7 @@ class NativeReader:
                         f"{name}: adapter shape {operation.entry.shape} differs from checkpoint {header.shape}"
                     )
         tensors = {
-            f"{path}.{name}" if path else name: tensor
+            _join(path, name): tensor
             for path, module in modules.items()
             for name, tensor in chain(module.named_parameters(recurse=False), module.named_buffers(recurse=False))
         }
@@ -1402,27 +1303,23 @@ class NativeReader:
         self, file: ResolvedFile, header: TensorHeader, *, binding: str = "", meta: bool = False, fuse: bool = True
     ) -> torch.Tensor:
         """Attach pending fusion at the shared source seam, before rules and TP views."""
-        name = f"{binding}.{header.name}" if binding else header.name
+        name = _join(binding, header.name)
         operations = () if self.adapters is None or not fuse else self.adapters.operations.get(name, ())
         stage = self.stage_dtypes.get(binding, self.ctx.od_config.dtype) if operations else header.dtype
         dtype = (
             stage if any(operation.format.name in ("diffusers", "kohya") for operation in operations) else header.dtype
         )
         tensor = torch.empty(header.shape, device="meta", dtype=dtype)
-        return (
-            tensor
-            if meta
-            else LazyTensor(
-                _SlicePlan(tensor, tensor),
-                partial(self._read_source, file, header, name, stage=stage)
-                if fuse
-                else partial(self._read, file, header),
-            )
-        )
+        if meta:
+            return tensor
+        read = partial(self._read, file, header)
+        if operations:
+            read = partial(self._read_source, header, name, stage=stage, read=read)
+        return LazyTensor(_SlicePlan(tensor, tensor), read)
 
     def _fuse_formatted(self, binding: str, name: str, value: torch.Tensor) -> torch.Tensor:
         """Fuse in the format adapter's output coordinates before rule and TP views."""
-        full_name = f"{binding}.{name}" if binding else name
+        full_name = _join(binding, name)
         if self.adapters is None or not self.adapters.operations.get(full_name):
             return value
         if not isinstance(value, LazyTensor):
@@ -1430,29 +1327,18 @@ class NativeReader:
         meta = torch.empty(value.shape, dtype=value.dtype, device="meta")
         header = TensorHeader(name, name, tuple(meta.shape), meta.dtype)
 
-        def read(plan: _SlicePlan) -> torch.Tensor:
-            """Apply configured fusion when this output selection is materialized."""
-
-            def source(selected: _SlicePlan) -> torch.Tensor:
-                """Compose the selected view with the captured lazy source before reading."""
-                return value._read(
-                    replace(
-                        selected,
-                        layout=None,
-                        steps=value._plan.steps + selected.steps,
-                        dtypes=value._plan.dtypes + selected.dtypes,
-                    )
+        def source(selected: _SlicePlan) -> torch.Tensor:
+            return value._read(
+                replace(
+                    selected,
+                    layout=None,
+                    steps=value._plan.steps + selected.steps,
+                    dtypes=value._plan.dtypes + selected.dtypes,
                 )
-
-            return self._read_source(
-                None,
-                header,
-                full_name,
-                plan,
-                stage=self.stage_dtypes.get(binding, self.ctx.od_config.dtype),
-                read=source,
             )
 
+        stage = self.stage_dtypes.get(binding, self.ctx.od_config.dtype)
+        read = partial(self._read_source, header, full_name, stage=stage, read=source)
         return LazyTensor(_SlicePlan(meta, meta), read)
 
     def read_adapter(self, reference: TensorRef, device: torch.device) -> torch.Tensor:
@@ -1462,26 +1348,22 @@ class NativeReader:
 
     def _read_source(
         self,
-        file: ResolvedFile | None,
         header: TensorHeader,
         name: str,
         plan: _SlicePlan,
         *,
         stage: torch.dtype,
-        read: Callable[[_SlicePlan], torch.Tensor] | None = None,
+        read: Callable[[_SlicePlan], torch.Tensor],
     ) -> torch.Tensor:
         """Fuse only consumed views and preserve format rounding before lazy conversions."""
         operations = () if self.adapters is None else self.adapters.operations.get(name, ())
         if self._closed:
             raise LifecycleError("native reader is closed")
-        if read is None:
-            assert file is not None
-            read = partial(self._read, file, header)
         if not operations:
             return read(plan)
         if plan.meta.numel() == 0:
             return torch.empty(plan.meta.shape, dtype=plan.meta.dtype)
-        from vllm_omni.diffusion.weight_management.loader.adapters.types import LowRank
+        from .adapters.types import LowRank
 
         raw = replace(plan, meta=plan.meta.to(dtype=header.dtype), dtypes=())
         weight = read(raw).to(device=self.ctx.device)
@@ -1572,11 +1454,8 @@ class NativeReader:
             self._pending_release = self._reclaimer.submit(self._release_cache, self._cache_files)
             self._cache_files = {}
             self._cache_bytes = 0
-        if (
-            file.path in self._threaded_files
-            and not self._synchronous
-            and (id(file), header.key) not in self._synchronous_keys
-        ):
+        component = self._read_components.get((id(file), header.key))
+        if file.path in self._threaded_files and not self._synchronous and component not in self._quantized_components:
             assert self._executor is not None
             result = self._executor.submit(copy_context().run, self._read_sync, file, header, plan).result()
         else:
@@ -1585,7 +1464,7 @@ class NativeReader:
             log_event(
                 logger,
                 "meta_materialized",
-                component=self._read_components.get((id(file), header.key), "unknown"),
+                component=component if component is not None else "unknown",
                 bytes=result.numel() * result.element_size(),
             )
         return result
@@ -1612,33 +1491,31 @@ class NativeReader:
                     return value.permute(tuple(order.index(dim) for dim in range(value.ndim)))
                 result = torch.empty(plan.meta.numel(), dtype=plan.meta.dtype)
 
-                def read_region(region: tuple[int | slice, ...]) -> torch.Tensor:
-                    raw = source[region]
-                    value = _convert(raw, plan.dtypes).reshape(-1)
-                    if raw.numel() * header.dtype.itemsize >= mmap.PAGESIZE:
-                        view = raw if file.format == "torch" else torch.empty(header.shape, device="meta")[region]
-                        self._record_read(file, header, view)
-                    return value
+                def copy_interval(target: torch.Tensor, start: int, stop: int) -> None:
+                    cursor = 0
+                    for region, length in _interval_selections(start, stop, header.shape):
+                        raw = source[region]
+                        target[cursor : cursor + length] = _convert(raw, plan.dtypes).reshape(-1)
+                        if raw.numel() * header.dtype.itemsize >= mmap.PAGESIZE:
+                            view = raw if file.format == "torch" else torch.empty(header.shape, device="meta")[region]
+                            self._record_read(file, header, view)
+                            del view
+                        del raw
+                        cursor += length
 
                 intervals = _regular_intervals(plan)
                 if intervals is not None:
                     cursor = 0
                     for begin, end in intervals:
-                        for region, length in _interval_selections(begin, end, header.shape):
-                            result[cursor : cursor + length] = read_region(region)
-                            cursor += length
-                    return result.reshape(plan.meta.shape)
-                for start, stop, indices in _tiles(plan):
-                    indices, permutation = indices.sort()
-                    tile = torch.empty(stop - start, dtype=plan.meta.dtype)
-                    for begin, end in _contiguous_runs(indices):
-                        cursor = begin
-                        for region, length in _interval_selections(
-                            int(indices[begin]), int(indices[end - 1]) + 1, header.shape
-                        ):
-                            tile[cursor : cursor + length] = read_region(region)
-                            cursor += length
-                    result[start + permutation] = tile
+                        copy_interval(result[cursor:], begin, end)
+                        cursor += end - begin
+                else:
+                    for start, stop, indices in _tiles(plan):
+                        indices, permutation = indices.sort()
+                        tile = torch.empty(stop - start, dtype=plan.meta.dtype)
+                        for begin, end in _contiguous_runs(indices):
+                            copy_interval(tile[begin:end], int(indices[begin]), int(indices[end - 1]) + 1)
+                        result[start + permutation] = tile
                 return result.reshape(plan.meta.shape)
         except PreflightError:
             raise
@@ -1688,6 +1565,5 @@ class NativeReader:
         self._read_components.clear()
         self._quantized_components = frozenset()
         self._quantized_roots = ()
-        self._synchronous_keys.clear()
         self._natural_bindings.clear()
         self.adapters = None

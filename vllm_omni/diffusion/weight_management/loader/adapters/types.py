@@ -13,9 +13,11 @@ from typing import Protocol
 import torch
 
 from vllm_omni.diffusion.model_loader.construct import WeightSource
-from vllm_omni.diffusion.weight_management.components import AdapterLocation, ComponentCatalog
-from vllm_omni.diffusion.weight_management.errors import PreflightError
-from vllm_omni.diffusion.weight_management.loader.reader import ResolvedFile, TensorHeader, _headers
+
+from ...components import AdapterLocation, ComponentCatalog
+from ...errors import PreflightError
+from ..checkpoint import read_safetensors
+from ..reader import ResolvedFile, TensorHeader
 
 
 @dataclass(frozen=True)
@@ -136,15 +138,11 @@ class PreparedAdapters:
 
 def references(path: Path) -> tuple[dict[str, TensorRef], dict[str, str]]:
     """Read validated safetensors headers and their small string metadata only."""
-    import json
-
-    headers, size, stamp, digest = _headers(path)
-    with path.open("rb") as handle:
-        length = int.from_bytes(handle.read(8), "little")
-        metadata = json.loads(handle.read(length)).get("__metadata__", {})
+    tensors, stamp, digest, metadata = read_safetensors(path)
+    headers = tuple(TensorHeader(key, key, t.shape, t.dtype, t.data_offset) for key, t in tensors.items())
     revision = next((path.parts[index + 1] for index, part in enumerate(path.parts[:-1]) if part == "snapshots"), None)
-    file = ResolvedFile(str(path.absolute()), path.name, size, stamp, digest, tuple(headers.values()), revision)
-    return {key: TensorRef(file, header) for key, header in headers.items()}, metadata
+    file = ResolvedFile(str(path.absolute()), path.name, stamp[2], stamp, digest, headers, revision)
+    return {h.key: TensorRef(file, h) for h in headers}, metadata
 
 
 def manifest_identity(manifest: AdapterManifest) -> dict[str, object]:

@@ -11,10 +11,10 @@ from typing import Protocol
 import torch
 from torch import nn
 
-from vllm_omni.diffusion.weight_management.components import ComponentCatalog, TensorDecl
-from vllm_omni.diffusion.weight_management.errors import ConstructionError, WriteError
-from vllm_omni.diffusion.weight_management.interfaces import WritePartition
-from vllm_omni.diffusion.weight_management.loader.manifest import WriteGroup
+from ..components import ComponentCatalog, TensorDecl
+from ..errors import ConstructionError, WriteError
+from ..interfaces import WritePartition
+from .manifest import WriteGroup
 
 
 @dataclass(frozen=True)
@@ -180,12 +180,10 @@ class QuantizationPlan:
         for path, module in modules.items():
             paths.setdefault(id(module), []).append(path)
         self.layers: list[QuantLayer] = []
-        seen: set[int] = set()
         preweights: set[int] = set()
-        for path, module in modules.items():
-            if id(module) in seen:
-                continue
-            seen.add(id(module))
+        for aliases in paths.values():
+            path = aliases[0]
+            module = modules[path]
             spec = quant_output_specs(module)
             if spec is None:
                 continue
@@ -198,7 +196,7 @@ class QuantizationPlan:
                 parameter.weight_loader = loaders[name]
             LAYERWISE_INFO.pop(module, None)
             self.layers.append(
-                QuantLayer(path, tuple(paths[id(module)][1:]), module, module.quant_method, spec, parameters, loaders)
+                QuantLayer(path, tuple(aliases[1:]), module, module.quant_method, spec, parameters, loaders)
             )
 
     @property

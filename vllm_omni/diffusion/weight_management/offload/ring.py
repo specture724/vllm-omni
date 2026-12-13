@@ -2,11 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Two-position Transport rings with actual-order successor learning."""
 
-from vllm_omni.diffusion.weight_management.errors import RuntimeFault
-from vllm_omni.diffusion.weight_management.offload.plan import PlacementPlan, Transport
-from vllm_omni.diffusion.weight_management.offload.transfer import UnitTransfer
-from vllm_omni.diffusion.weight_management.offload.transport import load_unit
+from functools import partial
+
 from vllm_omni.platforms import current_omni_platform
+
+from ..errors import RuntimeFault
+from .plan import PlacementPlan, Transport
+from .transfer import UnitTransfer, complete
+from .transport import load_unit
 
 
 class BlockRing:
@@ -79,19 +82,11 @@ class BlockRing:
 
     def clear(self, *, keep_done: bool = False) -> None:
         """Detach identities, preserving compute dependencies when assembly may continue."""
-        failures: list[BaseException] = []
         try:
-            for unit_id in self._residents:
-                if unit_id is not None:
-                    try:
-                        self._transfer.detach(unit_id)
-                    except BaseException as exc:
-                        failures.append(exc)
+            complete(partial(self._transfer.detach, key) for key in self._residents if key is not None)
         finally:
             self._residents[:] = [None, None]
             if not keep_done:
                 self._done[:] = [False, False]
             self._previous = None
             self._previous_position = None
-        if failures:
-            raise next((exc for exc in failures if not isinstance(exc, Exception)), failures[0])

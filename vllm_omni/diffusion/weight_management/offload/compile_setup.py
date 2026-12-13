@@ -17,16 +17,17 @@ from vllm_omni.diffusion.compile import (
     register_component_residency,
     resolve_compile_mode,
 )
-from vllm_omni.diffusion.weight_management.components import (
+
+from ..components import (
     ComponentCatalog,
     component_paths,
     fully_resident,
     pipeline_of,
     repeated_block_paths,
 )
-from vllm_omni.diffusion.weight_management.interfaces import OffloadRuntime, StartupContext
-from vllm_omni.diffusion.weight_management.offload.discovery import _expand_containers
-from vllm_omni.diffusion.weight_management.startup import ResourceKind, ResourceLedger
+from ..interfaces import OffloadRuntime, StartupContext
+from ..startup import ResourceKind, ResourceLedger
+from .discovery import _expand_containers
 
 logger = logging.getLogger(__name__)
 

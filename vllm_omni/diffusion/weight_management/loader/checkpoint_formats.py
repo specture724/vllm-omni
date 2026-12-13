@@ -10,7 +10,7 @@ from typing import Any
 
 import torch
 
-from vllm_omni.diffusion.weight_management.errors import PreflightError
+from ..errors import PreflightError
 
 FormatDriver = Callable[[Any, Iterable[tuple[str, torch.Tensor]]], Iterable[tuple[str, torch.Tensor]]]
 _DRIVERS: dict[type, FormatDriver] = {}
@@ -41,7 +41,8 @@ def adapt_checkpoint(adapter: object, values: Iterable[tuple[str, torch.Tensor]]
 def _fp8(adapter: Any, values: Iterable[tuple[str, torch.Tensor]]) -> Iterable[tuple[str, torch.Tensor]]:
     """Reuse ModelOpt FP8 mapping/dequantization, deferring each output's values."""
     from vllm_omni.diffusion.model_loader.checkpoint_adapters.modelopt import _AdaptState
-    from vllm_omni.diffusion.weight_management.loader.reader import lazy_transform
+
+    from .reader import lazy_transform
 
     adapter = copy.copy(adapter)
     original = adapter._dequantize_weight

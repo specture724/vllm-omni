@@ -9,7 +9,7 @@ and leaves ownership/dtype rejection to ComponentCatalog.require_complete()."""
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from operator import attrgetter
@@ -19,7 +19,8 @@ import torch
 from torch import nn
 
 from vllm_omni.diffusion.models.interface import SupportsComponentDiscovery
-from vllm_omni.diffusion.weight_management.components import (
+
+from ..components import (
     _CATALOGS,
     _DECLARATIONS,
     AdapterLocation,
@@ -33,10 +34,10 @@ from vllm_omni.diffusion.weight_management.components import (
     TensorDecl,
     TransientNeed,
 )
-from vllm_omni.diffusion.weight_management.errors import ConstructionError
+from ..errors import ConstructionError
 
 if TYPE_CHECKING:
-    from vllm_omni.diffusion.weight_management.loader.overlay import OverlayPlan
+    from .overlay import OverlayPlan
 
 _FALLBACK_DIT_ATTRS = ("transformer", "transformer_2", "dit", "sr_dit", "language_model", "transformer_blocks", "model")
 _FALLBACK_ENCODER_ATTRS = (
@@ -105,6 +106,39 @@ class ComponentFacts:
     finalize_replaced: tuple[str, ...] = ()
 
 
+def _declarations(pipeline: nn.Module) -> tuple[ComponentDecl, ...]:
+    declared = _DECLARATIONS.get(pipeline)
+    return _infer(pipeline) if declared is None else declared
+
+
+def _index_modules(
+    pipeline: nn.Module, declarations: Iterable[ComponentDecl]
+) -> tuple[dict[str, nn.Module], dict[str, list[str]]]:
+    """Visit declared roots first, including those behind ordinary objects."""
+    modules: dict[str, nn.Module] = {}
+    resolved: dict[str, list[str]] = {}
+    for decl in declarations:
+        paths = (decl.path,) if isinstance(decl.path, str) else decl.path
+        resolved[decl.name] = []
+        for path in paths:
+            root = _resolve(pipeline, path)
+            if isinstance(root, nn.Module):
+                resolved[decl.name].append(path)
+                for name, module in root.named_modules(prefix=path, remove_duplicate=False):
+                    modules.setdefault(name, module)
+    for name, module in pipeline.named_modules(remove_duplicate=False):
+        modules.setdefault(name, module)
+    return modules, resolved
+
+
+def _canonical(modules: Mapping[str, nn.Module]) -> dict[int, str]:
+    """The first path to each module wins, including tied subtrees."""
+    paths: dict[int, str] = {}
+    for path, module in modules.items():
+        paths.setdefault(id(module), path)
+    return paths
+
+
 def build_catalog(
     pipeline: nn.Module,
     *,
@@ -117,15 +151,11 @@ def build_catalog(
     tensor_replacements: Mapping[str, tuple[TensorDecl, ...]] | None = None,
     overlay: OverlayPlan | None = None,
 ) -> ComponentCatalog:
-    """Build and register pipeline metadata without allocating or moving model tensors.
+    """Register canonical ownership under declared or inferred component roots.
 
-    sources maps tensor paths to binding IDs, including source-backed data buffers.
-    overlay_slots and dtype_violations come from structure producers;
-    adapter_formats maps formats to supported-target predicates, or uses defaults.
-    Explicit declarations replace inference; first paths are canonical, nested roots
-    are carved, and tensorless components are absent. Raise ConstructionError for
-    invalid declarations. Ownership/dtype diagnostics are reported only when the
-    returned catalog's require_complete() raises PlanningError."""
+    Validate declaration syntax here. Defer ownership and dtype diagnostics to
+    require_complete() so callers can report them together before allocation.
+    """
     sources = sources or {}
     component_facts = component_facts or {}
     tensor_replacements = tensor_replacements or {}
@@ -137,63 +167,31 @@ def build_catalog(
         """Canonicalize only recorded overlay wrapper boundaries."""
         if not wrapped_layers:
             return path
-        from vllm_omni.diffusion.weight_management.loader.overlay import canonical_name
+        from .overlay import canonical_name
 
         return canonical_name(path, wrapper_paths, wrapper_depths)
 
-    declarations = _DECLARATIONS.get(pipeline)
-    if declarations is None:
-        declarations = _infer(pipeline)
+    declarations = _declarations(pipeline)
     source_tensor_ids = {
         id(source_value) for path in sources if isinstance(source_value := _resolve(pipeline, path), torch.Tensor)
     }
-    names: set[str] = set()
     present: dict[str, bool] = {}
     shard_groups: dict[str, ShardGroupSpec] = {}
     for decl in declarations:
         if not isinstance(decl, ComponentDecl):
             raise ConstructionError("declarations must be ComponentDecl values")
-        if not isinstance(decl.name, str) or not decl.name or decl.name in names:
+        if not isinstance(decl.name, str) or not decl.name or decl.name in present:
             raise ConstructionError("component names must be nonempty and unique")
-        names.add(decl.name)
         present[decl.name] = _validate_fields(pipeline, decl, shard_groups, adapter_formats, source_tensor_ids)
-    modules: dict[str, nn.Module] = {}
-    resolved: dict[str, list[str]] = {}
-    for decl in declarations:
-        paths = (decl.path,) if isinstance(decl.path, str) else decl.path
-        resolved[decl.name] = []
-        if not present[decl.name]:
-            continue
-        for path in paths:
-            root = _resolve(pipeline, path)
-            if isinstance(root, nn.Module):
-                resolved[decl.name].append(path)
-                for module_path, module in root.named_modules(prefix=path, remove_duplicate=False):
-                    modules.setdefault(module_path, module)
-    for module_path, module in pipeline.named_modules(remove_duplicate=False):
-        modules.setdefault(module_path, module)
-
-    canonical: dict[int, str] = {}
-    for path, module in modules.items():
-        canonical.setdefault(id(module), path)
+    modules, resolved = _index_modules(pipeline, (decl for decl in declarations if present[decl.name]))
+    canonical = _canonical(modules)
     roots = {
         name: tuple(dict.fromkeys(canonical[id(modules[path])] for path in paths)) for name, paths in resolved.items()
     }
     descendants = {
         path: {id(child) for child in modules[path].modules()} for own_roots in roots.values() for path in own_roots
     }
-    carved = {
-        name: tuple(
-            dict.fromkeys(
-                inner
-                for other, other_roots in roots.items()
-                if other != name
-                for inner in other_roots
-                if any(outer != inner and id(modules[inner]) in descendants[outer] for outer in own_roots)
-            )
-        )
-        for name, own_roots in roots.items()
-    }
+    carved_paths: dict[str, dict[str, None]] = {name: {} for name in roots}
     ownership_violations = []
     for name, own_roots in roots.items():
         for inner in own_roots:
@@ -204,6 +202,8 @@ def build_catalog(
                 for outer in other_roots
                 if outer != inner and id(modules[inner]) in descendants[outer]
             ]
+            for other, _ in enclosing:
+                carved_paths[other][inner] = None
             nearest = {
                 other
                 for other, outer in enclosing
@@ -217,7 +217,7 @@ def build_catalog(
             name
             for name, own_roots in roots.items()
             if any(id(module) in descendants[root] for root in own_roots)
-            and not any(id(module) in descendants[inner] for inner in carved[name])
+            and not any(id(module) in descendants[inner] for inner in carved_paths[name])
         )
         for path, module in modules.items()
     }
@@ -237,7 +237,7 @@ def build_catalog(
             record.paths.append(path)
             record.persistent |= persistent
 
-    component_tensors: dict[str, list[TensorDecl]] = {decl.name: [] for decl in declarations}
+    component_tensors: dict[str, list[TensorDecl]] = {name: [] for name in present}
     for record in observed.values():
         if normalize(record.module) in tensor_replacements:
             continue
@@ -247,17 +247,18 @@ def build_catalog(
             source = "declared:" + normalize(source.removeprefix("declared:"))
         if not record.persistent and source is None:
             continue
-        owners = {owner for path in paths for owner in candidates[path.rsplit(".", 1)[0] if "." in path else ""]}
+        owners = {owner for path in paths for owner in candidates[path.rpartition(".")[0]]}
         if len(owners) != 1:
             reason = "missing ownership" if not owners else f"multiple ownership {sorted(owners)}"
             ownership_violations.append(f"{reason}: {', '.join(paths)}")
             continue
         owner = next(iter(owners))
         tensor = record.tensor
+        primary, *aliases = dict.fromkeys(map(normalize, paths))
         component_tensors[owner].append(
             TensorDecl(
-                normalize(paths[0]),
-                tuple(dict.fromkeys(normalize(path) for path in paths[1:] if normalize(path) != normalize(paths[0]))),
+                primary,
+                tuple(aliases),
                 normalize(record.module),
                 "fixed_overlay"
                 if overlay is not None and id(tensor) in overlay.fixed_tensors
@@ -277,24 +278,26 @@ def build_catalog(
             ownership_violations.append(f"quantization outputs have no unique ownership: {path}")
             continue
         component_tensors[output_owners[0]].extend(tensors)
-    entries = {
-        decl.name: CatalogEntry(
+    entries = {}
+    for decl in declarations:
+        name = decl.name
+        if not component_tensors[name]:
+            continue
+        facts = component_facts.get(name, ComponentFacts())
+        entries[name] = CatalogEntry(
             decl,
-            roots[decl.name],
-            carved[decl.name],
-            tuple(component_tensors[decl.name]),
-            component_facts.get(decl.name, ComponentFacts()).rule_tables,
-            component_facts.get(decl.name, ComponentFacts()).hsdp_managed,
-            component_facts.get(decl.name, ComponentFacts()).shapes_final,
-            component_facts.get(decl.name, ComponentFacts()).finalize_replaced,
+            roots[name],
+            tuple(carved_paths[name]),
+            tuple(component_tensors[name]),
+            facts.rule_tables,
+            facts.hsdp_managed,
+            facts.shapes_final,
+            facts.finalize_replaced,
             None,
         )
-        for decl in declarations
-        if component_tensors[decl.name]
-    }
     result = ComponentCatalog(
         entries,
-        tuple(decl.name for decl in declarations if decl.name in entries),
+        tuple(entries),
         overlay_slots=overlay_slots or (() if overlay is None else overlay.overlay_slots),
         wrapped_layers=wrapped_layers,
         dynamic_lora=None if overlay is None else overlay.dynamic_lora,
@@ -354,13 +357,7 @@ def _validate_fields(
     adapter_formats: Mapping[str, Callable[[nn.Module], bool]] | None,
     source_tensor_ids: set[int],
 ) -> bool:
-    """Validate a declaration and return whether its roots contain catalog tensors.
-
-    source_tensor_ids identifies nonpersistent data across aliases; adapter_formats
-    selects target checks.
-    shard_groups records/checks same-name coordinates across declarations.
-    Raise ConstructionError for invalid fields. Tensorless declarations still get
-    syntax checks but skip checks requiring block or adapter-target subtrees."""
+    """Check syntax for all roots, and subtree constraints only for populated ones."""
 
     def fail(what: str) -> NoReturn:
         """Raise ConstructionError for this declaration with the supplied diagnostic."""

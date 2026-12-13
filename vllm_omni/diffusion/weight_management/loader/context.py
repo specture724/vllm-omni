@@ -16,12 +16,13 @@ from typing import TYPE_CHECKING, Literal
 import torch
 from torch import nn
 
-from vllm_omni.diffusion.weight_management.errors import ConstructionError, LifecycleError
-from vllm_omni.diffusion.weight_management.loader.trap import ReadTrap
+from ..errors import ConstructionError, LifecycleError
+from .trap import ReadTrap
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.model_loader.construct import WeightDeclaration
-    from vllm_omni.diffusion.weight_management.loader.checkpoint import CheckpointMetadata
+
+    from .checkpoint import CheckpointMetadata
 
 _LOCK = Lock()
 _CURRENT: StructureContext | None = None

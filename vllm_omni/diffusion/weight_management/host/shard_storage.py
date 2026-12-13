@@ -9,7 +9,6 @@ and device transport remain outside this module.
 
 from __future__ import annotations
 
-import os
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -27,7 +26,7 @@ from .layout import (
     _round_page,
     place_shard_unit,
 )
-from .local_storage import Mapping, MemoryRange, mapping_views, rebind_to_view, validate_bindings
+from .local_storage import Mapping, MemoryRange, Storage, mapping_views, rebind_live, release_mapping, validate_bindings
 from .sysapi import HostMapping, SysApi
 
 if TYPE_CHECKING:
@@ -46,24 +45,18 @@ def _outside_pages(start: int, end: int, group: ShardGroupPlacement) -> list[tup
     return [(a, b - a) for a, b in ((start, min(end, owned_start)), (max(start, owned_end), end)) if b > a]
 
 
-class ShardHostStorage:
+class ShardHostStorage(Storage):
     """Own anonymous component reservations, views and one global thin pending list."""
 
     def __init__(self, layout: HostLayout, sysapi: SysApi) -> None:
         """Reserve confirmed shard layouts without touching tensor payload pages."""
-        if not layout._bound:
-            raise LifecycleError("host layout must be bound before allocation")
+        super().__init__(layout)
         self._sysapi = sysapi
-        self._transient_bytes = layout.transient_bytes
-        self._pid = os.getpid()
-        self._closed = self._connected = self._sealed = False
         self._components = {component.component: component for component in layout.sharded}
         self._maps: dict[str, HostMapping] = {}
         self._identities: dict[str, Mapping] = {}
-        self._views: dict[str, torch.Tensor] = {}
         self._tensors: dict[str, TensorLayout] = {}
-        self._boundaries: dict[str, tuple[str, int, list[tuple[int, int]]]] = {}
-        self._notified: set[str] = set()
+        self._thin: dict[str, ShardGroupPlacement] = {}
         self._pending: list[tuple[str, int, int]] = []
         self._pending_bytes = 0
         self._threshold = max(
@@ -75,29 +68,15 @@ class ShardHostStorage:
                 mapping = sysapi.reserve(component.size) if component.size else None
                 if mapping is not None:
                     self._maps[component.component] = mapping
+                if component.cold_start == "thin":
+                    for unit in component.units:
+                        for group in unit.groups:
+                            self._thin.update((t.name, group) for t in group.layout.tensors)
+                self._tensors.update((tensor.name, tensor) for tensor in component.tensors)
                 views, identity = self._component_views(component, mapping)
                 self._views.update(views)
                 if identity is not None:
                     self._identities[component.component] = identity
-                self._tensors.update((tensor.name, tensor) for tensor in component.tensors)
-                if component.cold_start == "thin":
-                    tensors = {tensor.name: tensor for tensor in component.tensors}
-                    for unit in component.units:
-                        for group in unit.groups:
-                            for extent in group.layout.tensors:
-                                tensor = tensors[extent.name]
-                                overlap = max(
-                                    0,
-                                    min(tensor.offset + tensor.nbytes, group.owned_offset + group.owned_bytes)
-                                    - max(tensor.offset, group.owned_offset),
-                                )
-                                if 0 < overlap < tensor.nbytes:
-                                    intervals = _outside_pages(tensor.offset, tensor.offset + tensor.nbytes, group)
-                                    self._boundaries[tensor.name] = (
-                                        component.component,
-                                        sum(length for _, length in intervals),
-                                        intervals,
-                                    )
         except BaseException as error:
             views.clear()
             self.close()
@@ -106,94 +85,54 @@ class ShardHostStorage:
             raise AllocationError("shard reservation allocation failed") from error
 
     @staticmethod
+    def _interval(tensor: TensorLayout, group: ShardGroupPlacement) -> tuple[int, int]:
+        """Clip the owned segment to tensor-relative byte offsets."""
+        offset = group.owned_offset - tensor.offset
+        first = max(0, min(tensor.nbytes, offset))
+        return first, max(first, min(tensor.nbytes, offset + group.owned_bytes))
+
     def _component_views(
-        component: ShardComponentLayout, mapping: HostMapping | None
+        self, component: ShardComponentLayout, mapping: HostMapping | None
     ) -> tuple[dict[str, torch.Tensor], Mapping | None]:
         """Build full strided views, replacing thin wholly outside extents with meta."""
         views: dict[str, torch.Tensor] = {}
         identity = None
-        if mapping is not None:
-            file = LocalFileLayout(component.component, b"", component.tensors, component.size)
-            views, ranges = mapping_views(file, mapping, "shard")
-            identity = next(iter(ranges.values())).mapping
-        real = {
-            extent.name
-            for unit in component.units
-            for group in unit.groups
-            for extent in group.layout.tensors
-            if max(group.offset + extent.offset, group.owned_offset)
-            < min(group.offset + extent.offset + extent.nbytes, group.owned_offset + group.owned_bytes)
-        }
         try:
+            if mapping is not None:
+                file = LocalFileLayout(component.component, b"", component.tensors, component.size)
+                identity = mapping_views(file, mapping, "shard", views)
             for tensor in component.tensors:
-                if tensor.name not in views or (component.cold_start == "thin" and tensor.name not in real):
-                    device = "meta" if component.cold_start == "thin" else "cpu"
-                    views[tensor.name] = torch.empty_strided(
-                        tensor.shape, tensor.stride, dtype=tensor.dtype, device=device
-                    )
+                if component.cold_start == "thin":
+                    first, last = self._interval(tensor, self._thin[tensor.name])
+                    if first < last and tensor.name in views:
+                        continue
+                elif tensor.name in views:
+                    continue
+                device = "meta" if component.cold_start == "thin" else "cpu"
+                views[tensor.name] = torch.empty_strided(tensor.shape, tensor.stride, dtype=tensor.dtype, device=device)
         except BaseException:
             views.clear()
             raise
         return views, identity
 
-    def _require_live(self) -> None:
-        """Raise LifecycleError after close or across fork, before accessing mappings."""
-        if self._closed or self._pid != os.getpid():
-            raise LifecycleError("shard storage is closed or belongs to another process")
-
-    def _require_writable(self) -> None:
-        """Raise LifecycleError unless this process has connected unsealed storage."""
-        self._require_live()
-        if not self._connected or self._sealed:
-            raise LifecycleError("host writes require connected unsealed storage")
-
-    def connect_writer(self) -> None:
-        """Enter the local shard write phase without communication."""
-        self._require_live()
-        if self._connected:
-            raise LifecycleError("host writer already connected")
-        self._connected = True
-
-    def view(self, tensor_key: str) -> torch.Tensor:
-        """Return a canonical full-span or wholly outside meta target."""
-        self._require_writable()
-        try:
-            return self._views[tensor_key]
-        except KeyError as error:
-            raise WriteError("unknown shard tensor", where=tensor_key) from error
-
     def owned_interval(self, tensor_key: str) -> tuple[int, int] | None:
         """Expose authoritative thin ownership before sealing, including empty intervals."""
-        self._require_writable()
-        try:
-            tensor = self._tensors[tensor_key]
-        except KeyError as error:
-            raise WriteError("unknown shard tensor", where=tensor_key) from error
-        component = self._components[tensor.component]
-        if component.cold_start != "thin":
-            return None
-        for unit in component.units:
-            for group in unit.groups:
-                if any(extent.name == tensor_key for extent in group.layout.tensors):
-                    first = max(0, min(tensor.nbytes, group.owned_offset - tensor.offset))
-                    last = max(first, min(tensor.nbytes, group.owned_offset + group.owned_bytes - tensor.offset))
-                    return first, last
-        raise WriteError("shard tensor has no planned interval", where=tensor_key)
+        self.view(tensor_key)
+        group = self._thin.get(tensor_key)
+        return None if group is None else self._interval(self._tensors[tensor_key], group)
 
     def note_written(self, tensor_key: str) -> None:
-        """Credit completion once and reclaim synchronously at threshold.
-
-        Native Loader write coverage limits real sharded destinations in flight
-        to two globally; arbitrary callers must enforce that bound themselves.
-        """
-        self.view(tensor_key)
-        if tensor_key in self._notified:
+        """Queue pages of partially owned thin tensors once, flushing at one Unit."""
+        interval = self.owned_interval(tensor_key)
+        if interval is None or tensor_key in self._notified:
             return
         self._notified.add(tensor_key)
-        if tensor_key in self._boundaries:
-            component, credit, intervals = self._boundaries[tensor_key]
-            self._pending_bytes += credit
-            self._pending.extend((component, offset, length) for offset, length in intervals)
+        first, last = interval
+        tensor = self._tensors[tensor_key]
+        if 0 < last - first < tensor.nbytes:
+            for offset, length in _outside_pages(tensor.offset, tensor.offset + tensor.nbytes, self._thin[tensor_key]):
+                self._pending.append((tensor.component, offset, length))
+                self._pending_bytes += length
             if self._pending_bytes >= self._threshold:
                 self._flush()
 
@@ -243,27 +182,20 @@ class ShardHostStorage:
             views, identity = self._component_views(final, mapping)
             if mapping is not None:
                 target = torch.frombuffer(mapping.buffer, dtype=torch.uint8)
+                by_name = {t.name: t for t in final.tensors}
                 for unit in final.units:
                     for group in unit.groups:
                         for extent in group.layout.tensors:
-                            start = max(group.offset + extent.offset, group.owned_offset)
-                            end = min(
-                                group.offset + extent.offset + extent.nbytes, group.owned_offset + group.owned_bytes
-                            )
-                            if end > start:
-                                source = manifest.live(extent.name)[0]
-                                source_bytes = source.as_strided((extent.nbytes // source.element_size(),), (1,))
-                                source_bytes = source_bytes.view(torch.uint8)
-                                offset = start - group.offset - extent.offset
-                                target[start:end].copy_(source_bytes[offset : offset + end - start])
+                            tensor = by_name[extent.name]
+                            first, last = self._interval(tensor, group)
+                            if first < last:
+                                source = manifest.live(tensor.name)[0]
+                                source_bytes = source.as_strided((tensor.nbytes // source.element_size(),), (1,))
+                                target[tensor.offset + first : tensor.offset + last].copy_(
+                                    source_bytes.view(torch.uint8)[first:last]
+                                )
                 target = source = source_bytes = None
-            rebound: set[int] = set()
-            for tensor in final.tensors:
-                for name in (tensor.name, *tensor.aliases):
-                    for obj in manifest.live(name):
-                        if id(obj) not in rebound:
-                            rebind_to_view(obj, views[tensor.name], name)
-                            rebound.add(id(obj))
+            rebind_live(final.tensors, manifest, views)
             old_mapping = self._maps.pop(old.component, None)
             self._views.update(views)
             if mapping is not None:
@@ -276,18 +208,11 @@ class ShardHostStorage:
             self._tensors.update((tensor.name, tensor) for tensor in final.tensors)
             if old_mapping is not None:
                 self._sysapi.discard(old_mapping, 0, old.size)
-                try:
-                    old_mapping.close()
-                except BufferError:
-                    pass
+                release_mapping(old_mapping)
         except BaseException:
             target = source = source_bytes = None
             views.clear()
-            if mapping is not None:
-                try:
-                    mapping.close()
-                except BufferError:
-                    pass
+            release_mapping(mapping)
             raise
 
     def seal(self, final_manifest: FinalManifest) -> None:
@@ -309,7 +234,7 @@ class ShardHostStorage:
                         if not valid_layout(entry.shape, entry.stride):
                             raise FinalizeError("invalid final shard shape/stride", where=tensor.name)
                         nbytes = storage_span(entry.shape, entry.dtype, entry.stride)
-                        if nbytes > self._transient_bytes:
+                        if nbytes > self._layout.transient_bytes:
                             raise FinalizeError(
                                 "final shard tensor exceeds admitted transient bytes", where=tensor.name
                             )
@@ -332,7 +257,7 @@ class ShardHostStorage:
                             group.offset, group.offset + _round_page(group.layout.padded_bytes), group
                         ):
                             self._sysapi.discard(self._maps[component.component], offset, length)
-            self._sealed = True
+            self._phase = "sealed"
         except Exception as error:
             self.close()
             if isinstance(error, FinalizeError):
@@ -341,9 +266,7 @@ class ShardHostStorage:
 
     def ranges(self, unit: Unit) -> list[MemoryRange]:
         """Expose exactly each planned Unit's owned dtype-group interval in flatten order."""
-        self._require_live()
-        if not self._sealed:
-            raise LifecycleError("host ranges require sealed storage")
+        self._require("sealed", "host ranges require sealed storage")
         names = tuple(unit.tensors)
         for component in self._components.values():
             for planned in component.units:
@@ -357,22 +280,11 @@ class ShardHostStorage:
                     ]
         raise LifecycleError("Unit differs from planned shard partition")
 
-    def close(self) -> None:
-        """Drop local reservation owners; live tensor exporters keep their bytes mapped."""
-        if self._closed:
-            return
-        self._closed = True
-        if self._pid != os.getpid():
-            return
-        self._views.clear()
+    def _release(self) -> None:
         self._pending.clear()
         self._pending_bytes = 0
-        self._boundaries.clear()
-        self._notified.clear()
+        self._thin.clear()
         self._identities.clear()
         for mapping in self._maps.values():
-            try:
-                mapping.close()
-            except BufferError:
-                pass
+            release_mapping(mapping)
         self._maps.clear()

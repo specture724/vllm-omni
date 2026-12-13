@@ -12,9 +12,10 @@ import torch
 from torch import nn
 
 from vllm_omni.diffusion.model_loader.construct import WeightSource
-from vllm_omni.diffusion.weight_management.components import AdapterLocation, ComponentCatalog
-from vllm_omni.diffusion.weight_management.errors import PreflightError
-from vllm_omni.diffusion.weight_management.loader.adapters.types import (
+
+from ...components import AdapterLocation, ComponentCatalog
+from ...errors import PreflightError
+from .types import (
     AdapterEntry,
     AdapterManifest,
     AdapterReader,

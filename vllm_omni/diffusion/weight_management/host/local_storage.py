@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import mmap
 import os
 import struct
 import warnings
@@ -17,7 +16,7 @@ import torch
 from ..errors import AllocationError, FinalizeError, LifecycleError, WriteError
 from ..interfaces import storage_span, valid_layout
 from ..observability import record_host_mapping
-from .layout import HostLayout, LocalFileLayout, TensorLayout, pack_local_file
+from .layout import HostLayout, LocalFileLayout, TensorLayout, _round_page, pack_local_file
 from .sysapi import HostMapping
 
 if TYPE_CHECKING:
@@ -45,89 +44,114 @@ class MemoryRange:
     read_only: bool = False
 
 
-class PrivateHostStorage:
-    """Own writable CPU weights until runtime drops its last live tensor binding."""
+class Storage:
+    """Process-local lifecycle shared by private, sharded and composite storage."""
 
     def __init__(self, layout: HostLayout) -> None:
-        """Allocate a confirmed layout; unwind partial mappings on any failure."""
         if not layout._bound:
             raise LifecycleError("host layout must be bound before allocation")
         self._layout = layout
         self._pid = os.getpid()
-        self._closed = False
-        self._connected = False
-        self._sealed = False
-        self._maps: list[HostMapping] = []
+        self._phase = "allocated"
         self._views: dict[str, torch.Tensor] = {}
+        self._notified: set[str] = set()
+
+    def _require(self, phase: str, message: str) -> None:
+        if self._phase == "closed" or self._pid != os.getpid():
+            raise LifecycleError("host storage is closed or belongs to another process")
+        if self._phase != phase:
+            raise LifecycleError(message)
+
+    def _require_writable(self) -> None:
+        self._require("writing", "host writes require connected unsealed storage")
+
+    def connect_writer(self) -> None:
+        """Enter the write phase once."""
+        self._require("allocated", "host writer already connected")
+        self._connect_writer()
+        self._phase = "writing"
+
+    def _connect_writer(self) -> None:
+        """Local mappings are ready on allocation. Shared storage establishes its grants here."""
+
+    def view(self, tensor_key: str) -> torch.Tensor:
+        """Return a canonical writable view or a no-op meta target."""
+        self._require_writable()
+        try:
+            return self._views[tensor_key]
+        except KeyError as error:
+            raise WriteError("unknown host tensor", where=tensor_key) from error
+
+    def note_written(self, tensor_key: str) -> None:
+        """Record a Loader-verified write."""
+        self.view(tensor_key)
+        self._notified.add(tensor_key)
+
+    def close(self) -> None:
+        """Only the creating process may release backend resources."""
+        if self._phase == "closed":
+            return
+        self._phase = "closed"
+        if self._pid == os.getpid():
+            self._views.clear()
+            self._notified.clear()
+            self._release()
+
+    def _release(self) -> None:
+        raise NotImplementedError
+
+
+def release_mapping(mapping: HostMapping | None) -> None:
+    """Live exporters retain the mapping until their last tensor is released."""
+    if mapping is not None:
+        try:
+            mapping.close()
+        except BufferError:
+            pass
+
+
+def write_header(file: LocalFileLayout, mapping: HostMapping) -> None:
+    """Write the length-prefixed canonical header."""
+    mapping[:8] = struct.pack("<Q", len(file.header))
+    mapping[8 : 8 + len(file.header)] = file.header
+
+
+class PrivateHostStorage(Storage):
+    """Own writable CPU weights until runtime drops its last live tensor binding."""
+
+    def __init__(self, layout: HostLayout) -> None:
+        super().__init__(layout)
+        self._maps: list[HostMapping] = []
         self._ranges: dict[str, MemoryRange] = {}
-        self._written: set[str] = set()
-        base = None
-        views: dict[str, torch.Tensor] = {}
         try:
             for file in layout.local_files:
-                length = (file.size + mmap.PAGESIZE - 1) // mmap.PAGESIZE * mmap.PAGESIZE
-                base = HostMapping(-1, length)
+                base = HostMapping(-1, _round_page(file.size))
                 self._maps.append(base)
-                base[:8] = struct.pack("<Q", len(file.header))
-                base[8 : 8 + len(file.header)] = file.header
-                views, ranges = mapping_views(file, base, "private")
-                self._views.update(views)
-                self._ranges.update(ranges)
+                write_header(file, base)
+                mapping_views(file, base, "private", self._views, self._ranges)
+                del base  # A later allocation failure must not hold this mapping through its traceback.
         except BaseException as exc:
-            base = None
-            views.clear()
             self.close()
             if not isinstance(exc, Exception):
                 raise
             raise AllocationError("private host mapping allocation failed") from exc
-
-    def _require_live(self) -> None:
-        """Reject use after close or across fork, where DONTFORK mappings are absent."""
-        if self._closed or self._pid != os.getpid():
-            raise LifecycleError("private host storage is closed or belongs to another process")
-
-    def _require_writable(self) -> None:
-        """Require writer connection and the unsealed write phase."""
-        self._require_live()
-        if not self._connected or self._sealed:
-            raise LifecycleError("host writes require a connected, unsealed storage")
-
-    def connect_writer(self) -> None:
-        """Enter the private write phase without sockets or collective operations."""
-        self._require_live()
-        if self._connected:
-            raise LifecycleError("host writer already connected")
-        self._connected = True
-
-    def view(self, tensor_key: str) -> torch.Tensor:
-        """Return one canonical writable view, failing on unknown names or phase."""
-        self._require_writable()
-        try:
-            return self._views[tensor_key]
-        except KeyError as exc:
-            raise WriteError("unknown host tensor", where=tensor_key) from exc
 
     def owned_interval(self, tensor_key: str) -> tuple[int, int] | None:
         """Private storage owns each complete tensor."""
         self.view(tensor_key)
         return None
 
-    def note_written(self, tensor_key: str) -> None:
-        """Record a completed Loader write; this does not infer partial write coverage."""
-        self.view(tensor_key)
-        self._written.add(tensor_key)
-
     def seal(self, final_manifest: FinalManifest) -> None:
         """Verify all final host metadata and live aliases before publishing ranges."""
         self._require_writable()
         validate_host_names(self._layout, final_manifest)
         self._relayout(final_manifest)
-        validate_final(self._layout, final_manifest, self._views, self._written)
-        self._sealed = True
+        validate_final(self._layout, final_manifest, self._views, self._notified)
+        self._phase = "sealed"
 
     def _relayout(self, manifest: FinalManifest) -> None:
         """Move declared changed-layout replacements into final anonymous storage."""
-        old = {tensor.name: tensor for file in self._layout.local_files for tensor in file.tensors}
+        old = self._layout.local_tensors
         final = {entry.name: entry for entry in manifest.entries}
         changed = [
             name
@@ -165,68 +189,57 @@ class PrivateHostStorage:
                 for name in old:
                     replacement.view(name).copy_(manifest.live(name)[0])
                     replacement.note_written(name)
-                for name in old:
-                    for alias in (name, *final[name].aliases):
-                        for tensor in manifest.live(alias):
-                            rebind_to_view(tensor, replacement.view(name), alias)
-            self._views.clear()
-            self._ranges.clear()
-            for mapping in self._maps:
-                try:
-                    mapping.close()
-                except BufferError:
-                    pass
+                rebind_live((t for file in files for t in file.tensors), manifest, replacement._views)
             self._layout = layout
-            self._maps, replacement._maps = replacement._maps, []
-            self._views, replacement._views = replacement._views, {}
-            self._ranges, replacement._ranges = replacement._ranges, {}
+            self._maps, replacement._maps = replacement._maps, self._maps
+            self._views, replacement._views = replacement._views, self._views
+            self._ranges, replacement._ranges = replacement._ranges, self._ranges
         finally:
             replacement.close()
 
     def ranges(self, unit: Unit) -> list[MemoryRange]:
         """Return sorted merged Unit extents without crossing mapping boundaries."""
-        self._require_live()
-        if not self._sealed:
-            raise LifecycleError("host ranges require sealed storage")
+        self._require("sealed", "host ranges require sealed storage")
         return merged_ranges(self._ranges, unit.tensors)
 
-    def close(self) -> None:
-        """Drop local views; live model tensors retain mappings until their own release."""
-        if self._closed:
-            return
-        self._closed = True
-        self._views.clear()
+    def _release(self) -> None:
         self._ranges.clear()
-        self._written.clear()
         for mapping in self._maps:
-            try:
-                mapping.close()
-            except BufferError:
-                pass
+            release_mapping(mapping)
         self._maps.clear()
+
+
+def rebind_live(tensors: Iterable[TensorLayout], manifest: FinalManifest, views: dict[str, torch.Tensor]) -> None:
+    """Rebind each live object once, even when multiple aliases refer to it."""
+    rebound: set[int] = set()
+    for tensor in tensors:
+        for name in (tensor.name, *tensor.aliases):
+            for obj in manifest.live(name):
+                if id(obj) not in rebound:
+                    rebind_to_view(obj, views[tensor.name], name)
+                    rebound.add(id(obj))
 
 
 def mapping_views(
     file: LocalFileLayout,
     mapping: HostMapping,
     kind: Literal["private", "shared", "shard"],
+    views: dict[str, torch.Tensor],
+    ranges: dict[str, MemoryRange] | None = None,
     *,
     read_only: bool = False,
     names: frozenset[str] | None = None,
-) -> tuple[dict[str, torch.Tensor], dict[str, MemoryRange]]:
-    """Build strided views whose exported memoryview keeps their mapping alive."""
+) -> Mapping:
+    """Populate caller-owned views. The caller clears them during rollback."""
     base = view = None
-    views: dict[str, torch.Tensor] = {}
     try:
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", message="The given buffer is not writable")
             base = torch.frombuffer(mapping.buffer, dtype=torch.uint8)
         address = base.data_ptr()
-        length = (len(mapping) + mmap.PAGESIZE - 1) // mmap.PAGESIZE * mmap.PAGESIZE
+        length = _round_page(len(mapping))
         identity = Mapping(f"{kind}:{file.key}", address, length, kind)
         record_host_mapping(identity)
-        views = {}
-        ranges = {}
         for tensor in file.tensors:
             if names is not None and tensor.name not in names:
                 continue
@@ -236,20 +249,18 @@ def mapping_views(
             else:
                 view = torch.empty_strided(tensor.shape, tensor.stride, dtype=tensor.dtype)
             views[tensor.name] = view
-            ranges[tensor.name] = MemoryRange(address + tensor.offset, tensor.nbytes, identity, read_only)
-        return views, ranges
-    except BaseException:
+            if ranges is not None:
+                ranges[tensor.name] = MemoryRange(address + tensor.offset, tensor.nbytes, identity, read_only)
+        return identity
+    finally:
         base = view = None
-        views.clear()
-        del mapping
-        raise
 
 
 def validate_final(
     layout: HostLayout, final_manifest: FinalManifest, views: dict[str, torch.Tensor], written: set[str]
 ) -> None:
     """Check complete writes, final metadata and every canonical/alias binding."""
-    declared = {t.name: t for file in layout.local_files for t in file.tensors}
+    declared = layout.local_tensors
     if written != set(declared):
         raise FinalizeError(f"host tensors not fully written: {sorted(set(declared) - written)}")
     validate_bindings(declared, final_manifest, views)
@@ -257,7 +268,7 @@ def validate_final(
 
 def validate_host_names(layout: HostLayout, final_manifest: FinalManifest) -> None:
     """Check the complete host partition once before any backend publishes bindings."""
-    names = {t.name for file in layout.local_files for t in file.tensors}
+    names = set(layout.local_tensors)
     names.update(t.name for component in layout.sharded for t in component.tensors)
     entries = {entry.name: entry for entry in final_manifest.entries}
     if len(entries) != len(final_manifest.entries):

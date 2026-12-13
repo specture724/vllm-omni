@@ -6,17 +6,18 @@ from __future__ import annotations
 
 import logging
 import mmap
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
-from vllm_omni.diffusion.weight_management.errors import CommitError
-from vllm_omni.diffusion.weight_management.offload.plan import PlacementPlan
-from vllm_omni.diffusion.weight_management.startup import ResourceKind, ResourceLedger
 from vllm_omni.platforms.interface import HostRegistrationFailure, OmniPlatform
 
+from ..errors import CommitError
+from ..startup import ResourceKind, ResourceLedger
+from .plan import PlacementPlan
+
 if TYPE_CHECKING:
-    from vllm_omni.diffusion.weight_management.host.local_storage import MemoryRange
+    from ..host.local_storage import MemoryRange
 
 logger = logging.getLogger(__name__)
 
@@ -151,7 +152,6 @@ def commit_registration(
     support: tuple[bool, bool],
     ledger: ResourceLedger,
     platform: type[OmniPlatform],
-    before_register: Callable[[], None],
 ) -> RegistrationResult:
     """Register whole Units within the unique-byte limit and ledger-own each success.
 
@@ -181,7 +181,6 @@ def commit_registration(
         direct.add(unit_id)
     handles = []
     for interval in selected:
-        before_register()
         try:
             platform.register_host_range(interval.address, interval.length, read_only=interval.read_only)
         except HostRegistrationFailure:
@@ -213,7 +212,7 @@ def commit_registration(
             handle.close()
     registered_bytes = sum(handle.interval.length for handle in handles if handle.active)
     for unit_id in plan.registration_order:
-        from vllm_omni.diffusion.weight_management.observability import log_event
+        from ..observability import log_event
 
         log_event(
             logger,

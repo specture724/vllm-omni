@@ -6,8 +6,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from vllm_omni.diffusion.weight_management.interfaces import StartupContext
-from vllm_omni.diffusion.weight_management.loader.manifest import (
+from ..interfaces import StartupContext
+from .manifest import (
     ExpectedManifest,
     FinalEntry,
     FinalManifest,
@@ -26,14 +26,14 @@ __all__ = [
 ]
 
 if TYPE_CHECKING:
-    from vllm_omni.diffusion.weight_management.loader.loader import UnifiedLoader
-    from vllm_omni.diffusion.weight_management.loader.reader import Preflight
+    from .loader import UnifiedLoader
+    from .reader import Preflight
 
 
 def __getattr__(name: str) -> type[Preflight]:
     """Expose reader metadata without cycling through model-facing construction."""
     if name == "Preflight":
-        from vllm_omni.diffusion.weight_management.loader.reader import Preflight
+        from .reader import Preflight
 
         return Preflight
     raise AttributeError(name)
@@ -41,6 +41,6 @@ def __getattr__(name: str) -> type[Preflight]:
 
 def create_loader(ctx: StartupContext) -> UnifiedLoader:
     """Return a resource-free Loader; build_structure owns construction resources."""
-    from vllm_omni.diffusion.weight_management.loader.loader import UnifiedLoader
+    from .loader import UnifiedLoader
 
     return UnifiedLoader(ctx)

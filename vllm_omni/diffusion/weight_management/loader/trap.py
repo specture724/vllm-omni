@@ -23,7 +23,7 @@ import safetensors.torch
 import torch
 from torch import nn
 
-from vllm_omni.diffusion.weight_management.errors import ConstructionError, FinalizeError, WeightStackError, WriteError
+from ..errors import ConstructionError, FinalizeError, WeightStackError, WriteError
 
 _ABSENT = object()
 _CLASSES = (
@@ -83,8 +83,8 @@ class ReadTrap:
         self._constructing = constructing
         self._local = local()
         self._active = False
-        self._patches: list[tuple[object, str, object]] = []
-        self._patched: set[tuple[int, str]] = set()
+        # Identity keys support unhashable owners. Insertion order is the undo order.
+        self._patches: dict[tuple[int, str], tuple[object, object]] = {}
         self._functions: dict[int, tuple[Callable[..., Any], Callable[..., Any]]] = {}
         self.violations: list[Violation] = []
         self._finder = _ImportFinder(self)
@@ -92,21 +92,28 @@ class ReadTrap:
     def _patch(self, owner: object, name: str, replacement: object, *, restore: object = _ABSENT) -> None:
         """Replace an owner attribute once; restore overrides a late proxy alias's original binding."""
         key = (id(owner), name)
-        if key not in self._patched:
+        if key not in self._patches:
             original = vars(owner).get(name, _ABSENT) if restore is _ABSENT else restore
-            self._patches.append((owner, name, original))
-            self._patched.add(key)
+            self._patches[key] = owner, original
             setattr(owner, name, replacement)
 
     def _guard(self, original: Callable[..., Any], name: str) -> Callable[..., Any]:
-        """Wrap an upstream callable without changing its accepted arguments."""
+        """Share one wrapper across the reader, its aliases and inherited methods."""
+        if pair := self._functions.get(id(original)):
+            return pair[1]
 
         @wraps(original)
         def guarded(*args: Any, **kwargs: Any) -> Any:
-            """Reject untrusted payload access, otherwise call the saved original."""
-            self.check("payload", name)
+            if name.endswith(".safe_open"):
+                return _SafeHandle(self, original(*args, **kwargs))
+            if name == "Module.load_state_dict":
+                if self._constructing() and _has_real_tensor(args[1] if len(args) > 1 else kwargs.get("state_dict")):
+                    self.check("state_dict", name)
+            else:
+                self.check("payload", name)
             return original(*args, **kwargs)
 
+        self._functions[id(original)] = self._functions[id(guarded)] = original, guarded
         return guarded
 
     def install(self) -> None:
@@ -122,37 +129,9 @@ class ReadTrap:
                 (safetensors.torch, "load"),
                 (torch, "load"),
                 (torch.serialization, "load"),
+                (nn.Module, "load_state_dict"),
             ):
-                original = getattr(owner, name)
-                previous = self._functions.get(id(original))
-                if previous is not None:
-                    replacement = previous[1]
-                elif name == "safe_open":
-
-                    @wraps(original)
-                    def open_handle(*args: Any, _original: Callable[..., Any] = original, **kwargs: Any) -> _SafeHandle:
-                        """Open headers freely while keeping payload checks on the handle."""
-                        return _SafeHandle(self, _original(*args, **kwargs))
-
-                    replacement = open_handle
-                else:
-                    replacement = self._guard(original, f"{owner.__name__}.{name}")
-                self._functions[id(original)] = (original, replacement)
-                self._functions[id(replacement)] = (original, replacement)
-                self._patch(owner, name, replacement)
-
-            original_state_dict = nn.Module.load_state_dict
-
-            @wraps(original_state_dict)
-            def load_state_dict(module: nn.Module, state_dict: Mapping[str, Any], *args: Any, **kwargs: Any) -> Any:
-                """Permit meta state dictionaries, and real writes only after construction."""
-                if self._constructing() and _has_real_tensor(state_dict):
-                    self.check("state_dict", "Module.load_state_dict")
-                return original_state_dict(module, state_dict, *args, **kwargs)
-
-            self._functions[id(original_state_dict)] = (original_state_dict, load_state_dict)
-            self._functions[id(load_state_dict)] = (original_state_dict, load_state_dict)
-            self._patch(nn.Module, "load_state_dict", load_state_dict)
+                self._patch(owner, name, self._guard(getattr(owner, name), f"{owner.__name__}.{name}"))
             self._patch_classes()
             for module in tuple(sys.modules.values()):
                 if isinstance(module, ModuleType):
@@ -184,18 +163,12 @@ class ReadTrap:
                 seen.add(cls)
                 if imported is None:
                     candidates.extend(type.__subclasses__(cls))
-                if (id(cls), method_name) in self._patched or (cls is not root and method_name not in vars(cls)):
+                if (id(cls), method_name) in self._patches or (cls is not root and method_name not in vars(cls)):
                     continue
                 descriptor = inspect.getattr_static(cls, method_name, None)
                 if isinstance(descriptor, classmethod):
-                    original = descriptor.__func__
-                    match = self._functions.get(id(original))
-                    if match is None:
-                        guarded = self._guard(original, f"{cls.__name__}.{method_name}")
-                        match = (original, guarded)
-                        self._functions[id(original)] = match
-                        self._functions[id(guarded)] = match
-                    self._patch(cls, method_name, classmethod(match[1]))
+                    guarded = self._guard(descriptor.__func__, f"{cls.__name__}.{method_name}")
+                    self._patch(cls, method_name, classmethod(guarded))
 
     def _scan_aliases(self, module: ModuleType) -> None:
         """Guard concrete reader aliases and record original bindings without resolving lazy globals."""
@@ -235,9 +208,7 @@ class ReadTrap:
         """Raise with every retained violation, including exceptions caught by models."""
         if self.violations:
             details = "\n".join(f"{item.call} at {item.where}" for item in self.violations)
-            raise self._error_type()(
-                f"checkpoint read violations:\n{details}", fix="use --weight-backend legacy"
-            )
+            raise self._error_type()(f"checkpoint read violations:\n{details}", fix="use --weight-backend legacy")
 
     @contextmanager
     def trusted(self) -> Iterator[None]:
@@ -254,20 +225,20 @@ class ReadTrap:
         if self._finder in sys.meta_path:
             sys.meta_path.remove(self._finder)
         active_error = sys.exc_info()[0] is not None
-        failed: list[tuple[object, str, object]] = []
         error: BaseException | None = None
-        for owner, name, original in reversed(self._patches):
+        for key in reversed(tuple(self._patches)):
+            owner, original = self._patches[key]
+            name = key[1]
             try:
                 if original is _ABSENT:
                     delattr(owner, name)
                 else:
                     setattr(owner, name, original)
             except BaseException as exc:
-                failed.append((owner, name, original))
                 if error is None:
                     error = exc
-        self._patches = list(reversed(failed))
-        self._patched = {(id(owner), name) for owner, name, _ in failed}
+            else:
+                del self._patches[key]
         self._functions.clear()
         if error is not None and not active_error:
             raise error

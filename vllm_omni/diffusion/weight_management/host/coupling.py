@@ -68,33 +68,31 @@ def close_and_couple(
     adjacency: dict[str, set[str]] = {}
     forced: dict[str, str] = {}
     edges: list[tuple[set[str], str]] = []
+    by_group: dict[str, list[tuple[tuple[int, ...], set[str]]]] = {}
     for key, group, tiles in groups:
+        tensors = set(group.tensors)
         for tile in tiles:
-            vertices: set[str] = set()
-            semantic = []
-            local_vertices = []
-            has_forced = False
-            for rank in tile:
-                local = set(group.tensors) <= set(fingerprints[rank].local_host_tensors)
-                vertex = by_rank.get(rank) if local else None
-                if vertex is None:
-                    has_forced = True
-                else:
-                    vertices.add(vertex)
-                    local_vertices.append(vertex)
-                semantic.append((topology.coordinates[rank].tp.rank, vertex))
+            semantic = [
+                (
+                    topology.coordinates[rank].tp.rank,
+                    by_rank.get(rank) if tensors.issubset(fingerprints[rank].local_host_tensors) else None,
+                )
+                for rank in tile
+            ]
+            vertices = {vertex for _, vertex in semantic if vertex is not None}
             if not vertices:
                 continue
             for vertex in vertices:
                 adjacency.setdefault(vertex, set()).update(vertices)
             reason = None
-            if has_forced:
+            if any(vertex is None for _, vertex in semantic):
                 reason = "TP dependency requires private whole-rank host storage"
-            elif len(local_vertices) != len(vertices):
+            elif len(tile) != len(vertices):
                 reason = "TP tile repeats a whole-rank sharing set; exact single-writer coverage is impossible"
             if reason is not None:
                 forced.update((vertex, reason) for vertex in vertices)
-            edges.append((vertices, canonical((key, sorted(group.tensors), len(tile), sorted(semantic)))))
+            by_group.setdefault(key, []).append((tile, vertices))
+            edges.append((vertices, canonical((key, sorted(tensors), len(tile), sorted(semantic)))))
     removed: dict[str, str] = {}
     cohorts = []
     remaining = set(adjacency)
@@ -110,29 +108,18 @@ def close_and_couple(
         causes = component.intersection(forced)
         reason = "; ".join(sorted({forced[vertex] for vertex in causes})) if causes else None
         if reason is None:
-            for key, group, tiles in groups:
-                active = tuple(
-                    tile
-                    for tile in tiles
-                    if any(
-                        by_rank.get(rank) in component
-                        and set(group.tensors) <= set(fingerprints[rank].local_host_tensors)
-                        for rank in tile
-                    )
-                )
+            # Any tile with a private rank already forced its whole component.
+            # Remaining tiles are wholly local and belong to exactly one component.
+            for key, candidates in by_group.items():
+                active = [tile for tile, vertices in candidates if vertices & component]
                 if not active:
                     continue
-                participants = {rank for tile in active for rank in tile}
-                local_ranks = {
-                    rank for rank in participants if set(group.tensors) <= set(fingerprints[rank].local_host_tensors)
-                }
-                vertices = component.intersection(by_rank[rank] for rank in local_ranks if rank in by_rank)
-                required = tuple(
-                    tuple(rank for rank in physical[value].members if rank in local_ranks) for value in sorted(vertices)
-                )
-                independent = frozenset(rank for rank in participants if rank not in local_ranks or rank not in by_rank)
+                required: dict[str, list[int]] = {}
+                for tile in active:
+                    for rank in tile:
+                        required.setdefault(by_rank[rank], []).append(rank)
                 try:
-                    select_collective_producers(active, required, forced=independent)
+                    select_collective_producers(active, [tuple(ranks) for ranks in required.values()])
                 except PreflightError:
                     reason = f"TP placement for {key!r} has no coherent single-writer assignment"
                     break

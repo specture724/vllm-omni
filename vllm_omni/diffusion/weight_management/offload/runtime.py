@@ -7,20 +7,22 @@ from __future__ import annotations
 import logging
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager
+from functools import partial
 from threading import Lock, get_ident
 from typing import TYPE_CHECKING
 
 import torch
 
-from vllm_omni.diffusion.weight_management.errors import RuntimeFault
-from vllm_omni.diffusion.weight_management.offload.plan import Transport, Trigger
-from vllm_omni.diffusion.weight_management.offload.ring import BlockRing
-from vllm_omni.diffusion.weight_management.startup import ResourceLedger, fail_weight_runtime, weight_runtime_failed
 from vllm_omni.platforms import current_omni_platform
 
+from ..errors import RuntimeFault
+from ..startup import ResourceLedger, fail_weight_runtime, weight_runtime_failed
+from .plan import Transport, Trigger
+from .ring import BlockRing
+from .transfer import UnitTransfer, complete
+
 if TYPE_CHECKING:
-    from vllm_omni.diffusion.weight_management.offload.plan import PlacementPlan
-    from vllm_omni.diffusion.weight_management.offload.transfer import UnitTransfer
+    from .plan import PlacementPlan
 
 logger = logging.getLogger(__name__)
 
@@ -38,7 +40,7 @@ class UnifiedOffloadRuntime:
         self._plan = plan
         self._execution_thread: int | None = None
         self._last_component: str | None = None
-        self._depths = {unit_id: 0 for unit_id in plan.units}
+        self._depths = dict.fromkeys(plan.units, 0)
         self._active_streaming: str | None = None
         self._unavailable: str | None = None
         self._rings = (
@@ -78,6 +80,10 @@ class UnifiedOffloadRuntime:
     def use_component(self, component: str, path: str) -> None:
         """Yield all local victims before recording a changed component use."""
         self._require_execution(component, path)
+        self._switch_component(component, path)
+
+    def _switch_component(self, component: str, path: str) -> None:
+        """Check all victims before yielding any of them."""
         if self._transfer is None or component == self._last_component:
             return
         victims = {
@@ -114,7 +120,7 @@ class UnifiedOffloadRuntime:
                 component=unit.component,
                 where=path,
             )
-        self.use_component(unit.component, path)
+        self._switch_component(unit.component, path)
         rows = None
         assert self._transfer is not None
         if unit.trigger is Trigger.RING:
@@ -153,15 +159,11 @@ class UnifiedOffloadRuntime:
 
     def _clear_rings(self, transport: Transport | None = None, *, keep_done: bool = False) -> None:
         """Reset selected drained rings and continue cleanup after a detachment failure."""
-        failures: list[BaseException] = []
-        for kind, ring in self._rings.items():
-            if transport is None or kind is transport:
-                try:
-                    ring.clear(keep_done=keep_done)
-                except BaseException as exc:
-                    failures.append(exc)
-        if failures:
-            raise next((exc for exc in failures if not isinstance(exc, Exception)), failures[0])
+        complete(
+            partial(ring.clear, keep_done=keep_done)
+            for kind, ring in self._rings.items()
+            if transport is None or kind is transport
+        )
 
     def _recover_rings(self, failure: BaseException) -> None:
         """Drain and clear failed ring entry without yielding an enclosing use Unit."""
@@ -184,8 +186,7 @@ class UnifiedOffloadRuntime:
         """Reset an escaping execution without replacing its original forward error."""
         self._recover_rings(failure)
         self._active_streaming = None
-        for unit_id in self._depths:
-            self._depths[unit_id] = 0
+        self._depths = dict.fromkeys(self._plan.units, 0)
         try:
             self._yield_all()
         except BaseException:
@@ -193,29 +194,21 @@ class UnifiedOffloadRuntime:
 
     def _yield_all(self) -> None:
         """Attempt all local releases and preserve cleanup cancellation precedence."""
-        failures: list[BaseException] = []
-        for component in self._plan.components:
-            try:
-                self._yield_component(component)
-            except BaseException as exc:
-                failures.append(exc)
-        self._last_component = None
-        if failures:
-            cancellation = next((failure for failure in failures if not isinstance(failure, Exception)), None)
-            first = cancellation if cancellation is not None else failures[0]
-            for failure in failures:
-                if failure is not first:
-                    logger.error("module release failed: %s", failure, exc_info=failure)
-            if cancellation is not None:
-                raise cancellation
-            raise RuntimeFault("module release cleanup failed") from first
+        try:
+            complete((partial(self._yield_component, name) for name in self._plan.components), log_secondary=logger)
+        except Exception as exc:
+            raise RuntimeFault("module release cleanup failed") from exc
+        finally:
+            self._last_component = None
 
     @contextmanager
-    def _operation(self) -> Iterator[None]:
+    def _operation(self, *, closing: bool = False) -> Iterator[None]:
         """Reject overlapping lifecycle/execution operations without waiting."""
         if not self._lock.acquire(blocking=False):
             raise RuntimeFault("resident runtime is already executing or changing state")
         try:
+            if not closing:
+                self._require_live()
             yield
         finally:
             self._lock.release()
@@ -233,7 +226,6 @@ class UnifiedOffloadRuntime:
     def execution(self) -> Iterator[None]:
         """Hold the execution lock and preserve any original forward exception."""
         with self._operation():
-            self._require_live()
             if self._asleep:
                 raise RuntimeFault("resident runtime is asleep")
             self._execution_thread = get_ident()
@@ -259,7 +251,6 @@ class UnifiedOffloadRuntime:
     def before_sleep(self) -> None:
         """Drain and clear transient bindings while retaining host and fixed allocations."""
         with self._operation():
-            self._require_live()
             if self._asleep:
                 raise RuntimeFault("resident runtime is already asleep")
             if self._transfer is not None:
@@ -272,18 +263,16 @@ class UnifiedOffloadRuntime:
     def after_wake(self) -> None:
         """Resume service after the weights pool restores permanent allocations."""
         with self._operation():
-            self._require_live()
             if not self._asleep:
                 raise RuntimeFault("resident runtime is not asleep")
             self._asleep = False
 
     def close(self) -> None:
         """Release local resources once, rejecting an active execution."""
-        with self._operation():
+        with self._operation(closing=True):
             if self._closed:
                 return
             self._closed = True
-            self._execution_thread = None
             self._active_streaming = None
             self._last_component = None
             ledger, self._ledger = self._ledger, None
@@ -294,6 +283,6 @@ class UnifiedOffloadRuntime:
                 self._transfer = None
                 self._rings.clear()
                 self._depths.clear()
-                from vllm_omni.diffusion.weight_management.observability import record_device_resources
+                from ..observability import record_device_resources
 
                 record_device_resources()

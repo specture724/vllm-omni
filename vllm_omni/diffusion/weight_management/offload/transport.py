@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Submit Unit copies into prepared ring positions and publish readiness."""
 
-from vllm_omni.diffusion.weight_management.offload.plan import Transport
-from vllm_omni.diffusion.weight_management.offload.transfer import UnitTransfer
+from .plan import Transport
+from .transfer import UnitTransfer
 
 
 def load_unit(transfer: UnitTransfer, unit_id: str, position: int, *, wait_done: bool) -> None:

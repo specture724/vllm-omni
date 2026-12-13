@@ -4,8 +4,8 @@
 
 from collections.abc import Mapping, Sequence
 
-from vllm_omni.diffusion.weight_management.components import TensorDecl
-from vllm_omni.diffusion.weight_management.offload.plan import ComponentPlacement, RingPlan, Transport, Trigger, Unit
+from ..components import TensorDecl
+from .plan import ComponentPlacement, RingPlan, Transport, Trigger, Unit
 
 ENCODERS = frozenset({"text_encoder", "image_encoder", "audio_encoder"})
 
@@ -24,7 +24,7 @@ def service_use_bytes(units: Mapping[str, Unit], components: Mapping[str, Compon
 
 def shard_layout(tensors: Sequence[TensorDecl], group_size: int) -> tuple[int, int]:
     """Return aligned assembled and one-slot bytes for canonical tensor extents."""
-    from vllm_omni.diffusion.weight_management.host.layout import flatten_shard_unit
+    from ..host.layout import flatten_shard_unit
 
     flat = flatten_shard_unit(tensors, group_size)
     return (

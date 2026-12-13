@@ -9,9 +9,9 @@ from dataclasses import dataclass
 
 from torch import nn
 
-from vllm_omni.diffusion.weight_management.components import ComponentCatalog
-from vllm_omni.diffusion.weight_management.errors import ConstructionError
-from vllm_omni.diffusion.weight_management.interfaces import StartupContext
+from ..components import ComponentCatalog
+from ..errors import ConstructionError
+from ..interfaces import StartupContext
 
 
 @dataclass(frozen=True)

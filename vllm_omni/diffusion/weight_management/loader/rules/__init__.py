@@ -6,8 +6,8 @@ from types import MappingProxyType
 
 from vllm.utils.import_utils import resolve_obj_by_qualname
 
-from vllm_omni.diffusion.weight_management.errors import ConstructionError
-from vllm_omni.diffusion.weight_management.loader.rules.types import (
+from ...errors import ConstructionError
+from .types import (
     Conversion,
     DtypeRule,
     Initializer,
@@ -18,7 +18,7 @@ from vllm_omni.diffusion.weight_management.loader.rules.types import (
     WriteTransform,
     validate_versions,
 )
-from vllm_omni.diffusion.weight_management.loader.rules.umt5_encoder import TABLE as UMT5_ENCODER
+from .umt5_encoder import TABLE as UMT5_ENCODER
 
 TABLES = MappingProxyType({UMT5_ENCODER.cls: UMT5_ENCODER})
 

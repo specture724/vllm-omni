@@ -4,10 +4,10 @@
 
 from __future__ import annotations
 
-import enum
 import logging
+from collections.abc import Callable
 from contextlib import nullcontext
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from functools import partial
 from inspect import getattr_static
 from operator import attrgetter
@@ -17,32 +17,32 @@ from typing import TYPE_CHECKING
 import torch
 from torch import nn
 
-from vllm_omni.diffusion.weight_management.components import ComponentCatalog, pipeline_of, weight_generation
-from vllm_omni.diffusion.weight_management.errors import (
+from vllm_omni.platforms import current_omni_platform
+
+from ..components import ComponentCatalog, pipeline_of, weight_generation
+from ..errors import (
     CommitError,
     DeviceCapacityError,
     LifecycleError,
     PrepareError,
 )
-from vllm_omni.diffusion.weight_management.interfaces import (
+from ..interfaces import (
     HostStorage,
     StartupContext,
     WritePartition,
     storage_span,
     valid_layout,
 )
-from vllm_omni.diffusion.weight_management.offload.guard import install_guard, owned_modules
-from vllm_omni.diffusion.weight_management.offload.hooks import install_hooks
-from vllm_omni.diffusion.weight_management.offload.plan import PlacementPlan, Transport
-from vllm_omni.diffusion.weight_management.offload.registration import commit_registration, prepare_registration
-from vllm_omni.diffusion.weight_management.offload.runtime import UnifiedOffloadRuntime
-from vllm_omni.diffusion.weight_management.offload.transfer import UnitTransfer
-from vllm_omni.diffusion.weight_management.startup import ResourceKind, ResourceLedger
-from vllm_omni.platforms import current_omni_platform
+from ..startup import ResourceKind, ResourceLedger
+from .guard import _direct_tensors, install_guard, owned_modules
+from .hooks import install_hooks
+from .plan import PlacementPlan, Transport
+from .registration import commit_registration, prepare_registration
+from .runtime import UnifiedOffloadRuntime
+from .transfer import UnitTransfer, complete
 
 if TYPE_CHECKING:
-    from vllm_omni.diffusion.weight_management.interfaces import FinalManifest
-    from vllm_omni.diffusion.weight_management.loader.manifest import FinalEntry
+    from ..interfaces import FinalManifest
 
 logger = logging.getLogger(__name__)
 
@@ -71,32 +71,10 @@ def _bind_cache_generations(catalog: ComponentCatalog, ledger: ResourceLedger) -
             bind(generation)
 
 
-class _State(enum.Enum):
-    """Terminal transaction states prevent retrying one-time catalog mutations."""
-
-    OPEN = "open"
-    COMMIT_FAILED = "commit_failed"
-    COMMITTED = "committed"
-    ABORTED = "aborted"
-
-
-@dataclass
-class _HostSlotCleanup:
-    """Cataloged slot whose final tensor may be registered during writing."""
-
-    module: nn.Module | None
-    key: str
-    device: torch.device
-    owned: bool = False
-
-    def close(self) -> None:
-        """Detach current storage only after successful preparation ownership handoff."""
-        module, self.module = self.module, None
-        if module is None or not self.owned:
-            return
-        tensor = getattr(module, self.key, None)
-        if isinstance(tensor, torch.Tensor) and not tensor.is_meta and tensor.numel():
-            tensor.data = torch.empty(0, dtype=tensor.dtype, device=self.device)
+def _detach(module: nn.Module, key: str, device: torch.device) -> None:
+    tensor = getattr(module, key, None)
+    if isinstance(tensor, torch.Tensor) and not tensor.is_meta and tensor.numel():
+        tensor.data = torch.empty(0, dtype=tensor.dtype, device=device)
 
 
 def _unsourced_buffers(
@@ -115,11 +93,7 @@ def _unsourced_buffers(
 
 
 def _validate_host_request(plan: PlacementPlan) -> None:
-    """Require exact canonical host Unit coverage before acquiring resources.
-
-    Writable views become accessible only after point 2 and connect_writer;
-    target() resolves those actual views during the Loader phase.
-    """
+    """Require exact host Unit coverage before acquiring resources."""
     requested = []
     requests = plan.host_request().units
     ids = [request.unit_id for request in requests]
@@ -143,6 +117,16 @@ def _validate_host_request(plan: PlacementPlan) -> None:
         raise PrepareError("host request canonical tensor coverage differs from placement")
 
 
+def _host_keys(plan: PlacementPlan) -> dict[str, str]:
+    """Index every writable alias by its canonical host key."""
+    return {
+        alias: tensor.name
+        for tensor in plan._tensors.values()
+        if plan.placement(tensor.name).residency == "host"
+        for alias in (tensor.name, *tensor.aliases)
+    }
+
+
 def prepare_resident(
     ctx: StartupContext,
     model: nn.Module,
@@ -154,11 +138,13 @@ def prepare_resident(
         raise LifecycleError("placement groups must be bound before preparation")
     ledger = ResourceLedger()
     slots: dict[str, torch.Tensor] = {}
-    moved: dict[int, torch.Tensor] = {}
+    moved: list[torch.Tensor] = []
     rollback: list[tuple[nn.Module, str, torch.Tensor]] = []
     tensor: torch.Tensor | None = None
     transfer: UnitTransfer | None = None
-    host_cleanups: list[_HostSlotCleanup] = []
+    host_cleanups: list[Callable[[], None]] = []
+    host_keys: dict[str, str] = {}
+
     try:
         _validate_host_request(plan)
         support, staging = prepare_registration(plan, current_omni_platform)
@@ -189,38 +175,33 @@ def prepare_resident(
         if plan.units:
             transfer = UnitTransfer(ctx, plan, ledger=ledger)
             transfer.prepare_fixed()
-            for declared in plan._tensors.values():
-                if plan.placement(declared.name).residency == "host":
-                    for name in (declared.name, *declared.aliases):
-                        path, _, slot_key = name.rpartition(".")
-                        module = attrgetter(path)(model) if path else model
-                        cleanup = _HostSlotCleanup(module, slot_key, ctx.device)
-                        host_cleanups.append(cleanup)
-                        ledger.register(cleanup, ResourceKind.PLACEHOLDER, cleanup.close)
+            host_keys = _host_keys(plan)
+            for name in host_keys:
+                path, _, slot_key = name.rpartition(".")
+                module = attrgetter(path)(model) if path else model
+                host_cleanups.append(partial(_detach, module, slot_key, ctx.device))
+        ledger.register(slots, ResourceKind.DEVICE, slots.clear)
         with ctx.memory_pools.weights() if plan._catalog.overlay_slots else nullcontext():
             for slot in plan._catalog.overlay_slots:
-                if ctx.faults is not None:
-                    ctx.faults.hit("offload_prepare_slots", ctx.rank)
                 tensor = torch.zeros(slot.shape, dtype=slot.dtype, device=ctx.device)
                 slots[slot.name] = tensor
-                ledger.register(tensor, ResourceKind.DEVICE, partial(slots.pop, slot.name, None))
         if transfer is not None:
             transfer.prepare_copies(staging=staging)
         with ctx.memory_pools.weights():
-            for key, (original, bindings) in buffers.items():
+            ledger.register(moved, ResourceKind.DEVICE, moved.clear)
+            for original, bindings in buffers.values():
                 tensor = original.to(device=ctx.device, copy=True)
-                moved[key] = tensor
-                ledger.register(tensor, ResourceKind.DEVICE, partial(moved.pop, key, None))
+                moved.append(tensor)
                 for module, name in bindings:
                     rollback.append((module, name, original))
                     module._buffers[name] = tensor
         if transfer is not None:
-            transfer.track_device_tensors(moved.values())
+            transfer.track_device_tensors(moved)
             transfer.prepare_views()
-        transaction = UnifiedLoadTransaction(ctx, plan, owned, slots, ledger, storage, transfer, support)
+        transaction = UnifiedLoadTransaction(ctx, plan, owned, slots, ledger, storage, transfer, support, host_keys)
         ledger.register(storage, ResourceKind.HOST_STORAGE, storage.close)
-        for cleanup in host_cleanups:
-            cleanup.owned = True
+        if host_cleanups:
+            ledger.register(host_cleanups, ResourceKind.PLACEHOLDER, lambda: complete(reversed(host_cleanups)))
         return transaction
     except BaseException as exc:
         tensor = None
@@ -230,11 +211,6 @@ def prepare_resident(
             ledger.close()
         except Exception:
             logger.exception("resident preparation cleanup failed")
-        if transfer is not None:
-            try:
-                transfer.close()
-            except Exception:
-                logger.exception("module preparation cleanup failed")
         if isinstance(exc, (DeviceCapacityError, PrepareError)) or not isinstance(exc, Exception):
             raise
         raise PrepareError("resident materialization failed") from exc
@@ -253,29 +229,24 @@ class UnifiedLoadTransaction:
         storage: HostStorage,
         transfer: UnitTransfer | None,
         registration_support: tuple[bool, bool],
+        host_keys: dict[str, str],
     ) -> None:
         """Retain only resources already acquired by resident preparation."""
         self._ctx = ctx
         self._plan = plan
         self._owned = owned
         self._slots = slots
-        self._registered_bytes = 0
         self._ledger = ledger
-        self._state = _State.OPEN
+        self._state = "open"
         self._storage: HostStorage | None = storage
         self._transfer = transfer
         self._registration_support = registration_support
-        self._host_keys = {
-            alias: tensor.name
-            for tensor in plan._tensors.values()
-            if plan.placement(tensor.name).residency == "host"
-            for alias in (tensor.name, *tensor.aliases)
-        }
+        self._host_keys = host_keys
 
     def _require_open(self) -> None:
         """Reject targets and commits once any terminal transition starts."""
-        if self._state is not _State.OPEN:
-            raise LifecycleError(f"load transaction is {self._state.value}")
+        if self._state != "open":
+            raise LifecycleError(f"load transaction is {self._state}")
 
     def target(self, tensor_key: str) -> torch.Tensor | None:
         """Resolve resident/HSDP targets or canonical writable host views while open."""
@@ -297,7 +268,7 @@ class UnifiedLoadTransaction:
         component = self._plan._catalog.owner(self._host_keys[tensor_key])
         return WritePartition(*interval, self._plan.group(component))
 
-    def _validate(self, manifest: FinalManifest) -> dict[str, FinalEntry]:
+    def _validate(self, manifest: FinalManifest) -> None:
         """Validate every entry and live alias before publishing any catalog fact."""
         entries = {}
         for entry in manifest.entries:
@@ -363,17 +334,19 @@ class UnifiedLoadTransaction:
                         ):
                             raise CommitError("live alias storage mismatch", where=name)
                         canonical = tensor
-        return entries
+        if self._transfer is not None:
+            self._transfer.rebuild(
+                {
+                    name: replace(self._plan._tensors[name], shape=entry.shape, dtype=entry.dtype, stride=entry.stride)
+                    for name, entry in entries.items()
+                    if entry.residency == "host"
+                }
+            )
 
-    def _before_register(self) -> None:
-        """Inject failure immediately before acquiring a native registration."""
-        if self._ctx.faults is not None:
-            self._ctx.faults.hit("offload_commit_register", self._ctx.rank)
-
-    def _register(self, manifest: FinalManifest) -> tuple[frozenset[str], dict[str, tuple[torch.Tensor, ...]]]:
+    def _register(self, manifest: FinalManifest) -> tuple[frozenset[str], dict[str, tuple[torch.Tensor, ...]], int]:
         """Validate/register sealed sources and allocate staging for final fallback Units."""
         if self._transfer is None:
-            return frozenset(), {}
+            return frozenset(), {}, 0
         assert self._storage is not None
         ranges = {
             unit_id: self._storage.ranges(unit)
@@ -398,97 +371,74 @@ class UnifiedLoadTransaction:
             self._registration_support,
             self._ledger,
             current_omni_platform,
-            self._before_register,
         )
-        self._registered_bytes = result.registered_bytes
         if result.registered_units != self._plan.units.keys():
             self._transfer.ensure_staging()
-        return result.registered_units, shards
+        return result.registered_units, shards, result.registered_bytes
 
     def commit(self, final_manifest: FinalManifest) -> UnifiedOffloadRuntime:
         """Publish validated residency/guards, then transfer the ledger last."""
         self._require_open()
         try:
-            final = self._validate(final_manifest)
-            if self._transfer is not None:
-                self._transfer.rebuild(
-                    {
-                        name: replace(decl, shape=final[name].shape, dtype=final[name].dtype, stride=final[name].stride)
-                        for name, decl in self._plan._tensors.items()
-                    }
-                )
-            registered_units, shards = self._register(final_manifest)
-            runtime = UnifiedOffloadRuntime(self._plan, self._transfer)
-            owned_by_component: dict[str, dict[int, tuple[str, nn.Module]]] = {
-                name: {} for name in self._plan.components
-            }
+            self._validate(final_manifest)
+            plan, transfer = self._plan, self._transfer
+            catalog = plan._catalog
+            registered_units, shards, registered_bytes = self._register(final_manifest)
+            runtime = UnifiedOffloadRuntime(plan, transfer)
+            # Capture layouts before binding replaces live tensors with empty placeholders.
+            owners: dict[str, dict[int, tuple[str, nn.Module]]] = {}
+            layouts = {}
             for component, path, module in self._owned:
-                owned_by_component[component][id(module)] = (path, module)
-            layouts_by_component = {
-                name: {
-                    id(tensor): (tensor.dtype, tuple(tensor.stride()))
-                    for _, module in modules.values()
-                    for tensor in (*module._parameters.values(), *module._buffers.values())
-                    if tensor is not None
-                }
-                for name, modules in owned_by_component.items()
-            }
-            if self._transfer is not None:
-                self._transfer.bind(final_manifest.live, registered_units, shards)
-                self._transfer.track_device_tensors(
+                owners.setdefault(component, {})[id(module)] = (path, module)
+                for tensor in _direct_tensors(module):
+                    layouts[id(tensor)] = tensor.dtype, tuple(tensor.stride())
+            if transfer is not None:
+                transfer.bind(final_manifest.live, registered_units, shards)
+                transfer.track_device_tensors(
                     tensor for entry in final_manifest.entries for tensor in final_manifest.live(entry.name)
                 )
-                self._transfer.track_device_tensors(self._slots.values())
+                transfer.track_device_tensors(self._slots.values())
             overlay_bytes = sum(t.numel() * t.element_size() for t in self._slots.values())
             for name, tensor in tuple(self._slots.items()):
-                self._plan._catalog.bind_overlay_slot(name, tensor)
-                self._ledger.hand_over(tensor)
+                catalog.bind_overlay_slot(name, tensor)
                 del self._slots[name]
-            for name, placement in self._plan.components.items():
-                self._plan._catalog.set_fully_resident(name, placement.fully_resident)
-                from vllm_omni.diffusion.weight_management.observability import log_event
+            for name, placement in plan.components.items():
+                catalog.set_fully_resident(name, placement.fully_resident)
+                from ..observability import log_event
 
                 log_event(logger, "fully_resident", component=name, value=placement.fully_resident)
+            restores: list[Callable[[], None]] = []
+            self._ledger.register(restores, ResourceKind.HOOKS, lambda: complete(reversed(restores)))
             for component, path, module in self._owned:
-                if self._ctx.faults is not None:
-                    self._ctx.faults.hit("offload_commit_hooks", self._ctx.rank)
-                restore = install_guard(
-                    module,
-                    component,
-                    path,
-                    owned_by_component[component],
-                    self._ctx.device,
-                    layouts_by_component[component],
-                )
-                self._ledger.register(module, ResourceKind.HOOKS, restore)
-            if self._plan.units or self._plan.triggers:
-                install_hooks(pipeline_of(self._plan._catalog), self._plan, runtime, self._ledger, self._ctx)
-            from vllm_omni.diffusion.weight_management.offload.compile_setup import register_residency
+                restores.append(install_guard(module, component, path, owners[component], self._ctx.device, layouts))
+            if plan.units or plan.triggers:
+                install_hooks(pipeline_of(catalog), plan, runtime, restores)
+            from .compile_setup import register_residency
 
-            register_residency(self._plan._catalog, self._ledger)
-            _bind_cache_generations(self._plan._catalog, self._ledger)
+            register_residency(catalog, self._ledger)
+            _bind_cache_generations(catalog, self._ledger)
             self._owned = ()
             runtime._ledger = self._ledger.transfer()
-            from vllm_omni.diffusion.weight_management.observability import record_device_resources
+            from ..observability import record_device_resources
 
-            staging, slots = (0, {}) if self._transfer is None else self._transfer.memory_resources()
+            staging, slots = (0, {}) if transfer is None else transfer.memory_resources()
             slots["overlay"] = overlay_bytes
-            record_device_resources(registered=self._registered_bytes, staging=staging, slots=slots)
-            self._state = _State.COMMITTED
+            record_device_resources(registered=registered_bytes, staging=staging, slots=slots)
+            self._state = "committed"
             self._storage = None
             self._transfer = None
             return runtime
         except BaseException as exc:
-            self._state = _State.COMMIT_FAILED
+            self._state = "commit_failed"
             if isinstance(exc, CommitError) or not isinstance(exc, Exception):
                 raise
             raise CommitError("resident commit failed", where="final_manifest or catalog/guards") from exc
 
     def abort(self) -> None:
         """Close owned resources once without restoring permanent model weights."""
-        if self._state in (_State.COMMITTED, _State.ABORTED):
+        if self._state in ("committed", "aborted"):
             return
-        self._state = _State.ABORTED
+        self._state = "aborted"
         self._owned = ()
         self._storage = None
         self._transfer = None

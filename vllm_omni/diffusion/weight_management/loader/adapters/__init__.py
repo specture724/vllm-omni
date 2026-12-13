@@ -12,12 +12,12 @@ from types import MappingProxyType
 from torch import nn
 from vllm.logger import init_logger
 
-from vllm_omni.diffusion.weight_management.components import AdapterLocation, CatalogEntry, ComponentCatalog
-from vllm_omni.diffusion.weight_management.errors import PreflightError
-from vllm_omni.diffusion.weight_management.interfaces import StartupContext
-from vllm_omni.diffusion.weight_management.loader.adapters.diffusers import DiffusersFormat
-from vllm_omni.diffusion.weight_management.loader.adapters.kohya import KohyaFormat
-from vllm_omni.diffusion.weight_management.loader.adapters.types import (
+from ...components import AdapterLocation, CatalogEntry, ComponentCatalog
+from ...errors import PreflightError
+from ...interfaces import StartupContext
+from .diffusers import DiffusersFormat
+from .kohya import KohyaFormat
+from .types import (
     AdapterEntry,
     AdapterFormat,
     AdapterManifest,
@@ -31,9 +31,9 @@ logger = init_logger(__name__)
 
 def formats() -> tuple[AdapterFormat, ...]:
     """Claim native release identities before broader factor signatures."""
-    from vllm_omni.diffusion.weight_management.loader.adapters.fasth3 import FastH3Format
-    from vllm_omni.diffusion.weight_management.loader.adapters.fixed import LongcatDmdFormat, LtxPhaseFormat
-    from vllm_omni.diffusion.weight_management.loader.adapters.vdn import VDNFormat
+    from .fasth3 import FastH3Format
+    from .fixed import LongcatDmdFormat, LtxPhaseFormat
+    from .vdn import VDNFormat
 
     return VDNFormat(), FastH3Format(), LtxPhaseFormat(), LongcatDmdFormat(), KohyaFormat(), DiffusersFormat()
 

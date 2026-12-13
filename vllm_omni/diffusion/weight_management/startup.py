@@ -8,9 +8,7 @@ import ctypes
 import enum
 import gc
 import logging
-import os
 import secrets
-import threading
 import traceback
 import weakref
 from collections.abc import Callable
@@ -335,134 +333,6 @@ class ResourceLedger:
             )
 
 
-FAULT_ENV_VAR = "VLLM_OMNI_WEIGHT_STACK_FAULTS"
-
-NAMED_FAULT_POINTS = frozenset(
-    {
-        "construct_modules",
-        "build_structure",
-        "point0_topology",
-        "plan",
-        "preflight",
-        "point1_fingerprints",
-        "confirm",
-        "point1_cohorts",
-        "point1_elections",
-        "admit",
-        "allocate",
-        "prepare",
-        "point2_ready",
-        "connect_writer",
-        "write",
-        "finalize",
-        "commit",
-        "point3_commit",
-        "compile_setup",
-        "close",
-    }
-)
-
-
-class InjectedFault(RuntimeError):  # noqa: N818 - RFC 01 fixes this public name
-    """Synthetic failure raised by :class:`FaultPlan` in fault-injection tests."""
-
-
-class FaultPlan:
-    """Test-only fault injection table parsed from ``VLLM_OMNI_WEIGHT_STACK_FAULTS``."""
-
-    def __init__(self, entries: Mapping[str, tuple[tuple[int | None, str], ...]]) -> None:
-        """Snapshot validated fault rules by startup phase."""
-        self._entries = {point: tuple(rules) for point, rules in entries.items()}
-
-    @classmethod
-    def parse(cls, spec: str) -> FaultPlan:
-        """Parse comma-separated ``<point>[@<rank>][:raise|:hang]`` entries."""
-        raw_items = [item.strip() for item in spec.split(",")]
-        if not spec.strip() or any(not item for item in raw_items):
-            raise ConfigError(f"invalid {FAULT_ENV_VAR} specification {spec!r}")
-        parsed: dict[str, list[tuple[int | None, str]]] = {}
-        for item in raw_items:
-            action = "raise"
-            head = item
-            if ":" in item:
-                head, action = item.split(":", 1)
-                if action not in ("raise", "hang"):
-                    raise ConfigError(f"invalid fault action {action!r} in {item!r}; use 'raise' or 'hang'")
-            rank: int | None = None
-            point = head
-            if "@" in head:
-                point, rank_text = head.split("@", 1)
-                if not rank_text.isdigit():
-                    raise ConfigError(f"invalid fault rank {rank_text!r} in {item!r}")
-                rank = int(rank_text)
-            if not point or (point not in NAMED_FAULT_POINTS and not point.startswith(("hwm_", "offload_"))):
-                raise ConfigError(f"unknown fault point {point!r} in {item!r}")
-            parsed.setdefault(point, []).append((rank, action))
-        return cls({point: tuple(rules) for point, rules in parsed.items()})
-
-    @classmethod
-    def from_environ(cls, env: Mapping[str, str] | None = None) -> FaultPlan | None:
-        """Parse the optional fault plan from the selected environment."""
-        raw = (os.environ if env is None else env).get(FAULT_ENV_VAR)
-        if raw is None:
-            return None
-        logger.warning("%s is active: startup fault injection enabled", FAULT_ENV_VAR)
-        return cls.parse(raw)
-
-    def hit(self, point: str, rank: int = 0) -> None:
-        """Raise or hang when the current rank matches an injected fault rule."""
-        for target_rank, action in self._entries.get(point, ()):
-            if target_rank is None or target_rank == rank:
-                if action == "hang":
-                    threading.Event().wait()
-                raise InjectedFault(f"injected fault at {point} on rank {rank}")
-
-
-class StackFactory(Protocol):
-    """Creates Loader, HostWeightManager, and Offloader for one unified startup."""
-
-    def create(self, ctx: StartupContext) -> tuple[Loader, HostWeightManager, Offloader]:
-        """Construct the Loader, host manager and Offloader for one startup."""
-        ...
-
-
-class EntryPointFactory:
-    """Default factory that resolves concrete implementations lazily via importlib."""
-
-    LOADER = "vllm_omni.diffusion.weight_management.loader:create_loader"
-    HOST = "vllm_omni.diffusion.weight_management.host:create_host_weight_manager"
-    OFFLOADER = "vllm_omni.diffusion.weight_management.offload:create_offloader"
-
-    def create(self, ctx: StartupContext) -> tuple[Loader, HostWeightManager, Offloader]:
-        """Resolve every required implementation before constructing the stack."""
-        specs = (self.LOADER, self.HOST, self.OFFLOADER)
-        resolved: list[Callable[[StartupContext], Any]] = []
-        missing: list[str] = []
-        for spec in specs:
-            module_name, func_name = spec.split(":", 1)
-            try:
-                module = importlib.import_module(module_name)
-                func = getattr(module, func_name)
-            except (ModuleNotFoundError, AttributeError):
-                missing.append(spec)
-                continue
-            resolved.append(func)
-        if missing:
-            raise StackUnavailableError(
-                f"unified weight-stack factory not available: {', '.join(missing)}",
-                fix="use --weight-backend legacy",
-            )
-        loader = resolved[0](ctx)
-        try:
-            return loader, resolved[1](ctx), resolved[2](ctx)
-        except BaseException:
-            try:
-                loader.close()
-            except Exception:
-                logger.exception("Loader cleanup failed after factory error")
-            raise
-
-
 _VALID_TRANSITIONS: dict[LoadState | None, frozenset[LoadState]] = {
     None: frozenset({LoadState.STRUCTURE_READY, LoadState.FAILED}),
     LoadState.STRUCTURE_READY: frozenset({LoadState.PLANNED, LoadState.FAILED}),
@@ -680,8 +550,17 @@ class _Startup:
             raise cancellation
 
     def construct_modules(self) -> None:
-        """Construct all three stack implementations through the configured factory."""
-        self.loader, self.hwm, self.offloader = self.factory.create(self.ctx)
+        """Load the concrete stack only after selecting the unified backend."""
+        try:
+            from .host import create_host_weight_manager
+            from .loader import create_loader
+            from .offload import create_offloader
+        except ImportError as exc:
+            raise StackUnavailableError(str(exc), fix="use --weight-backend legacy") from exc
+
+        self.loader = create_loader(self.ctx)
+        self.hwm = create_host_weight_manager(self.ctx)
+        self.offloader = create_offloader(self.ctx)
 
     def build_structure(self) -> None:
         """Build a complete model catalog before planning any storage."""
@@ -864,10 +743,9 @@ class _Startup:
 
 def run_unified_startup(ctx: StartupContext) -> WeightStackHandle:
     """Run the unified startup transaction (RFC 01 section 6)."""
-    require_healthy_weight_process()
-    if group is None:
-        from vllm_omni.diffusion.weight_management.group import GroupConfirmation
+    from .group import GroupConfirmation
 
+    require_healthy_weight_process()
     group = (
         GroupConfirmation(world_size=1, timeout_seconds=getattr(ctx.od_config, "dist_timeout", None))
         if ctx.world_size == 1

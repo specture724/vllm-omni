@@ -14,14 +14,15 @@ import torch
 from torch import nn
 from vllm.utils.import_utils import resolve_obj_by_qualname
 
-from vllm_omni.diffusion.weight_management.errors import ConstructionError, PreflightError
-from vllm_omni.diffusion.weight_management.loader.catalog import ComponentFacts, _infer, _resolve
-from vllm_omni.diffusion.weight_management.loader.rules.types import RuleTable, RuntimeDtype
+from ...errors import ConstructionError, PreflightError
+from ..catalog import ComponentFacts, _infer, _resolve
+from .types import RuleTable, RuntimeDtype
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.model_loader.construct import WeightDeclaration
-    from vllm_omni.diffusion.weight_management.interfaces import StartupContext
-    from vllm_omni.diffusion.weight_management.loader.loader import StructureFacts
+
+    from ...interfaces import StartupContext
+    from ..loader import StructureFacts
 
 
 class DtypeConfig(Protocol):
@@ -60,25 +61,29 @@ def _runtime_matches(rule: RuntimeDtype, name: str, platform: str) -> bool:
     )
 
 
-def value_dtype(table: RuleTable, name: str, stage: torch.dtype, platform: str) -> tuple[torch.dtype, str]:
-    """Return final dtype plus direct-checkpoint versus stage-rounded semantics."""
-    dtype, value = stage, "checkpoint"
-    for rule in table.keep_fp32:
-        if fnmatch.fnmatchcase(name, rule.pattern) and (not rule.stage_dtypes or stage in rule.stage_dtypes):
-            dtype, value = torch.float32, rule.value
-    for runtime in table.runtime_dtype:
+def _dtype_override(table: RuleTable, name: str, stage: torch.dtype, platform: str) -> tuple[torch.dtype, str] | None:
+    """The last runtime match overrides all checkpoint preservation rules."""
+    for runtime in reversed(table.runtime_dtype):
         if _runtime_matches(runtime, name, platform):
-            dtype, value = runtime.dtype, runtime.value
-    return dtype, value
+            return runtime.dtype, runtime.value
+    for rule in reversed(table.keep_fp32):
+        if fnmatch.fnmatchcase(name, rule.pattern) and (not rule.stage_dtypes or stage in rule.stage_dtypes):
+            return torch.float32, rule.value
+    return None
+
+
+def value_dtype(table: RuleTable, name: str, stage: torch.dtype, platform: str) -> tuple[torch.dtype, str]:
+    """Resolve checkpoint dtype and rounding for both preflight and writes."""
+    return _dtype_override(table, name, stage, platform) or (stage, "checkpoint")
 
 
 def construction_facts(
     model: nn.Module, ctx: StartupContext, declarations: tuple[WeightDeclaration, ...]
 ) -> StructureFacts:
     """Set meta layout/ties and return catalog identity and no-quantization diagnostics."""
-    from vllm_omni.diffusion.weight_management.components import _DECLARATIONS
-    from vllm_omni.diffusion.weight_management.loader.loader import StructureFacts, _modules, _sources
-    from vllm_omni.diffusion.weight_management.loader.rules import resolve_table
+    from ...components import _DECLARATIONS
+    from ..loader import StructureFacts, _modules, _sources
+    from . import resolve_table
 
     modules = _modules(model)
     source_owners, _ = _sources(modules, {id(item.module): item for item in declarations})
@@ -129,18 +134,10 @@ def construction_facts(
             if source_owners.get(prefix + name) != f"declared:{root}":
                 continue
             canonical_name = aliases.get(name, name)
-            dtype, _ = value_dtype(table, canonical_name, stage, ctx.device.type)
+            override = _dtype_override(table, canonical_name, stage, ctx.device.type)
             if parameter.is_floating_point():
-                dtypes[prefix + name] = dtype
-            preserved = any(
-                fnmatch.fnmatchcase(canonical_name, rule.pattern)
-                and (not rule.stage_dtypes or stage in rule.stage_dtypes)
-                for rule in table.keep_fp32
-            ) or any(
-                rule.dtype == torch.float32 and _runtime_matches(rule, canonical_name, ctx.device.type)
-                for rule in table.runtime_dtype
-            )
-            if dtype == torch.float32 and preserved:
+                dtypes[prefix + name] = override[0] if override else stage
+            if override and override[0] == torch.float32:
                 parent_path = name.rpartition(".")[0]
                 owner = declaration.module.get_submodule(parent_path)
                 method = getattr(owner, "quant_method", None)
@@ -159,15 +156,8 @@ def construction_facts(
                 relative = f"{path}.{name}" if path else name
                 if tensor is None or not tensor.is_floating_point():
                     continue
-                selected = any(_runtime_matches(rule, relative, ctx.device.type) for rule in table.runtime_dtype)
-                selected |= any(
-                    fnmatch.fnmatchcase(relative, rule.pattern)
-                    and (not rule.stage_dtypes or stage in rule.stage_dtypes)
-                    for rule in table.keep_fp32
-                )
-                if selected:
-                    dtype, _ = value_dtype(table, relative, stage, ctx.device.type)
-                    buffer_specs[id(module), name] = (dtype, torch.preserve_format)
+                if override := _dtype_override(table, relative, stage, ctx.device.type):
+                    buffer_specs[id(module), name] = (override[0], torch.preserve_format)
         for rule in table.memory_format:
             if rule.platforms and ctx.device.type not in rule.platforms:
                 continue
@@ -251,7 +241,7 @@ def configuration(module: nn.Module) -> dict[str, object] | None:
 
 def convert_keys(table: RuleTable, tensors: Iterable[tuple[str, torch.Tensor]]) -> dict[str, torch.Tensor]:
     """Apply ordered conversions to metadata or lazy tensor wrappers, never payloads."""
-    from vllm_omni.diffusion.weight_management.loader.reader import _natural_key
+    from ..reader import _natural_key
 
     values: dict[str, torch.Tensor] = {}
     for name, tensor in tensors:
@@ -313,7 +303,7 @@ def transform_values(
     meta_targets: Mapping[str, torch.Tensor] | None = None,
 ) -> dict[str, torch.Tensor]:
     """Execute declared final-storage transforms, including device-specific callbacks."""
-    from vllm_omni.diffusion.weight_management.loader.reader import lazy_transform
+    from ..reader import lazy_transform
 
     for rule in table.write_transforms:
         for target in rule.targets:

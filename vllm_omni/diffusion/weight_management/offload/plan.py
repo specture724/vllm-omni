@@ -14,10 +14,10 @@ from typing import TYPE_CHECKING, Literal
 
 import torch
 
-from vllm_omni.diffusion.weight_management.components import ComponentCatalog, TensorDecl
-from vllm_omni.diffusion.weight_management.errors import GroupConfirmationError, LifecycleError
-from vllm_omni.diffusion.weight_management.interfaces import AllGatherGroups, HostRequest
-from vllm_omni.diffusion.weight_management.interfaces import storage_span as storage_span
+from ..components import ComponentCatalog, TensorDecl
+from ..errors import GroupConfirmationError, LifecycleError
+from ..interfaces import AllGatherGroups, HostRequest
+from ..interfaces import storage_span as storage_span
 
 if TYPE_CHECKING:
     from torch.distributed import ProcessGroup
@@ -180,7 +180,7 @@ class PlacementPlan:
         for name, component in self.components.items():
             if component.group_size is None:
                 continue
-            from vllm_omni.diffusion.weight_management.host.layout import flatten_shard_unit
+            from ..host.layout import flatten_shard_unit
 
             metadata = []
             for unit_id in component.units:

@@ -13,8 +13,8 @@ from typing import Literal
 import regex
 import torch
 
-from vllm_omni.diffusion.weight_management.errors import ConstructionError
-from vllm_omni.diffusion.weight_management.loader.manifest import metadata_digest
+from ...errors import ConstructionError
+from ..manifest import metadata_digest
 
 
 @dataclass(frozen=True)
@@ -118,19 +118,9 @@ class RuleTable:
         ):
             raise ConstructionError("validated_with requires nonempty pinned library versions")
         object.__setattr__(self, "validated_with", MappingProxyType(dict(self.validated_with)))
-        for name in (
-            "tied",
-            "ignore_on_load",
-            "conversions",
-            "keep_fp32",
-            "write_transforms",
-            "initializers",
-            "runtime_dtype",
-            "memory_format",
-            "post_construct",
-        ):
-            if not isinstance(getattr(self, name), tuple):
-                raise ConstructionError(f"rule table {name} must be immutable tuple data")
+        for item in fields(self):
+            if isinstance(item.default, tuple) and not isinstance(getattr(self, item.name), tuple):
+                raise ConstructionError(f"rule table {item.name} must be immutable tuple data")
         aliases = dict(self.tied)
         if len(aliases) != len(self.tied) or any(
             not alias or not canonical or alias == canonical or canonical in aliases for alias, canonical in self.tied
@@ -140,12 +130,9 @@ class RuleTable:
             self.dtype.source == "fixed" and not isinstance(self.dtype.dtype, torch.dtype)
         ):
             raise ConstructionError("invalid construction dtype rule")
-        for preservation in self.keep_fp32:
-            if preservation.value not in ("checkpoint", "stage_rounded"):
-                raise ConstructionError("invalid checkpoint rounding rule")
-        for runtime in self.runtime_dtype:
-            if runtime.value not in ("checkpoint", "stage_rounded"):
-                raise ConstructionError("invalid checkpoint rounding rule")
+        rounding: tuple[KeepFp32 | RuntimeDtype, ...] = self.keep_fp32 + self.runtime_dtype
+        if any(rule.value not in ("checkpoint", "stage_rounded") for rule in rounding):
+            raise ConstructionError("invalid checkpoint rounding rule")
         patterns = list(self.ignore_on_load)
         for conversion in self.conversions:
             patterns.extend(conversion.srcs if conversion.kind == "merge" else (conversion.src,))

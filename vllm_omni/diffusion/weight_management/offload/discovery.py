@@ -13,8 +13,8 @@ from operator import attrgetter
 
 from torch import nn
 
-from vllm_omni.diffusion.weight_management.components import ComponentCatalog, pipeline_of
-from vllm_omni.diffusion.weight_management.errors import PlanningError
+from ..components import ComponentCatalog, pipeline_of
+from ..errors import PlanningError
 
 
 def _resolve(pipeline: nn.Module, path: str) -> object:
