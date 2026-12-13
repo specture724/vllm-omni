@@ -28,8 +28,8 @@ from vllm_omni.diffusion.weight_management.interfaces import (
     StartupContext,
     Topology,
 )
-from vllm_omni.diffusion.weight_management.offload.discovery import _expand_containers, _OwnedGraph, discover_blocks
-from vllm_omni.diffusion.weight_management.offload.layout import plan_rings, shard_layout
+from vllm_omni.diffusion.weight_management.offload.discovery import _OwnedGraph, discover_blocks
+from vllm_omni.diffusion.weight_management.offload.layout import ENCODERS, plan_rings, service_use_bytes, shard_layout
 from vllm_omni.diffusion.weight_management.offload.plan import (
     ComponentPlacement,
     DeviceDemand,
@@ -56,7 +56,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 _FP8_SCALAR_SCRATCH_BYTES = 8 * float64.itemsize
-_ENCODERS = frozenset({"text_encoder", "image_encoder", "audio_encoder"})
+_CONTAINERS = (nn.ModuleList, nn.ModuleDict, nn.ParameterList)
 
 
 class _Select(Protocol):
@@ -81,10 +81,10 @@ def _yielders(component: str, role: str, refs: Sequence[ComponentRef], selected:
     for ref in refs:
         if ref.name == component:
             continue
-        if role in _ENCODERS:
+        if role in ENCODERS:
             yields = ref.role == "dit"
         else:
-            yields = ref.role == "dit" or ref.role in _ENCODERS or (ref.role == "vae" and ref.name in selected)
+            yields = ref.role == "dit" or ref.role in ENCODERS or (ref.role == "vae" and ref.name in selected)
         if yields:
             result.add(ref.name)
     return frozenset(result)
@@ -200,18 +200,10 @@ def _make_unit(
     suffix = kind.value if kind in (UnitKind.MODULE, UnitKind.RESIDENT_LAYERS) else f"{kind.value}/{paths[0]}"
     tensors = [tensor for tensor in graph.entry.tensors if tensor.name in names]
     layout, device_bytes = unit_layout(tensors, kind=kind)
-    hooks = tuple(
-        dict.fromkeys(
-            (
-                *paths,
-                *(
-                    graph.paths[identity]
-                    for identity in graph.modules
-                    if names.intersection(graph.members.get(identity, ()))
-                ),
-            )
-        )
-    )
+    hooks = dict.fromkeys(paths)
+    for identity, path in graph.paths.items():
+        if names.intersection(graph.members.get(identity, ())):
+            hooks[path] = None
     streaming = kind in (UnitKind.BLOCK, UnitKind.GROUP)
     return Unit(
         f"{graph.component}/{suffix}",
@@ -220,7 +212,7 @@ def _make_unit(
         Trigger.RING if streaming else Trigger.USE,
         transport if streaming else Transport.RANK_LOCAL,
         paths,
-        hooks,
+        tuple(hooks),
         tuple(extent.name for extent, _ in layout),
         sum(extent.nbytes for extent, _ in layout),
         device_bytes,
@@ -249,45 +241,42 @@ def _partition(
                 "module settings require rank-local transfer without layer settings", component=choice.name
             )
         return [_make_unit(graph, UnitKind.MODULE, graph.roots, eligible, transport)] if eligible else []
+    positive = {name for name in eligible if graph.extents[name] > 0}
+
+    def transferable(identity: int) -> bool:
+        """Require a callable block owning at least one positive extent."""
+        module = graph.modules[identity]
+        return not isinstance(module, _CONTAINERS) and not positive.isdisjoint(graph.tensors(identity))
+
     grouped = bool(choice.setting.units)
-    targets: list[int] = []
     if grouped:
+        selected: set[int] = set()
         for group in choice.setting.units:
             patterns = graph.entry.decl.unit_groups.get(group)
             if patterns is None:
                 raise PlanningError("unknown unit-group name", component=choice.name, where=group)
             for pattern in patterns:
                 segments = pattern.split(".")
-                matches = [
-                    identity
-                    for identity in graph.modules
-                    if len(graph.relative[identity].split(".")) == len(segments)
-                    and all(
-                        want == "*" or want == actual
-                        for want, actual in zip(segments, graph.relative[identity].split("."))
-                    )
-                    and not isinstance(graph.modules[identity], (nn.ModuleList, nn.ModuleDict, nn.ParameterList))
-                    and any(graph.extents[name] > 0 for name in graph.tensors(identity) & eligible)
-                ]
+                matches = set()
+                for identity, path in graph.relative.items():
+                    parts = path.split(".")
+                    if len(parts) != len(segments):
+                        continue
+                    matched = all(want in ("*", actual) for want, actual in zip(segments, parts))
+                    if matched and transferable(identity):
+                        matches.add(identity)
                 if not matches:
                     raise PlanningError(
                         "unit-group pattern has no tensor-owning matches", component=choice.name, where=pattern
                     )
-                targets.extend(matches)
-        targets = [identity for identity in graph.modules if identity in targets]
+                selected.update(matches)
+        targets = [identity for identity in graph.modules if identity in selected]
         for identity in targets:
-            if any(other != identity and other in _descendants(graph, identity) for other in targets):
+            if len(selected.intersection(_descendants(graph, identity))) > 1:
                 raise PlanningError("nested unit-group matches", component=choice.name, where=graph.paths[identity])
     else:
-        for _, container in _expand_containers(graph.catalog, graph.component, containers):
-            targets.extend(
-                id(child)
-                for child in container._modules.values()
-                if child is not None
-                and not isinstance(child, (nn.ModuleList, nn.ModuleDict, nn.ParameterList))
-                and any(graph.extents[name] > 0 for name in graph.tensors(id(child)) & eligible)
-            )
-        targets = list(dict.fromkeys(targets))
+        children = (child for _, container in graph.expand(containers) for child in graph.children[id(container)])
+        targets = list(dict.fromkeys(child for child in children if transferable(child)))
     if not targets:
         if choice.if_no_blocks == "error":
             raise PlanningError(
@@ -311,10 +300,9 @@ def _partition(
     resident = 0 if grouped or transport is Transport.ALLGATHER else min(counts.get(choice.role, 0), len(targets))
     if transport is Transport.ALLGATHER and choice.setting.resident_layers:
         raise PlanningError("AllGather cannot use resident layers", component=choice.name)
-    if resident:
-        counts[choice.role] -= resident
     result = []
     if resident:
+        counts[choice.role] -= resident
         names = set().union(*(graph.tensors(identity) & eligible for identity in targets[:resident]))
         result.append(_make_unit(graph, UnitKind.RESIDENT_LAYERS, targets[:resident], names, transport))
         if resident == len(targets):
@@ -358,10 +346,7 @@ def _remainders(
     """Find non-DiT child remainders without making registered containers Units."""
     if identity in covered:
         return []
-    if (
-        isinstance(graph.modules[identity], (nn.ModuleList, nn.ModuleDict, nn.ParameterList))
-        or _descendants(graph, identity) & covered
-    ):
+    if isinstance(graph.modules[identity], _CONTAINERS) or _descendants(graph, identity) & covered:
         return [
             unit
             for child in graph.children[identity]
@@ -494,13 +479,14 @@ class UnifiedOffloader:
         for name, entry in catalog.entries.items():
             component_units = tuple(unit.unit_id for unit in units.values() if unit.component == name)
             estimate = estimates.get(name)
-            component_choice = selected.get(name)
+            choice_for_name = selected.get(name)
+            setting = choice_for_name.setting if choice_for_name else None
             components[name] = ComponentPlacement(
                 name,
                 entry.decl.role,
-                component_choice is not None,
-                component_choice.setting.mode.value if component_choice is not None else None,
-                Transport(component_choice.setting.weight_transfer.value) if component_choice is not None else None,
+                setting is not None,
+                setting.mode.value if setting else None,
+                Transport(setting.weight_transfer.value) if setting else None,
                 component_units,
                 tuple(t.name for t in entry.tensors if t.name not in owners),
                 entry.hsdp_managed,
@@ -510,6 +496,7 @@ class UnifiedOffloader:
                 not entry.hsdp_managed and not component_units,
                 discovered[name],
             )
+            divisor = fs.size if entry.hsdp_managed and fs is not None else 1
             for tensor in entry.tensors:
                 owner = owners.get(tensor.name)
                 placement = (
@@ -526,7 +513,6 @@ class UnifiedOffloader:
                     placements[alias] = placement
                 if owner is None:
                     span = tensor.nbytes
-                    divisor = fs.size if entry.hsdp_managed and fs is not None else 1
                     resident_bytes += (span + divisor - 1) // divisor
             if policy is not None:
                 backend = "shard" if estimate else "local" if component_units else "none"
@@ -536,9 +522,9 @@ class UnifiedOffloader:
                         {
                             "component": name,
                             "role": entry.decl.role,
-                            "key": selected[name].key if name in selected else "none",
-                            "mode": selected[name].setting.mode.value if name in selected else "none",
-                            "transfer": selected[name].setting.weight_transfer.value if name in selected else "none",
+                            "key": choice_for_name.key if choice_for_name else "none",
+                            "mode": setting.mode.value if setting else "none",
+                            "transfer": setting.weight_transfer.value if setting else "none",
                             "units": len(component_units),
                             "unit_kinds": tuple(dict.fromkeys(units[u].kind.value for u in component_units)),
                             "trigger": tuple(dict.fromkeys(units[u].trigger.value for u in component_units)),
@@ -549,20 +535,13 @@ class UnifiedOffloader:
                         },
                     )
                 )
-        use_bytes = {
-            name: sum(u.device_bytes for u in units.values() if u.component == name and u.trigger is Trigger.USE)
-            for name in components
-        }
-        dit_peak = max((size for name, size in use_bytes.items() if components[name].role == "dit"), default=0)
-        encoder_peak = sum(size for name, size in use_bytes.items() if components[name].role in _ENCODERS)
-        vae_peak = max((size for name, size in use_bytes.items() if components[name].role == "vae"), default=0)
         demand = DeviceDemand(
             resident_bytes,
             sum(prod(slot.shape) * slot.dtype.itemsize for slot in catalog.overlay_slots),
             sum(ring.buffer_bytes for ring in rings.values()),
             2 * max(shard_bytes.values(), default=0) + sum(spec.group_size * 8 for spec in estimates.values()),
             catalog.write_transient.adapter_delta_bytes + _quant_scratch(catalog),
-            max(dit_peak, encoder_peak + vae_peak),
+            service_use_bytes(units, components),
         )
         request = HostRequest(
             tuple(
@@ -575,11 +554,7 @@ class UnifiedOffloader:
             2 * 256 * 1024**2 if units else 0,
             max(
                 catalog.write_transient.quant_layer_bytes,
-                max(
-                    (tensors[name].nbytes for name in owners),
-                    default=0,
-                )
-                + catalog.write_transient.adapter_delta_bytes,
+                max((tensors[name].nbytes for name in owners), default=0) + catalog.write_transient.adapter_delta_bytes,
             ),
             all(entry.shapes_final for entry in catalog.entries.values() if not entry.hsdp_managed),
         )

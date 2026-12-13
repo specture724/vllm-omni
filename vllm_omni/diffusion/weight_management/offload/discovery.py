@@ -163,15 +163,18 @@ class _OwnedGraph:
             walk(root)
         return tuple(containers)
 
+    def expand(self, paths: tuple[str, ...]) -> tuple[tuple[str, nn.Module], ...]:
+        """Resolve eligible containers against this graph's ownership index."""
+        if self.entry.decl.repeated_blocks is not None:
+            return self.containers(paths)
+        return tuple((path, module) for path, module in self.automatic() if self.relative[id(module)] in paths)
+
 
 def _expand_containers(
     catalog: ComponentCatalog, component: str, paths: tuple[str, ...]
 ) -> tuple[tuple[str, nn.Module], ...]:
     """Resolve paths to eligible canonical containers for later block partitioning."""
-    graph = _OwnedGraph(pipeline_of(catalog), catalog, component)
-    if graph.entry.decl.repeated_blocks is not None:
-        return graph.containers(paths)
-    return tuple((path, module) for path, module in graph.automatic() if graph.relative[id(module)] in paths)
+    return _OwnedGraph(pipeline_of(catalog), catalog, component).expand(paths)
 
 
 def discover_blocks(catalog: ComponentCatalog) -> dict[str, tuple[str, ...]]:

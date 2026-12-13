@@ -209,36 +209,25 @@ def peer_credentials(connection: socket.socket, *, expected_pid: int | None = No
 
 def handoff_packets(final_digest: str, files: Sequence[tuple[str, int, int]]) -> tuple[Packet, ...]:
     """Batch borrowed file descriptors in deterministic key order."""
-    ordered = sorted(files)
-    if not ordered or len({key for key, _, _ in ordered}) != len(ordered):
-        raise ProtocolError("handoff requires unique nonempty files")
-    count = (len(ordered) + MAX_PACKET_FDS - 1) // MAX_PACKET_FDS
-    packets = []
-    for seq, start in enumerate(range(0, len(ordered), MAX_PACKET_FDS)):
-        batch = ordered[start : start + MAX_PACKET_FDS]
-        message = make_packet(
-            "HANDOFF", final_digest=final_digest, seq=seq, count=count, files=[[key, size] for key, _, size in batch]
-        ).message
-        packets.append(Packet(message, tuple(fd for _, fd, _ in batch)))
-    return tuple(packets)
+    return _file_packets("HANDOFF", files, final_digest=final_digest)
 
 
 def grant_packets(rank: int, group_digest: str, files: Sequence[tuple[str, int, int]]) -> tuple[Packet, ...]:
     """Batch writable descriptors only for an authenticated replica member."""
+    return _file_packets("GRANT", files, rank=rank, group_digest=group_digest)
+
+
+def _file_packets(kind: str, files: Sequence[tuple[str, int, int]], **fields: object) -> tuple[Packet, ...]:
+    """Keep file descriptors and metadata in the same order across batches."""
     ordered = sorted(files)
     if not ordered or len({key for key, _, _ in ordered}) != len(ordered):
-        raise ProtocolError("grant requires unique nonempty files")
+        raise ProtocolError(f"{kind.lower()} requires unique nonempty files")
     count = (len(ordered) + MAX_PACKET_FDS - 1) // MAX_PACKET_FDS
     packets = []
     for seq, start in enumerate(range(0, len(ordered), MAX_PACKET_FDS)):
         batch = ordered[start : start + MAX_PACKET_FDS]
         message = make_packet(
-            "GRANT",
-            rank=rank,
-            group_digest=group_digest,
-            seq=seq,
-            count=count,
-            files=[[key, size] for key, _, size in batch],
+            kind, **fields, seq=seq, count=count, files=[[key, size] for key, _, size in batch]
         ).message
         packets.append(Packet(message, tuple(fd for _, fd, _ in batch)))
     return tuple(packets)

@@ -353,6 +353,8 @@ class _VideoVAEPartProxy(nn.Module):
 class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
     """Adapter around the checkpoint's native parallel-tiled video VAE."""
 
+    _unified_weights: bool = False
+
     decode_dtype: torch.dtype = torch.float16
     _pixel_transform: Callable[[torch.Tensor], torch.Tensor] | None = None
     stack_decode_tiles: bool = True
@@ -563,7 +565,7 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
 
     def _load_part_to_device(self, part: str) -> None:
         """Keep split-part legacy movement outside unified runtime ownership."""
-        if getattr(self, "_unified_weights", False):
+        if self._unified_weights:
             return
         stager = self._part_stager(part) or self._stager
         if stager is not None:
@@ -575,7 +577,7 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
 
     def _offload_part_to_cpu(self, part: str) -> None:
         """Keep split-part legacy movement outside unified runtime ownership."""
-        if getattr(self, "_unified_weights", False):
+        if self._unified_weights:
             return
         stager = self._part_stager(part) or self._stager
         if stager is not None:
@@ -593,7 +595,7 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
 
     def load_to_device(self) -> None:
         """Keep legacy movement outside unified runtime ownership."""
-        if getattr(self, "_unified_weights", False):
+        if self._unified_weights:
             return
         if self._encoder_stager is not None:
             self._encoder_stager.load()
@@ -611,7 +613,7 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
 
     def offload_to_cpu(self) -> None:
         """Keep legacy movement outside unified runtime ownership."""
-        if getattr(self, "_unified_weights", False):
+        if self._unified_weights:
             return
         if self._encoder_stager is not None:
             self._encoder_stager.offload()
@@ -995,7 +997,7 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
     @contextmanager
     def _seeded_encode(self, tiling: AbstractContextManager) -> Iterator[torch.device]:
         """Temporarily cast legacy weights only. Unified owns a separate FP32 encoder."""
-        if getattr(self, "_unified_weights", False):
+        if self._unified_weights:
             from vllm_omni.diffusion.weight_management import execution_device
 
             device = execution_device()
@@ -1217,7 +1219,7 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         Match VideoX-Fun control/inpaint encoding: normalize on-device in FP32,
         then encode under FP16 autocast rather than the keyframe sampling path.
         """
-        if getattr(self, "_unified_weights", False):
+        if self._unified_weights:
             from vllm_omni.diffusion.weight_management import execution_device
 
             device = execution_device()
@@ -1434,6 +1436,8 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
 class MiniMaxH3AudioVAE(nn.Module):
     """Adapt the native FP32 DAC/BigVGAN audio codec."""
 
+    _unified_weights: bool = False
+
     def __init__(
         self,
         component_path: str,
@@ -1500,7 +1504,7 @@ class MiniMaxH3AudioVAE(nn.Module):
 
     def load_to_device(self) -> None:
         """Keep legacy movement outside unified runtime ownership."""
-        if getattr(self, "_unified_weights", False):
+        if self._unified_weights:
             return
         if self._stager is not None:
             self._stager.load()
@@ -1517,7 +1521,7 @@ class MiniMaxH3AudioVAE(nn.Module):
         stats_cache = getattr(self, "_stats_cache", None)
         if stats_cache is not None:
             stats_cache.clear()
-        if getattr(self, "_unified_weights", False):
+        if self._unified_weights:
             return
         if self._stager is not None:
             self._stager.offload()
@@ -1554,7 +1558,7 @@ class MiniMaxH3AudioVAE(nn.Module):
                 1,
             )
         waveform = waveform[:MINIMAX_H3_AUDIO_CHANNELS]
-        if getattr(self, "_unified_weights", False):
+        if self._unified_weights:
             from vllm_omni.diffusion.weight_management import execution_device
 
             device = execution_device()

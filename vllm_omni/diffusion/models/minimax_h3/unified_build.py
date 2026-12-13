@@ -35,13 +35,10 @@ def using_unified_weights() -> bool:
 
 def encoder_uses_allgather(config: OmniDiffusionConfig) -> bool:
     """H3 names its encoder after its role, so both selectors use the same key."""
-    from vllm_omni.diffusion.weight_management.policy import WeightTransfer, cached_policy
+    from vllm_omni.diffusion.weight_management.policy import cached_policy
 
     policy = cached_policy(config)
-    return policy is not None and any(
-        s.key == "text_encoder" and s.setting is not None and s.setting.weight_transfer is WeightTransfer.ALLGATHER
-        for s in policy.selectors
-    )
+    return policy is not None and any(s.key == "text_encoder" and s.uses_allgather for s in policy.selectors)
 
 
 def vision_rotary_device(config: OmniDiffusionConfig, device: torch.device) -> torch.device:
@@ -181,6 +178,9 @@ def _vae_writer(model: nn.Module) -> partial[set[str]]:
     return partial(write_native_vae, load_dtypes={key: t.dtype for key, t in _native_tensors(model).items()})
 
 
+_VIDEO_PARTS = {"encoder": ("encoder", "quant_conv"), "decoder": ("post_quant_conv", "decoder")}
+
+
 def build_video_vae(component_path: str, config: dict[str, Any], *, encode_only: bool, decode_only: bool) -> nn.Module:
     """Construct the checkpoint's exact native video tree from JSON only."""
     from .vae import _build_video_model, _remove_modules
@@ -188,10 +188,10 @@ def build_video_vae(component_path: str, config: dict[str, Any], *, encode_only:
     dtype = torch.float32 if encode_only else torch.get_default_dtype()
     wrapper, model = _build_video_model(component_path, config, dtype=dtype)
     if encode_only:
-        _remove_modules(model, ("decoder", "post_quant_conv"))
+        _remove_modules(model, _VIDEO_PARTS["decoder"])
     elif decode_only:
-        _remove_modules(model, ("encoder", "quant_conv"))
-    for name in ("encoder", "quant_conv", "post_quant_conv", "decoder"):
+        _remove_modules(model, _VIDEO_PARTS["encoder"])
+    for name in (*_VIDEO_PARTS["encoder"], *_VIDEO_PARTS["decoder"]):
         child = getattr(model, name, None)
         if child is None:
             continue
@@ -316,7 +316,7 @@ def declare_native_components(pipeline: nn.Module) -> None:
         )
     video = getattr(pipeline, "video_vae", None)
     if video is not None:
-        for part, names in (("encoder", ("encoder", "quant_conv")), ("decoder", ("post_quant_conv", "decoder"))):
+        for part, names in _VIDEO_PARTS.items():
             roots = tuple(f"video_vae.remote.model.{name}" for name in names if hasattr(video.model, name))
             if roots:
                 declarations.append(ComponentDecl(f"video_vae_{part}", "vae", roots))

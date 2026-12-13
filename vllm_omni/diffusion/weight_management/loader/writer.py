@@ -36,7 +36,7 @@ from vllm_omni.diffusion.weight_management.interfaces import (
 from vllm_omni.diffusion.weight_management.loader.catalog import _resolve
 from vllm_omni.diffusion.weight_management.loader.manifest import FinalEntry, FinalManifest, ManifestEntry
 from vllm_omni.diffusion.weight_management.loader.quant import QuantInputWrite, QuantizationPlan, QuantLayer
-from vllm_omni.diffusion.weight_management.loader.reader import Preflight
+from vllm_omni.diffusion.weight_management.loader.reader import Preflight, _cast_rule_values, _stream_headers
 from vllm_omni.diffusion.weight_management.loader.rules.types import Initializer
 from vllm_omni.diffusion.weight_management.loader.transient import WriteTransientPeak
 from vllm_omni.diffusion.weight_management.observability import log_event
@@ -113,17 +113,7 @@ class _Binding:
 def _preweight_binding(
     name: str, parameter: nn.Parameter, *, unallocated: bool = False, partial: bool = False
 ) -> _Binding:
-    entry = ManifestEntry(
-        name,
-        "",
-        "parameter",
-        tuple(parameter.shape),
-        parameter.dtype,
-        tuple(parameter.stride()),
-        parameter.nbytes,
-        (),
-        False,
-    )
+    entry = ManifestEntry(name, "", "parameter", *_layout(parameter), parameter.nbytes, (), False)
     return _Binding(
         entry, parameter, False, _storage(parameter), "self", unallocated=unallocated, sources=[] if partial else None
     )
@@ -198,9 +188,9 @@ class _WriteCoverage(TorchDispatchMode):
                 continue
             if tensor.dtype != binding.entry.dtype:
                 self._fail("write changes the destination element dtype", binding.entry.name)
+            first = (offset - begin) // tensor.element_size()
+            last = first + tensor.numel()
             if binding.partition is not None:
-                first = (offset - begin) // tensor.element_size()
-                last = first + tensor.numel()
                 lower = binding.partition.start // tensor.element_size()
                 upper = binding.partition.stop // tensor.element_size()
                 if not tensor.is_contiguous() or first < lower or last > upper:
@@ -212,8 +202,7 @@ class _WriteCoverage(TorchDispatchMode):
                 self._fail(
                     "native writer does not support partial noncontiguous destination writes", binding.entry.name
                 )
-            first = (offset - begin) // tensor.element_size()
-            return binding, first, first + tensor.numel()
+            return binding, first, last
         if candidates:
             self._fail("write escapes the declared tensor storage extent", candidates[0][0].entry.name)
         return None
@@ -313,25 +302,24 @@ class _WriteCoverage(TorchDispatchMode):
                 self._fail("indexed write escapes destination bounds", binding.entry.name)
             return [index % size for index in values]
 
+        def mask_intervals(mask: torch.Tensor) -> list[tuple[int, int]]:
+            positions = mask.reshape(-1).nonzero().reshape(-1).tolist()
+            return [(begin + position, begin + position + 1) for position in positions]
+
         intervals: list[tuple[int, int]] = []
         if op == "aten.index_copy_.default":
             dim = argument(1, "dim") % tensor.ndim
             indices = integer_indices(argument(2, "index"), tensor.shape[dim])
             width = math.prod(tensor.shape[dim + 1 :])
             for outer in range(math.prod(tensor.shape[:dim])):
-                intervals.extend(
-                    (
-                        begin + (outer * tensor.shape[dim] + index) * width,
-                        begin + (outer * tensor.shape[dim] + index + 1) * width,
-                    )
-                    for index in indices
-                )
+                for row in indices:
+                    start = begin + (outer * tensor.shape[dim] + row) * width
+                    intervals.append((start, start + width))
         elif op in ("aten.masked_fill_.Scalar", "aten.masked_fill_.Tensor"):
             mask = argument(1, "mask")
             if mask.is_meta or mask.dtype != torch.bool:
                 self._fail("masked write requires a concrete boolean mask", binding.entry.name)
-            positions = mask.expand(tensor.shape).reshape(-1).nonzero().reshape(-1).tolist()
-            intervals = [(begin + position, begin + position + 1) for position in positions]
+            intervals = mask_intervals(mask.expand(tensor.shape))
         elif op in ("aten.scatter_.src", "aten.scatter_.value"):
             dim = argument(1, "dim") % tensor.ndim
             index = argument(2, "index")
@@ -350,10 +338,8 @@ class _WriteCoverage(TorchDispatchMode):
                 mask = index_tensors[0]
                 if mask.is_meta or tuple(mask.shape) != tuple(tensor.shape):
                     self._fail("boolean indexed writes require a concrete full-shape mask", binding.entry.name)
-                positions = mask.reshape(-1).nonzero().reshape(-1).tolist()
-                intervals = [(begin + position, begin + position + 1) for position in positions]
+                intervals = mask_intervals(mask)
             else:
-                index_tensors.extend([None] * (tensor.ndim - len(index_tensors)))
                 axes = [axis for axis, index in enumerate(index_tensors) if index is not None]
                 expanded = torch.broadcast_tensors(*(index for index in index_tensors if index is not None))
                 selected_axes = [integer_indices(index, tensor.shape[axis]) for axis, index in zip(axes, expanded)]
@@ -388,6 +374,13 @@ class _WriteCoverage(TorchDispatchMode):
             ]
             if missing:
                 raise WriteError("incomplete native tensor writes: " + ", ".join(missing), where=", ".join(missing))
+
+
+def _consume(result: Iterable[object] | None) -> None:
+    """Exhaust generator-based loaders without retaining their reported names."""
+    if result is not None:
+        for _ in result:
+            pass
 
 
 class NativeWriter:
@@ -543,6 +536,14 @@ class NativeWriter:
                 raise WriteError("invalid physical shard interval", where=entry.name)
             self._partitions[entry.name] = partition
 
+    def _quant_component(self, layer: QuantLayer) -> str:
+        return self.bindings[layer.name(layer.spec.outputs[0].name)].entry.component
+
+    def _preweights_complete(self, layer: QuantLayer) -> bool:
+        return layer.started and all(
+            binding.written == binding.elements for binding in self._preweights[layer.path].values()
+        )
+
     def _partial_quant(self, layer: QuantLayer) -> bool:
         """Use one partial protocol for every member of a supported thin shard group."""
         return layer.spec.partial is not None and all(
@@ -589,7 +590,7 @@ class NativeWriter:
             if layer.complete:
                 raise WriteError("quantized layer received duplicate preweights", where=layer.path)
             assert self._transients is not None
-            component = self.bindings[layer.name(layer.spec.outputs[0].name)].entry.component
+            component = self._quant_component(layer)
             with self._transients.scope(component, (args, kwargs)):
                 if not layer.started:
                     if any(
@@ -599,9 +600,7 @@ class NativeWriter:
                         raise WriteError("checkpoint interleaves incomplete quantized layers", where=layer.path)
                     self._start_quant_layer(layer, tracker)
                 result = original(*args, **kwargs)
-                if not self._partial_quant(layer) and all(
-                    binding.written == binding.elements for binding in self._preweights[layer.path].values()
-                ):
+                if not self._partial_quant(layer) and self._preweights_complete(layer):
                     self._finish_quant_layer(layer, tracker)
             return result
 
@@ -633,7 +632,7 @@ class NativeWriter:
         """Materialize one layer outside permanent pools, retaining meta on nonproducers."""
         partial = self._partial_quant(layer)
         meta = partial or not self._quant_producer(layer)
-        component = self.bindings[layer.name(layer.spec.outputs[0].name)].entry.component
+        component = self._quant_component(layer)
         mode = "owned" if partial else "metadata" if meta and layer.spec.init_processed else "complete"
         log_event(logger, "quantization_work", component=component, layer=layer.path, mode=mode)
         inputs = {}
@@ -705,15 +704,11 @@ class NativeWriter:
             if binding.host and binding.required_elements == 0:
                 assert self._storage is not None
                 self._storage.note_written(binding.entry.name)
-            original = layer.parameters.get(output.name)
-            if original is not None:
-                parameter = original
-            elif outputs is not None:
-                parameter = nn.Parameter(binding.tensor, requires_grad=False)
-            elif isinstance(result, nn.Parameter):
-                parameter = result
-            else:
-                raise WriteError("quantization output must be a registered parameter", where=binding.entry.name)
+            parameter = layer.parameters.get(output.name)
+            if parameter is None:
+                parameter = nn.Parameter(binding.tensor, requires_grad=False) if outputs is not None else result
+                if not isinstance(parameter, nn.Parameter):
+                    raise WriteError("quantization output must be a registered parameter", where=binding.entry.name)
             replacement = _parameter_like(parameter, binding.tensor)
             torch.utils.swap_tensors(parameter, replacement)
             for path in (binding.entry.name, *binding.entry.aliases):
@@ -773,57 +768,50 @@ class NativeWriter:
             raise LifecycleError("native writer can write only once")
         self._storage = storage
         try:
-            if self.hsdp is not None and self.hsdp.presharded:
-                self.hsdp.check_sources()
+            reader = self.preflight.reader_state
+            presharded = self.hsdp if self.hsdp is not None and self.hsdp.presharded else None
+            if presharded is not None:
+                presharded.check_sources()
             self._bind(transaction, storage)
             if self.quantization is not None and self.quantization.layers:
                 self._transients = WriteTransientPeak(
                     self.ctx.device, (value.tensor for value in self.bindings.values())
                 )
-            if self.hsdp is not None and self.hsdp.presharded:
-                self.hsdp.materialize_presharded(self.model, self.preflight.reader_state)
+            if presharded is not None:
+                presharded.materialize_presharded(self.model, reader)
                 self._bind_hsdp_shards()
             tracker = self._tracker = _WriteCoverage(self.bindings, storage, sharded_names=self.preflight.sharded_names)
             self._wrap_quant_loaders(tracker)
             self._validate_quant_producers()
             with torch.no_grad(), tracker:
-                if self.hsdp is not None and self.hsdp.presharded:
-                    self.hsdp.read_presharded(self.model, self.preflight.reader_state)
+                if presharded is not None:
+                    presharded.read_presharded(self.model, reader)
                 for declaration in self.declarations.values():
                     streams = [
                         stream
-                        for stream in self.preflight.reader_state.streams
+                        for stream in reader.streams
                         if not stream.pipeline and (declaration.module is _resolve(self.model, stream.binding))
                     ]
                     if not streams:
                         continue
                     binding = streams[0].binding
-                    if (
-                        self.hsdp is not None
-                        and self.hsdp.presharded
-                        and all(
-                            self.hsdp.owns_checkpoint(f"{binding}.{header.name}" if binding else header.name)
-                            for stream in streams
-                            for file in stream.files
-                            for header in file.tensors
-                        )
+                    if presharded is not None and all(
+                        presharded.owns_checkpoint(f"{binding}.{header.name}" if binding else header.name)
+                        for stream in streams
+                        for header in _stream_headers(stream)
                     ):
                         continue
                     for stream in streams:
-                        if isinstance(stream.source, BufferSource):
-                            target = declaration.module.get_buffer(stream.source.buffer)
-                            for file in stream.files:
-                                for header in file.tensors:
-                                    planned = self.preflight.reader_state.rule_metadata.get(binding, {}).get(
-                                        header.name
-                                    )
-                                    dtype = planned.dtype if planned is not None else header.dtype
-                                    if dtype != target.dtype:
-                                        path = f"{binding}.{header.name}" if binding else header.name
-                                        raise WriteError(
-                                            f"buffer source dtype mismatch: {dtype} != {target.dtype}",
-                                            where=path,
-                                        )
+                        if not isinstance(stream.source, BufferSource):
+                            continue
+                        metadata = reader.rule_metadata.get(binding, {})
+                        target = declaration.module.get_buffer(stream.source.buffer)
+                        for header in _stream_headers(stream):
+                            planned = metadata.get(header.name)
+                            dtype = planned.dtype if planned is not None else header.dtype
+                            if dtype != target.dtype:
+                                path = f"{binding}.{header.name}" if binding else header.name
+                                raise WriteError(f"buffer source dtype mismatch: {dtype} != {target.dtype}", where=path)
                     tensors = self._rule_stream(binding, declaration)
                     if declaration.writer is not None:
                         result = declaration.writer(declaration.module, tensors)
@@ -840,40 +828,31 @@ class NativeWriter:
                                 raise WriteError("unexpected native checkpoint key", where=f"{binding}.{name}")
                             getattr(target, "weight_loader", default_weight_loader)(target, tensor)
                         result = None
-                    if result is not None:
-                        for _name in result:
-                            pass
+                    _consume(result)
                 if any(
-                    stream.pipeline
-                    and any(
-                        self.hsdp is None or not self.hsdp.owns_checkpoint(header.name)
-                        for file in stream.files
-                        for header in file.tensors
-                    )
-                    for stream in self.preflight.reader_state.streams
+                    self.hsdp is None or not self.hsdp.owns_checkpoint(header.name)
+                    for stream in reader.streams
+                    if stream.pipeline
+                    for header in _stream_headers(stream)
                 ):
                     load = getattr(self.model, "load_weights", None)
                     if not callable(load):
                         raise WriteError("native pipeline sources require pipeline.load_weights")
                     result = load(
                         (name, tensor)
-                        for name, tensor in self.preflight.reader_state.iter_tensors(pipeline=True)
+                        for name, tensor in reader.iter_tensors(pipeline=True)
                         if self.hsdp is None or not self.hsdp.owns_checkpoint(name)
                     )
-                    if result is not None:
-                        for _name in result:
-                            pass
+                    _consume(result)
                 if self.overlay is not None:
-                    self.overlay.write_fixed(self.preflight.reader_state)
+                    self.overlay.write_fixed(reader)
                 if self.quantization is not None:
                     for layer in self.quantization.layers:
                         if self._partial_quant(layer):
-                            if not layer.started or any(
-                                binding.written != binding.elements for binding in self._preweights[layer.path].values()
-                            ):
+                            if not self._preweights_complete(layer):
                                 raise WriteError("incomplete quantized preweights", where=layer.path)
                             assert self._transients is not None
-                            component = self.bindings[layer.name(layer.spec.outputs[0].name)].entry.component
+                            component = self._quant_component(layer)
                             with self._transients.scope(component, ()):
                                 self._finish_quant_layer(layer, tracker)
             if self.quantization is not None:
@@ -885,17 +864,17 @@ class NativeWriter:
                 if preserved.written == 0:
                     preserved.written = preserved.elements
             tracker.verify(complete=False)
-            if self.hsdp is not None and self.hsdp.presharded:
+            if presharded is not None:
                 missing_dcp = [
                     name
-                    for name in self.hsdp.checkpoint_names
+                    for name in presharded.checkpoint_names
                     if self.bindings[name].written != self.bindings[name].elements
                 ]
                 if missing_dcp:
                     raise WriteError("incomplete DCP tensor writes: " + ", ".join(sorted(missing_dcp)))
                 self._refresh_hsdp()
                 for state in self.bindings.values():
-                    if state.entry.component in self.hsdp.components:
+                    if state.entry.component in presharded.components:
                         state.written = state.elements
             initializers = self._initializers()
             missing = [
@@ -906,7 +885,7 @@ class NativeWriter:
             if missing:
                 raise WriteError("incomplete native tensor writes: " + ", ".join(missing))
             self._verify_bindings()
-            self.preflight.reader_state.trap.check_violations()
+            reader.trap.check_violations()
             self._written = True
             if self._transients is not None:
                 for component, peak in self._transients.peaks.items():
@@ -930,11 +909,7 @@ class NativeWriter:
                 seen.add(id(error))
                 traceback.clear_frames(error.__traceback__)
                 pending.extend(parent for parent in (error.__cause__, error.__context__) if parent is not None)
-            try:
-                self.abort()
-            except BaseException as cleanup_error:
-                if note := getattr(exc, "add_note", None):
-                    note(f"native binding rollback failed: {cleanup_error}")
+            self._rollback(exc)
             if isinstance(exc, Exception) and not isinstance(exc, WeightStackError):
                 raise WriteError(f"native model writer failed: {exc}") from exc
             raise
@@ -949,15 +924,12 @@ class NativeWriter:
                 for name, tensor in tensors
                 if not self.hsdp.owns_checkpoint(f"{binding}.{name}" if binding else name)
             )
-        if declaration.rules is None:
+        if declaration.rules is None or not reader.rules[binding][0].write_transforms:
             yield from tensors
             return
-        from vllm_omni.diffusion.weight_management.loader.rules.execution import transform_values, value_dtype
+        from vllm_omni.diffusion.weight_management.loader.rules.execution import transform_values
 
         table, stage = reader.rules[binding]
-        if not table.write_transforms:
-            yield from tensors
-            return
         prefix = binding + "." if binding else ""
         meta_targets = {
             name[len(prefix) :]: reader.rule_metadata[binding][name[len(prefix) :]]
@@ -965,13 +937,7 @@ class NativeWriter:
             if name.startswith(prefix) and state.tensor.is_meta and name[len(prefix) :] in reader.rule_metadata[binding]
         }
         values = transform_values(table, dict(tensors), self.ctx.device, meta_targets)
-        for name, value in values.items():
-            if value.is_floating_point():
-                dtype, rounding = value_dtype(table, name, stage, self.ctx.device.type)
-                if rounding == "stage_rounded":
-                    value = value.to(dtype=stage)
-                value = value.to(dtype=dtype)
-            yield name, value
+        yield from _cast_rule_values(values, table, stage, self.ctx.device.type)
 
     def _initializers(self) -> dict[str, tuple[Initializer, nn.Module]]:
         """Resolve initializer patterns to canonical destinations for finalization."""
@@ -1057,20 +1023,15 @@ class NativeWriter:
             live = {}
             for binding in self.bindings.values():
                 entry, tensor = binding.entry, binding.tensor
-                tensors = tuple(
-                    {
-                        id(item): item for item in (_resolve(self.model, name) for name in (entry.name, *entry.aliases))
-                    }.values()
-                )
+                # _verify_bindings just checked object identity for every alias.
+                tensors = (tensor,)
                 for name in (entry.name, *entry.aliases):
                     live[name] = tensors
                 entries.append(
                     FinalEntry(
                         entry.name,
                         entry.component,
-                        tuple(tensor.shape),
-                        tensor.dtype,
-                        tuple(tensor.stride()),
+                        *_layout(tensor),
                         "host"
                         if binding.host
                         else "hsdp"
@@ -1102,11 +1063,7 @@ class NativeWriter:
             self._finalized = True
             return manifest
         except BaseException as exc:
-            try:
-                self.abort()
-            except BaseException as cleanup_error:
-                if note := getattr(exc, "add_note", None):
-                    note(f"native binding rollback failed: {cleanup_error}")
+            self._rollback(exc)
             if isinstance(exc, Exception) and not isinstance(exc, WeightStackError):
                 raise FinalizeError(f"native finalization failed: {exc}") from exc
             raise
@@ -1186,6 +1143,14 @@ class NativeWriter:
         finally:
             for binding, original, _ in reversed(placeholders):
                 torch.utils.swap_tensors(binding.tensor, original)
+
+    def _rollback(self, exc: BaseException) -> None:
+        """Keep the original write or finalization failure if cleanup also fails."""
+        try:
+            self.abort()
+        except BaseException as cleanup_error:
+            if note := getattr(exc, "add_note", None):
+                note(f"native binding rollback failed: {cleanup_error}")
 
     def abort(self) -> None:
         """Restore original meta/CPU bindings locally after any pre-finalization failure."""

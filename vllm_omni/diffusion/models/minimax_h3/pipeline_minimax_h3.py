@@ -868,6 +868,7 @@ class MiniMaxH3Pipeline(
     denoise_step_updates_state: ClassVar[bool] = True
     manages_prompt_embed_cache: ClassVar[bool] = True
     _prompt_embed_cache: PromptEmbedCache | None = None
+    _unified_weights: bool = False
     _encoder_allgather: bool = False
     # DiT implementation constructed for the primary ``transformer``.
     # ``None`` means this module's ``MiniMaxH3DiTModel`` (resolved at call time);
@@ -1860,6 +1861,8 @@ class MiniMaxH3Pipeline(
                 return prefix
             raise ValueError(f"unexpected MiniMax-H3 weight {name!r}")
 
+        # Unified fuses adapters in the reader before invoking this writer.
+        legacy = not self._unified_weights
         loaded_with_prefix = set(getattr(self, "_file_backed_weight_names", ()))
         loaded_prefixes: set[str] = set()
         transformer_loaded: set[str] = set()
@@ -1873,11 +1876,11 @@ class MiniMaxH3Pipeline(
             if component is None:
                 raise ValueError(f"MiniMax-H3 component {prefix.removesuffix('.')!r} is disabled in this deployment")
             stream = ((name[len(prefix) :], tensor) for name, tensor in grouped_weights)
-            if prefix == "transformer." and self._vdn is not None and not getattr(self, "_unified_weights", False):
+            if prefix == "transformer." and legacy and self._vdn is not None:
                 stream = self._vdn.apply(stream)
             if prefix == "transformer." and self._regenerate is not None:
                 stream = self._regenerate.apply(stream)
-            if prefix == "transformer." and self._fasth3 is not None and not getattr(self, "_unified_weights", False):
+            if prefix == "transformer." and legacy and self._fasth3 is not None:
                 # Fuse before the model shards anything, which is also the only
                 # point where the checkpoint's fused QKV/MLP layouts are intact.
                 stream = self._fasth3.apply(stream)
@@ -1895,16 +1898,14 @@ class MiniMaxH3Pipeline(
         # file-backed offload). The text encoder uses the shared component
         # loader so online quantization and offload processing follow the same
         # path as the DiT.
-        for component_name in (
-            () if getattr(self, "_unified_weights", False) else ("video_vae", "audio_vae", "latent_upscaler")
-        ):
+        for component_name in ("video_vae", "audio_vae", "latent_upscaler") if legacy else ():
             component = getattr(self, component_name, None)
             if component is None:
                 continue
             loaded_with_prefix.update(f"{component_name}.{name}" for name, _ in component.named_parameters())
-        if self._vdn is not None and not getattr(self, "_unified_weights", False):
+        if legacy and self._vdn is not None:
             self._vdn.validate(transformer_loaded, self.transformer.vdn_parameter_names())
-        if self._fasth3 is not None and not getattr(self, "_unified_weights", False):
+        if legacy and self._fasth3 is not None:
             # load_weights only warns on a parameter the model does not have, so
             # close the adapter against what the DiT actually consumed.
             self._fasth3.validate_fully_applied(transformer_loaded)
@@ -2183,6 +2184,9 @@ class MiniMaxH3Pipeline(
         torch.distributed.broadcast(output, src=group.ranks[0], group=group.device_group)
         return output
 
+    def _all_ranks_encode(self) -> bool:
+        return self._unified_weights and (self.text_encoder_tp_size > 1 or self._encoder_allgather)
+
     def _distribute_encode_inputs(
         self,
         ids: torch.Tensor | None,
@@ -2204,7 +2208,7 @@ class MiniMaxH3Pipeline(
         }
         group = self.text_encoder_group
         device = self.device
-        if getattr(self, "_unified_weights", False) and (self.text_encoder_tp_size > 1 or self._encoder_allgather):
+        if self._all_ranks_encode():
             _, rank, _ = _dit_rank_world()
             mask = _broadcast_tensor(
                 torch.tensor([key in vision_kwargs for key in keys], dtype=torch.long) if rank == 0 else None,
@@ -2248,7 +2252,7 @@ class MiniMaxH3Pipeline(
         vision_kwargs: dict[str, torch.Tensor],
     ) -> torch.Tensor:
         """Enter the encoder root before any weight-dependent preparation."""
-        if getattr(self, "_unified_weights", False) or getattr(self, "_model_cpu_offload_modules", None):
+        if self._unified_weights or getattr(self, "_model_cpu_offload_modules", None):
             # Both offloaders enter through the module's forward hooks.
             return self.text_encoder(input_ids, **vision_kwargs)
 
@@ -2262,7 +2266,7 @@ class MiniMaxH3Pipeline(
 
     def _uses_manual_component_offload(self, component: nn.Module) -> bool:
         """Keep model-owned staging exclusive to legacy weight management."""
-        if getattr(self, "_unified_weights", False):
+        if self._unified_weights:
             return False
         if getattr(self, "_file_backed_offload", False):
             return True
@@ -2458,7 +2462,7 @@ class MiniMaxH3Pipeline(
         only after ``_prepare_minimax_h3_video_output`` has quantized it, so the
         early D2H copy carries ``uint8`` frames rather than the decoded floats.
         """
-        if getattr(self, "_unified_weights", False):
+        if self._unified_weights:
             if not getattr(self, "_release_stage_outputs", False):
                 return tensor
         elif not getattr(self, "_model_cpu_offload_modules", None):
@@ -3042,7 +3046,7 @@ class MiniMaxH3Pipeline(
         with self._resident_dit_layers_on_device(enabled=transformer is self.transformer):
             with self.progress_bar(total=len(inputs["sigmas_video"]) - 1) as progress:
                 video_rows, audio_rows = minimax_h3_denoise_loop(
-                    unified_weights=getattr(self, "_unified_weights", False),
+                    unified_weights=self._unified_weights,
                     sampler=inputs["sampler"],
                     model=transformer,
                     positive=branch,
@@ -3525,7 +3529,6 @@ class MiniMaxH3Pipeline(
 
     def encode_prompt(self, prepared: PreparedEncoderInputs | None) -> tuple[torch.Tensor, torch.Tensor]:
         _, rank, _ = _dit_cpu_rank_world()
-        unified = getattr(self, "_unified_weights", False)
         cache = self._prompt_embed_cache
         if cache is not None and not cache.enabled:
             cache = None
@@ -3539,7 +3542,7 @@ class MiniMaxH3Pipeline(
                 if prepared is None:
                     raise ValueError("rank 0 must prepare MiniMax H3 text inputs")
                 if cache is not None:
-                    if unified or self._text_encoder_uses_distributed_layerwise_offload():
+                    if self._unified_weights or self._text_encoder_uses_distributed_layerwise_offload():
                         cache.record_bypass()
                     else:
                         cache_key = self._prompt_embed_cache_key(prepared)
@@ -3580,7 +3583,7 @@ class MiniMaxH3Pipeline(
             encode_error = None
             # Replicated TP=1 encoders can skip the forward on peers unless
             # their weight hooks must participate in encoder AllGather.
-            all_ranks = unified and (self.text_encoder_tp_size > 1 or self._encoder_allgather)
+            all_ranks = self._all_ranks_encode()
             if all_ranks or rank < self.text_encoder_tp_size:
                 # The encoder inputs and the encoder forward are rank-local work
                 # that the other DiT ranks wait for through the broadcasts below.

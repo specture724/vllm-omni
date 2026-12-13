@@ -67,7 +67,7 @@ LEGACY_READERS = (
     LegacyReader(
         _H3 + "pipeline_minimax_h3.MiniMaxH3Pipeline.load_weights",
         "minimax_h3",
-        "28851a002d51cce5e01f1d1a4c6efc0efcfa1836a9fe5ab49540fcee98d0a661",
+        "681f7942ec5eae6f76ab70dc85bf77d7d399c0cacee52d3adda0274e2e080257",
         _WRITER + "write",
         "NativeWriter retains the native writer; NativeReader._read_source owns unified adapter fusion.",
     ),

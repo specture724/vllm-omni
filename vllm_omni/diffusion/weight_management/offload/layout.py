@@ -5,7 +5,21 @@
 from collections.abc import Mapping, Sequence
 
 from vllm_omni.diffusion.weight_management.components import TensorDecl
-from vllm_omni.diffusion.weight_management.offload.plan import RingPlan, Transport, Trigger, Unit
+from vllm_omni.diffusion.weight_management.offload.plan import ComponentPlacement, RingPlan, Transport, Trigger, Unit
+
+ENCODERS = frozenset({"text_encoder", "image_encoder", "audio_encoder"})
+
+
+def service_use_bytes(units: Mapping[str, Unit], components: Mapping[str, ComponentPlacement]) -> int:
+    """Bound use-triggered residency at both initial and final admission."""
+    sizes = dict.fromkeys(components, 0)
+    for unit in units.values():
+        if unit.trigger is Trigger.USE:
+            sizes[unit.component] += unit.device_bytes
+    dit = max((size for name, size in sizes.items() if components[name].role == "dit"), default=0)
+    vae = max((size for name, size in sizes.items() if components[name].role == "vae"), default=0)
+    encoders = sum(size for name, size in sizes.items() if components[name].role in ENCODERS)
+    return max(dit, encoders + vae)
 
 
 def shard_layout(tensors: Sequence[TensorDecl], group_size: int) -> tuple[int, int]:
@@ -29,14 +43,8 @@ def plan_rings(units: Mapping[str, Unit], shard_bytes: Mapping[str, int]) -> dic
         successors: dict[str, str | None] = {}
         for component in dict.fromkeys(unit.component for unit in members):
             sequence = [unit.unit_id for unit in members if unit.component == component]
-            for index, unit_id in enumerate(sequence):
-                successors[unit_id] = (
-                    sequence[index + 1]
-                    if index + 1 < len(sequence)
-                    else sequence[0]
-                    if transport is Transport.RANK_LOCAL
-                    else None
-                )
+            last = sequence[0] if transport is Transport.RANK_LOCAL else None
+            successors.update(zip(sequence, [*sequence[1:], last]))
         rings[transport] = RingPlan(
             transport,
             sum(sorted((unit.device_bytes for unit in members), reverse=True)[:2]),

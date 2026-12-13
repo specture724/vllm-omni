@@ -23,7 +23,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
 from dataclasses import asdict, dataclass, replace
 from functools import partial
-from itertools import chain, product
+from itertools import chain, groupby, product
 from pathlib import Path
 from types import FunctionType, SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal
@@ -161,16 +161,25 @@ class Preflight:
 def _natural_key(value: str) -> tuple[tuple[int, str | int], ...]:
     """Sort shard suffixes numerically without introducing another regex import."""
     chunks: list[tuple[int, str | int]] = []
-    start = 0
-    for index in range(1, len(value) + 1):
-        if index == len(value) or value[index].isdigit() != value[start].isdigit():
-            part = value[start:index]
-            if part.isdigit():
-                chunks.append((1, int(part)))
-            else:
-                chunks.append((0, part))
-            start = index
+    for numeric, chars in groupby(value, str.isdigit):
+        part = "".join(chars)
+        if numeric:
+            chunks.append((1, int(part)))
+        else:
+            chunks.append((0, part))
     return tuple(chunks)
+
+
+def _selected(source: WeightSource, key: str) -> bool:
+    """Use the same glob policy for tensor keys and nested mappings."""
+    return (not source.include or any(fnmatch.fnmatchcase(key, p) for p in source.include)) and not any(
+        fnmatch.fnmatchcase(key, p) for p in source.exclude
+    )
+
+
+def _stream_headers(stream: ResolvedStream) -> Iterator[TensorHeader]:
+    """Visit selected headers in shard order without opening any payloads."""
+    return chain.from_iterable(file.tensors for file in stream.files)
 
 
 def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -219,7 +228,7 @@ def _headers(path: Path) -> tuple[dict[str, TensorHeader], int, tuple[int, int, 
                 or any(type(offset) is not int or offset < 0 for offset in offsets)
             ):
                 raise ValueError(f"unsupported or malformed tensor header {key!r}")
-            element_size = torch.empty((), device="meta", dtype=dtype).element_size()
+            element_size = dtype.itemsize
             if offsets[1] - offsets[0] != math.prod(shape) * element_size:
                 raise ValueError(f"invalid tensor byte extent {key!r}")
             extents.append(tuple(offsets))
@@ -321,6 +330,14 @@ def _source_indices(plan: _SlicePlan, start: int, stop: int) -> torch.Tensor:
     return indices
 
 
+def _tiles(plan: _SlicePlan) -> Iterator[tuple[int, int, torch.Tensor]]:
+    """Bound the temporary index vector for every non-affine selection."""
+    size = plan.meta.numel()
+    for start in range(0, size, 65536):
+        stop = min(start + 65536, size)
+        yield start, stop, _source_indices(plan, start, stop)
+
+
 def _regular_intervals(plan: _SlicePlan) -> list[tuple[int, int]] | None:
     """Return selected source spans, or None when composition needs the element-index fallback."""
     intervals = [(0, plan.meta.numel())]
@@ -417,29 +434,32 @@ class LazyTensor(torch.Tensor):
     def __torch_dispatch__(cls, func: Any, types: Any, args: tuple = (), kwargs: dict | None = None) -> Any:
         """Defer supported view/conversion ops and read before all other operations."""
         kwargs = kwargs or {}
-        if str(func) in ("aten.cat.default", "aten.stack.default"):
+        op = str(func)
+        if op in ("aten.cat.default", "aten.stack.default"):
             operands = tuple(args[0])
             dim = args[1] if len(args) > 1 else kwargs.get("dim", 0)
-            if str(func) == "aten.stack.default":
+            if op == "aten.stack.default":
                 operands = tuple(value.unsqueeze(dim) for value in operands)
             return _lazy_cat(operands, dim)
-        if str(func) == "aten.as_strided.default":
+        if op == "aten.as_strided.default":
             raise PreflightError("native lazy tensors do not support storage-based as_strided views")
-        if str(func) == "aten.copy_.default" and args[0].is_meta:
-            meta_args = tree_map(lambda value: value._meta if isinstance(value, LazyTensor) else value, args)
-            func(*meta_args, **kwargs)
-            return args[0]
-        if str(func) in _VIEW_OPS and (
-            str(func) != "aten._to_copy.default" or torch.device(kwargs.get("device") or "cpu").type == "cpu"
+        meta_copy = op == "aten.copy_.default" and args[0].is_meta
+        if (
+            meta_copy
+            or op in _VIEW_OPS
+            and (op != "aten._to_copy.default" or torch.device(kwargs.get("device") or "cpu").type == "cpu")
         ):
             meta_args = tree_map(lambda value: value._meta if isinstance(value, LazyTensor) else value, args)
+            if meta_copy:
+                func(*meta_args, **kwargs)
+                return args[0]
             meta_kwargs = tree_map(lambda value: value._meta if isinstance(value, LazyTensor) else value, kwargs)
-            if str(func) == "aten._to_copy.default":
+            if op == "aten._to_copy.default":
                 meta_kwargs = {**meta_kwargs, "device": torch.device("meta")}
             meta_result = func(*meta_args, **meta_kwargs)
             leaves, spec = tree_flatten(meta_result)
             parent = next(value for value in tree_flatten(args)[0] if isinstance(value, LazyTensor))
-            identity = str(func) in {"aten._to_copy.default", "aten.clone.default"}
+            identity = op in {"aten._to_copy.default", "aten.clone.default"}
             layouts: list[torch.Tensor | None] = [None] * len(leaves)
             parent_layout = parent._plan.layout
             if parent_layout is not None:
@@ -468,7 +488,7 @@ class LazyTensor(torch.Tensor):
                     value,
                     layout,
                     parent._plan.steps + (_ViewStep(parent._meta, value, identity),),
-                    parent._plan.dtypes + ((value.dtype,) if str(func) == "aten._to_copy.default" else ()),
+                    parent._plan.dtypes + ((value.dtype,) if op == "aten._to_copy.default" else ()),
                 )
                 wrapped.append(LazyTensor(plan, parent._read))
             return tree_unflatten(wrapped, spec)
@@ -511,9 +531,7 @@ def _lazy_cat(values: tuple[torch.Tensor, ...], dim: int) -> LazyTensor:
     def read(plan: _SlicePlan) -> torch.Tensor:
         """Invert one output tile and coalesce exact logical intervals per input."""
         result = torch.empty(plan.meta.numel(), dtype=plan.meta.dtype)
-        for start in range(0, result.numel(), 65536):
-            stop = min(start + 65536, result.numel())
-            indices = _source_indices(plan, start, stop)
+        for start, _, indices in _tiles(plan):
             coordinate = indices.div(inner, rounding_mode="floor").remainder(sum(widths))
             base = 0
             for value, width in zip(values, widths):
@@ -568,9 +586,8 @@ def lazy_transform(
         output = operation(*(value.to(device) if device is not None else value for value in values))
         flat = output.reshape(-1)
         result = torch.empty(plan.meta.numel(), dtype=plan.meta.dtype, device=output.device)
-        for start in range(0, result.numel(), 65536):
-            stop = min(start + 65536, result.numel())
-            indices = _source_indices(plan, start, stop).to(device=output.device)
+        for start, stop, indices in _tiles(plan):
+            indices = indices.to(device=output.device)
             result[start:stop] = _convert(flat[indices], plan.dtypes)
         return result.reshape(plan.meta.shape)
 
@@ -593,6 +610,21 @@ def _assignment_shape(module: nn.Module, target: torch.Tensor, name: str, tp_siz
         axis = inspect.getclosurevars(loader).nonlocals["shard_axis"]
         shape[axis] *= tp_size
     return tuple(shape)
+
+
+def _cast_rule_values(
+    values: Mapping[str, torch.Tensor], table: RuleTable, stage: torch.dtype, device_type: str
+) -> Iterator[tuple[str, torch.Tensor]]:
+    """Apply identical rounding to preflight metadata and transformed writer values."""
+    from vllm_omni.diffusion.weight_management.loader.rules.execution import value_dtype
+
+    for name, tensor in values.items():
+        if tensor.is_floating_point():
+            dtype, rounding = value_dtype(table, name, stage, device_type)
+            if rounding == "stage_rounded":
+                tensor = tensor.to(dtype=stage)
+            tensor = tensor.to(dtype=dtype)
+        yield name, tensor
 
 
 class NativeReader:
@@ -789,6 +821,10 @@ class NativeReader:
         inspect = partial(
             inspect_file, format=source.format, weights_only=source.weights_only, nested_key=nested_key, trap=self.trap
         )
+        revision = None
+        for index, part in enumerate(root.parts[:-1]):
+            if part == "snapshots":
+                revision = root.parts[index + 1]
         executor = self._threads(source, binding)
         metadata_values = map(inspect, paths) if executor is None else executor.map(inspect, paths)
         for path, metadata in zip(paths, metadata_values):
@@ -800,67 +836,47 @@ class NativeReader:
             ):
                 raise PreflightError("checkpoint changed after construction metadata inspection", where=str(path))
             if isinstance(source, WeightSource) and (
-                metadata.is_tensor
-                or any(
-                    (not source.include or any(fnmatch.fnmatchcase(key, pattern) for pattern in source.include))
-                    and not any(fnmatch.fnmatchcase(key, pattern) for pattern in source.exclude)
-                    for key in metadata.mapping_keys
-                )
+                metadata.is_tensor or any(_selected(source, key) for key in metadata.mapping_keys)
             ):
                 raise PreflightError(
                     "weight source must select a tensor state mapping; declare nested_key", where=str(path)
                 )
-            headers = {
-                key: TensorHeader(key, key, tensor.shape, tensor.dtype, tensor.data_offset)
-                for key, tensor in metadata.tensors.items()
-            }
-            size, stamp, digest = metadata.stamp[2], metadata.stamp, metadata.digest
+            headers = metadata.tensors
             selected = []
             if isinstance(source, BufferSource):
-                if source.format == "torch" and source.key is None and not metadata.is_tensor:
-                    raise PreflightError("buffer source key=None requires a tensor file", where=str(path))
-                key = (
-                    ""
-                    if source.format == "torch" and source.key is None and metadata.is_tensor
-                    else source.key
-                    or (
-                        source.buffer
-                        if source.buffer in headers
-                        else next(iter(headers))
-                        if len(headers) == 1
-                        else None
-                    )
-                )
-                if key not in headers:
+                key = source.key
+                if source.format == "torch" and key is None:
+                    if not metadata.is_tensor:
+                        raise PreflightError("buffer source key=None requires a tensor file", where=str(path))
+                    key = ""
+                elif not key:
+                    key = source.buffer if source.buffer in headers else None
+                    if key is None and len(headers) == 1:
+                        key = next(iter(headers))
+                if key is None or key not in headers:
                     raise PreflightError("buffer source key is missing or ambiguous", where=f"{path}:{source.key}")
-                header = headers[key]
-                selected.append(replace(header, name=source.buffer))
+                tensor = headers[key]
+                selected.append(TensorHeader(key, source.buffer, tensor.shape, tensor.dtype, tensor.data_offset))
             else:
                 for key in sorted(headers, key=_natural_key):
-                    if source.include and not any(fnmatch.fnmatchcase(key, pattern) for pattern in source.include):
-                        continue
-                    if any(fnmatch.fnmatchcase(key, pattern) for pattern in source.exclude):
+                    if not _selected(source, key):
                         continue
                     if source.strip_prefix and not key.startswith(source.strip_prefix):
                         raise PreflightError("selected key lacks strip_prefix", where=f"{path}:{key}")
                     name = source.add_prefix + key[len(source.strip_prefix) :]
-                    header = headers[key]
-                    selected.append(replace(header, name=name))
+                    tensor = headers[key]
+                    selected.append(TensorHeader(key, name, tensor.shape, tensor.dtype, tensor.data_offset))
             for header in selected:
                 if header.name in seen:
                     raise PreflightError("duplicate selected checkpoint key", where=f"{path}:{header.name}")
                 seen.add(header.name)
-            revision = None
-            for index, part in enumerate(root.parts[:-1]):
-                if part == "snapshots":
-                    revision = root.parts[index + 1]
             files.append(
                 ResolvedFile(
                     str(path.absolute()),
                     str(path.relative_to(root)),
-                    size,
-                    stamp,
-                    digest,
+                    metadata.stamp[2],
+                    metadata.stamp,
+                    metadata.digest,
                     tuple(selected),
                     revision,
                     source.format,
@@ -926,44 +942,40 @@ class NativeReader:
                     "stage_dtype": str(declaration.stage_dtype),
                 }
                 self.rules[binding] = (table, declaration.stage_dtype)
-                metadata = self._rule_values(binding, own, meta=True)
-                self.rule_metadata[binding] = metadata
-            selected: set[str] = set()
-            for stream in own:
-                for file in stream.files:
-                    for header in file.tensors:
-                        selected.add(header.name)
-            if table is not None:
-                selected = set(metadata)
+                self.rule_metadata[binding] = self._rule_values(binding, own, meta=True)
+                selected = set(self.rule_metadata[binding])
             elif any(stream.checkpoint_adapter is not None for stream in own):
                 selected = set(self._values(binding, own, meta=True))
+            else:
+                selected = {header.name for stream in own for header in _stream_headers(stream)}
             if declaration.writer is None and not callable(getattr(declaration.module, "load_weights", None)):
                 prefix = binding + "." if binding else ""
                 for tensor_entry in manifest.entries:
-                    if sources_by_name.get(tensor_entry.name) == f"declared:{binding}":
-                        if tensor_entry.kind in ("quant_output", "fixed_overlay"):
-                            continue
-                        relative = tensor_entry.name[len(prefix) :]
-                        if (
-                            tensor_entry.kind == "buffer"
-                            and catalog.entries[tensor_entry.component].hsdp_managed
-                            and not declaration.module.get_buffer(relative).is_meta
-                        ):
-                            continue
-                        if table is not None and any(
-                            fnmatch.fnmatchcase(relative, rule.parameter) for rule in table.initializers
-                        ):
-                            continue
-                        if not any(
-                            name[len(prefix) :] in selected
-                            for name in (tensor_entry.name, *tensor_entry.aliases)
-                            if name.startswith(prefix)
-                        ):
-                            raise PreflightError(
-                                "required checkpoint key is missing",
-                                where=tensor_entry.name,
-                                component=tensor_entry.component,
-                            )
+                    if sources_by_name.get(tensor_entry.name) != f"declared:{binding}":
+                        continue
+                    if tensor_entry.kind in ("quant_output", "fixed_overlay"):
+                        continue
+                    relative = tensor_entry.name[len(prefix) :]
+                    if (
+                        tensor_entry.kind == "buffer"
+                        and catalog.entries[tensor_entry.component].hsdp_managed
+                        and not declaration.module.get_buffer(relative).is_meta
+                    ):
+                        continue
+                    if table is not None and any(
+                        fnmatch.fnmatchcase(relative, rule.parameter) for rule in table.initializers
+                    ):
+                        continue
+                    if not any(
+                        name[len(prefix) :] in selected
+                        for name in (tensor_entry.name, *tensor_entry.aliases)
+                        if name.startswith(prefix)
+                    ):
+                        raise PreflightError(
+                            "required checkpoint key is missing",
+                            where=tensor_entry.name,
+                            component=tensor_entry.component,
+                        )
             streams.extend(own)
         for source in getattr(model, "weights_sources", ()):
             resolver = self._resolution_loader()
@@ -1048,8 +1060,7 @@ class NativeReader:
                     stream.pipeline
                     and any(
                         header.name == root or header.name.startswith(root + ".")
-                        for file in stream.files
-                        for header in file.tensors
+                        for header in _stream_headers(stream)
                         for root in entry.roots
                     )
                 )
@@ -1186,12 +1197,7 @@ class NativeReader:
         from vllm_omni.diffusion.weight_management.loader.checkpoint_formats import adapt_checkpoint
 
         selected = [stream for stream in streams if stream.binding == binding and stream.pipeline == pipeline]
-        winners = {
-            header.name: index
-            for index, stream in enumerate(selected)
-            for file in stream.files
-            for header in file.tensors
-        }
+        winners = {header.name: index for index, stream in enumerate(selected) for header in _stream_headers(stream)}
         # Unformatted streams must retain source order even across namespaces.
         formatted = any(stream.checkpoint_adapter is not None for stream in selected)
         groups: dict[str, list[tuple[int, ResolvedStream]]] = {}
@@ -1240,23 +1246,15 @@ class NativeReader:
         self, binding: str, streams: tuple[ResolvedStream, ...] | list[ResolvedStream], *, meta: bool = False
     ) -> dict[str, torch.Tensor]:
         """Apply rules to source winners using only meta/lazy values until a final copy."""
-        from vllm_omni.diffusion.weight_management.loader.rules.execution import (
-            convert_keys,
-            transform_values,
-            value_dtype,
-        )
+        from vllm_omni.diffusion.weight_management.loader.rules.execution import convert_keys, transform_values
 
         table, stage = self.rules[binding]
         values = self._values(binding, streams, meta=meta)
         values = convert_keys(table, values.items())
         if meta:
             values = transform_values(table, values, torch.device("meta"))
-        for name, tensor in values.items():
-            if tensor.is_floating_point() and (meta or not table.write_transforms):
-                dtype, rounding = value_dtype(table, name, stage, self.ctx.device.type)
-                if rounding == "stage_rounded":
-                    tensor = tensor.to(dtype=stage)
-                values[name] = tensor.to(dtype=dtype)
+        if meta or not table.write_transforms:
+            values.update(_cast_rule_values(values, table, stage, self.ctx.device.type))
         return values
 
     def _adapter_headers(self, streams: list[ResolvedStream]) -> dict[str, tuple[ResolvedFile, TensorHeader, bool]]:
@@ -1351,9 +1349,8 @@ class NativeReader:
                 if stream.binding:
                     owners.setdefault(stream.binding + ".", stream)
                 if stream.pipeline:
-                    for file in stream.files:
-                        for header in file.tensors:
-                            owners.setdefault(header.name.partition(".")[0] + ".", stream)
+                    for header in _stream_headers(stream):
+                        owners.setdefault(header.name.partition(".")[0] + ".", stream)
         for entry in self.adapters.assignments:
             name = entry.checkpoint_name
             if name in headers or name in self.adapters.operations:
@@ -1500,9 +1497,8 @@ class NativeReader:
                 )
             else:
                 selected = torch.empty(plan.meta.numel(), dtype=delta.dtype, device=delta.device)
-                for start in range(0, selected.numel(), 65536):
-                    stop = min(start + 65536, selected.numel())
-                    indices = _source_indices(plan, start, stop).to(device=delta.device)
+                for start, stop, indices in _tiles(plan):
+                    indices = indices.to(device=delta.device)
                     selected[start:stop] = delta.reshape(-1)[indices]
                     if mask is not None:
                         assert isinstance(term, LowRank)
@@ -1632,9 +1628,8 @@ class NativeReader:
                             result[cursor : cursor + length] = read_region(region)
                             cursor += length
                     return result.reshape(plan.meta.shape)
-                for start in range(0, result.numel(), 65536):
-                    stop = min(start + 65536, result.numel())
-                    indices, permutation = _source_indices(plan, start, stop).sort()
+                for start, stop, indices in _tiles(plan):
+                    indices, permutation = indices.sort()
                     tile = torch.empty(stop - start, dtype=plan.meta.dtype)
                     for begin, end in _contiguous_runs(indices):
                         cursor = begin

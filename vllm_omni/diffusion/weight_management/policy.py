@@ -73,6 +73,11 @@ class Selector:
     if_absent: Literal["error", "ignore"]
     if_no_blocks: Literal["error", "skip"]
 
+    @property
+    def uses_allgather(self) -> bool:
+        """Excluded components never join a weight collective."""
+        return self.setting is not None and self.setting.weight_transfer is WeightTransfer.ALLGATHER
+
 
 @dataclass(frozen=True)
 class HostPolicy:
@@ -103,9 +108,7 @@ class OffloadPolicy:
 
     def any_allgather(self) -> bool:
         """Return whether any included setting requests AllGather."""
-        return any(
-            s.setting is not None and s.setting.weight_transfer is WeightTransfer.ALLGATHER for s in self.selectors
-        )
+        return any(s.uses_allgather for s in self.selectors)
 
     def resolve_for_model(self, model_class_name: str | None) -> OffloadPolicy:
         """Apply pending legacy counts only to declared resident-path models.
@@ -134,10 +137,7 @@ class OffloadPolicy:
         return ExecutionOffloadFacts(
             weight_collectives=self.any_allgather(),
             text_encoder_allgather=any(
-                s.setting is not None
-                and s.setting.weight_transfer is WeightTransfer.ALLGATHER
-                and (s.by == "name" or s.key == "text_encoder")
-                for s in self.selectors
+                s.uses_allgather and (s.by == "name" or s.key == "text_encoder") for s in self.selectors
             ),
             whole_component_offload=any(
                 s.setting is not None and s.setting.mode is Mode.MODULE for s in self.selectors
@@ -262,11 +262,8 @@ def _setting(value: Mapping[object, object], key: str, default_mode: object) -> 
     if resident and transfer == "allgather":
         raise ConfigError(f"components.{key}: resident_layers={resident} requires weight_transfer='rank-local'")
     if (units or resident) and mode != "layer":
-        raise ConfigError(
-            f"components.{key}: units requires mode='layer'"
-            if units
-            else f"components.{key}: resident_layers requires mode='layer'"
-        )
+        field_name = "units" if units else "resident_layers"
+        raise ConfigError(f"components.{key}: {field_name} requires mode='layer'")
     if units and resident:
         raise ConfigError(f"components.{key}: units cannot be combined with resident_layers")
     return ComponentSetting(Mode(mode), WeightTransfer(transfer), resident, tuple(dict.fromkeys(units)))
@@ -336,6 +333,9 @@ def merge_offload_pair(base: Mapping[str, object], overlay: Mapping[str, object]
     return merged
 
 
+_MODULE_ROLES = ("dit", "image_encoder", "text_encoder")
+
+
 def parse_policy_choice(preset: object, document: object, *, host: HostPolicy) -> OffloadPolicy | None:
     """Parse one source's exclusive preset/document, raising P02/P03 or document errors."""
     merge_offload_pair({}, {"diffusion_offload": preset, "diffusion_offload_policy": document})
@@ -352,7 +352,7 @@ def parse_policy_choice(preset: object, document: object, *, host: HostPolicy) -
     choice = Preset(preset)
     mode = Mode.MODULE if choice is Preset.MODULE else Mode.LAYER
     transfer = WeightTransfer.ALLGATHER if choice is Preset.DISTRIBUTED_LAYERWISE else WeightTransfer.RANK_LOCAL
-    roles = ("dit", "image_encoder", "text_encoder") if choice is Preset.MODULE else ("dit",)
+    roles = _MODULE_ROLES if choice is Preset.MODULE else ("dit",)
     return _policy(
         tuple(Selector(role, "role", ComponentSetting(mode, transfer), "ignore", "error") for role in roles),
         host,
@@ -518,8 +518,7 @@ def translate_legacy_flags(
         )
     elif enable_cpu_offload:
         selectors = tuple(
-            Selector(role, "role", ComponentSetting(Mode.MODULE), "ignore", "error")
-            for role in ("dit", "image_encoder", "text_encoder")
+            Selector(role, "role", ComponentSetting(Mode.MODULE), "ignore", "error") for role in _MODULE_ROLES
         )
     else:
         return None
@@ -726,13 +725,7 @@ def _parse_config(config: object) -> OffloadPolicy | None:
     if (
         dp > 1
         and _value(config, "enable_prompt_embed_cache", False)
-        and any(
-            s.by == "role"
-            and s.key == "text_encoder"
-            and s.setting is not None
-            and s.setting.weight_transfer is WeightTransfer.ALLGATHER
-            for s in policy.selectors
-        )
+        and any(s.by == "role" and s.key == "text_encoder" and s.uses_allgather for s in policy.selectors)
     ):
         raise ConfigError(
             "prompt embedding cache cannot be combined with text_encoder weight_transfer='allgather' when "

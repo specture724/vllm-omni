@@ -94,6 +94,20 @@ class ShardUnitPlacement:
     layout: ShardUnitLayout
     groups: tuple[ShardGroupPlacement, ...]
 
+    @property
+    def owned_page_bytes(self) -> int:
+        """Count whole host pages touched by this rank's nonempty segments."""
+        return sum(
+            _round_page(g.owned_offset + g.owned_bytes) - g.owned_offset // _PAGE_SIZE * _PAGE_SIZE
+            for g in self.groups
+            if g.owned_bytes
+        )
+
+    @property
+    def slot_bytes(self) -> int:
+        """Each dtype group starts on a 256-byte device slot boundary."""
+        return sum((g.layout.segment_bytes + 255) // 256 * 256 for g in self.groups)
+
 
 @dataclass(frozen=True)
 class ShardComponentLayout:
@@ -190,13 +204,7 @@ class HostLayout:
 
     def demand(self) -> HostDemand:
         """Return picklable capacity terms without reading machine state."""
-        shard_bytes = sum(
-            _round_page(group.owned_offset + group.owned_bytes) - group.owned_offset // _PAGE_SIZE * _PAGE_SIZE
-            for component in self.sharded
-            for unit in component.units
-            for group in unit.groups
-            if group.owned_bytes
-        )
+        shard_bytes = sum(unit.owned_page_bytes for component in self.sharded for unit in component.units)
         thin_units = [unit for component in self.sharded if component.cold_start == "thin" for unit in component.units]
         largest_unit = max((unit.layout.nbytes for unit in thin_units), default=0)
         largest_tensors = sorted(
@@ -300,6 +308,22 @@ def flatten_shard_unit(tensors: Sequence[ShardTensor], group_size: int) -> Shard
     return ShardUnitLayout(tuple(groups), sum(group.padded_bytes for group in groups))
 
 
+def place_shard_unit(
+    unit_id: str, members: Sequence[TensorLayout], group_size: int, group_index: int, cursor: int
+) -> tuple[ShardUnitPlacement, list[TensorLayout], int]:
+    """Place one Unit at the next page boundary for planning or final repacking."""
+    flat = flatten_shard_unit(members, group_size)
+    by_name = {t.name: t for t in members}
+    groups = []
+    placed: list[TensorLayout] = []
+    for group in flat.groups:
+        owned = cursor + group_index * group.segment_bytes
+        groups.append(ShardGroupPlacement(group, cursor, owned, group.segment_bytes))
+        placed.extend(replace(by_name[t.name], offset=cursor + t.offset) for t in group.tensors)
+        cursor += _round_page(group.padded_bytes)
+    return ShardUnitPlacement(unit_id, flat, tuple(groups)), placed, cursor
+
+
 def build_layout(request: HostRequest, expected: ExpectedManifest) -> HostLayout:
     """Validate host requests and fix local headers, shard reservations and demand."""
     if request.staging_bytes < 0 or request.transient_bytes < 0:
@@ -386,20 +410,9 @@ def build_layout(request: HostRequest, expected: ExpectedManifest) -> HostLayout
         placed_units = []
         placed_tensors: list[TensorLayout] = []
         for unit_id, members in shard_units[component]:
-            flat = flatten_shard_unit(members, spec.group_size)
-            tensor_map = {tensor.name: tensor for tensor in members}
-            placed_groups = []
-            for group in flat.groups:
-                placed_groups.append(
-                    ShardGroupPlacement(
-                        group, cursor, cursor + spec.group_index * group.segment_bytes, group.segment_bytes
-                    )
-                )
-                placed_tensors.extend(
-                    replace(tensor_map[tensor.name], offset=cursor + tensor.offset) for tensor in group.tensors
-                )
-                cursor += _round_page(group.padded_bytes)
-            placed_units.append(ShardUnitPlacement(unit_id, flat, tuple(placed_groups)))
+            placement, placed, cursor = place_shard_unit(unit_id, members, spec.group_size, spec.group_index, cursor)
+            placed_units.append(placement)
+            placed_tensors.extend(placed)
         shards.append(
             ShardComponentLayout(
                 component,

@@ -23,10 +23,9 @@ from .layout import (
     LocalFileLayout,
     ShardComponentLayout,
     ShardGroupPlacement,
-    ShardUnitPlacement,
     TensorLayout,
     _round_page,
-    flatten_shard_unit,
+    place_shard_unit,
 )
 from .local_storage import Mapping, MemoryRange, mapping_views, rebind_to_view, validate_bindings
 from .sysapi import HostMapping, SysApi
@@ -217,32 +216,17 @@ class ShardHostStorage:
         units = []
         placed: list[TensorLayout] = []
         for original in component.units:
-            names = [tensor.name for group in original.layout.groups for tensor in group.tensors]
-            flat = flatten_shard_unit([by_name[name] for name in names], component.group_size)
-            groups = []
-            for group in flat.groups:
-                groups.append(
-                    ShardGroupPlacement(
-                        group, cursor, cursor + component.group_index * group.segment_bytes, group.segment_bytes
-                    )
-                )
-                placed.extend(replace(by_name[t.name], offset=cursor + t.offset) for t in group.tensors)
-                cursor += _round_page(group.padded_bytes)
-            unit = ShardUnitPlacement(original.unit_id, flat, tuple(groups))
-            old_pages = sum(
-                _round_page(g.owned_offset + g.owned_bytes) - g.owned_offset // _PAGE_SIZE * _PAGE_SIZE
-                for g in original.groups
-                if g.owned_bytes
+            members = [by_name[t.name] for group in original.layout.groups for t in group.tensors]
+            unit, tensors_in_unit, cursor = place_shard_unit(
+                original.unit_id, members, component.group_size, component.group_index, cursor
             )
-            new_pages = sum(
-                _round_page(g.owned_offset + g.owned_bytes) - g.owned_offset // _PAGE_SIZE * _PAGE_SIZE
-                for g in unit.groups
-                if g.owned_bytes
-            )
-            old_slots = sum((g.layout.segment_bytes + 255) // 256 * 256 for g in original.groups)
-            new_slots = sum((g.layout.segment_bytes + 255) // 256 * 256 for g in unit.groups)
-            if flat.nbytes > original.layout.nbytes or new_pages > old_pages or new_slots > old_slots:
+            if (
+                unit.layout.nbytes > original.layout.nbytes
+                or unit.owned_page_bytes > original.owned_page_bytes
+                or unit.slot_bytes > original.slot_bytes
+            ):
                 raise FinalizeError("final shard Unit exceeds admitted bounds", where=original.unit_id)
+            placed.extend(tensors_in_unit)
             units.append(unit)
         if cursor > component.size:
             raise FinalizeError("final shard reservation exceeds admitted bounds", component=component.component)

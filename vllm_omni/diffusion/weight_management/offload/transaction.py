@@ -42,6 +42,7 @@ from vllm_omni.platforms import current_omni_platform
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.weight_management.interfaces import FinalManifest
+    from vllm_omni.diffusion.weight_management.loader.manifest import FinalEntry
 
 logger = logging.getLogger(__name__)
 
@@ -103,12 +104,11 @@ def _unsourced_buffers(
     plan: PlacementPlan,
 ) -> dict[int, tuple[torch.Tensor, list[tuple[nn.Module, str]]]]:
     """Group nonpersistent uncataloged buffer bindings by tensor identity."""
-    names = set(plan._placements)
     buffers: dict[int, tuple[torch.Tensor, list[tuple[nn.Module, str]]]] = {}
     for _, path, module in owned:
         for name, tensor in module._buffers.items():
             full_name = f"{path}.{name}" if path else name
-            if tensor is None or name not in module._non_persistent_buffers_set or full_name in names:
+            if tensor is None or name not in module._non_persistent_buffers_set or full_name in plan._placements:
                 continue
             buffers.setdefault(id(tensor), (tensor, []))[1].append((module, name))
     return buffers
@@ -121,12 +121,13 @@ def _validate_host_request(plan: PlacementPlan) -> None:
     target() resolves those actual views during the Loader phase.
     """
     requested = []
-    ids = [request.unit_id for request in plan.host_request().units]
+    requests = plan.host_request().units
+    ids = [request.unit_id for request in requests]
     if len(ids) != len(set(ids)) or set(ids) != set(plan.units):
         raise PrepareError("host request Unit coverage differs from placement")
-    for request in plan.host_request().units:
-        unit = plan.units.get(request.unit_id)
-        if unit is None or request.tensors != unit.tensors or request.component != unit.component:
+    for request in requests:
+        unit = plan.units[request.unit_id]
+        if request.tensors != unit.tensors or request.component != unit.component:
             raise PrepareError("host request differs from transfer Units", where=request.unit_id)
         for name in request.tensors:
             placement = plan.placement(name)
@@ -296,23 +297,25 @@ class UnifiedLoadTransaction:
         component = self._plan._catalog.owner(self._host_keys[tensor_key])
         return WritePartition(*interval, self._plan.group(component))
 
-    def _validate(self, manifest: FinalManifest) -> None:
+    def _validate(self, manifest: FinalManifest) -> dict[str, FinalEntry]:
         """Validate every entry and live alias before publishing any catalog fact."""
         entries = {}
         for entry in manifest.entries:
             if entry.name in entries:
                 raise CommitError("duplicate manifest name", where=entry.name)
             entries[entry.name] = entry
-        if set(entries) != set(self._plan._tensors):
+        expected_names = self._plan._tensors.keys()
+        if entries.keys() != expected_names:
             raise CommitError(
-                f"manifest names differ: missing={sorted(set(self._plan._tensors) - set(entries))}, "
-                f"extra={sorted(set(entries) - set(self._plan._tensors))}",
+                f"manifest names differ: missing={sorted(expected_names - entries.keys())}, "
+                f"extra={sorted(entries.keys() - expected_names)}",
                 where="final_manifest.entries",
             )
         for component, catalog_entry in self._plan._catalog.entries.items():
             for declared in catalog_entry.tensors:
                 entry = entries[declared.name]
-                residency = self._plan.placement(declared.name).residency
+                placement = self._plan.placement(declared.name)
+                residency = placement.residency
                 expected: dict[str, object] = {
                     "component": component,
                     "aliases": declared.aliases,
@@ -344,23 +347,23 @@ class UnifiedLoadTransaction:
                         ):
                             if actual != value:
                                 raise CommitError(f"live {field} mismatch", where=name)
-                        if not catalog_entry.hsdp_managed:
-                            device = torch.device("cpu") if residency == "host" else self._ctx.device
-                            sharded = self._plan.placement(declared.name).transport is Transport.ALLGATHER
-                            if tensor.is_meta and not sharded or not tensor.is_meta and tensor.device != device:
+                        if catalog_entry.hsdp_managed:
+                            continue
+                        if tensor.is_meta:
+                            if placement.transport is not Transport.ALLGATHER:
                                 raise CommitError("live device mismatch", where=name)
-                            if tensor.is_meta:
-                                if canonical is not None and canonical is not tensor:
-                                    raise CommitError("live meta alias identity mismatch", where=name)
-                                canonical = tensor
-                                continue
-                            if canonical is not None and (
-                                canonical.is_meta
-                                or tensor.untyped_storage().data_ptr() != canonical.untyped_storage().data_ptr()
-                                or tensor.storage_offset() != canonical.storage_offset()
-                            ):
-                                raise CommitError("live alias storage mismatch", where=name)
-                            canonical = tensor
+                            if canonical is not None and canonical is not tensor:
+                                raise CommitError("live meta alias identity mismatch", where=name)
+                        elif tensor.device != (torch.device("cpu") if residency == "host" else self._ctx.device):
+                            raise CommitError("live device mismatch", where=name)
+                        elif canonical is not None and (
+                            canonical.is_meta
+                            or tensor.untyped_storage().data_ptr() != canonical.untyped_storage().data_ptr()
+                            or tensor.storage_offset() != canonical.storage_offset()
+                        ):
+                            raise CommitError("live alias storage mismatch", where=name)
+                        canonical = tensor
+        return entries
 
     def _before_register(self) -> None:
         """Inject failure immediately before acquiring a native registration."""
@@ -378,18 +381,16 @@ class UnifiedLoadTransaction:
             if self._plan.pin_cpu_memory or unit.transport is Transport.ALLGATHER
         }
         shards = self._transfer.shard_sources(ranges)
-        sources = {
-            unit_id: (
-                tuple((tensor.data_ptr(), tensor.numel()) for tensor in shards[unit_id])
-                if unit.transport is Transport.ALLGATHER
-                else tuple(
-                    (tensor.data_ptr(), storage_span(tuple(tensor.shape), tensor.dtype, tuple(tensor.stride())))
-                    for tensor in (manifest.live(name)[0] for name in unit.tensors)
-                )
-            )
-            for unit_id, unit in self._plan.units.items()
-            if self._plan.pin_cpu_memory
-        }
+        sources = {}
+        if self._plan.pin_cpu_memory:
+            for unit_id, unit in self._plan.units.items():
+                if unit.transport is Transport.ALLGATHER:
+                    sources[unit_id] = tuple((t.data_ptr(), t.numel()) for t in shards[unit_id])
+                else:
+                    sources[unit_id] = tuple(
+                        (t.data_ptr(), storage_span(tuple(t.shape), t.dtype, tuple(t.stride())))
+                        for t in (manifest.live(name)[0] for name in unit.tensors)
+                    )
         result = commit_registration(
             self._plan,
             ranges,
@@ -400,18 +401,16 @@ class UnifiedLoadTransaction:
             self._before_register,
         )
         self._registered_bytes = result.registered_bytes
-        registered_units = result.registered_units
-        if registered_units != frozenset(self._plan.units):
+        if result.registered_units != self._plan.units.keys():
             self._transfer.ensure_staging()
-        return registered_units, shards
+        return result.registered_units, shards
 
     def commit(self, final_manifest: FinalManifest) -> UnifiedOffloadRuntime:
         """Publish validated residency/guards, then transfer the ledger last."""
         self._require_open()
         try:
-            self._validate(final_manifest)
+            final = self._validate(final_manifest)
             if self._transfer is not None:
-                final = {entry.name: entry for entry in final_manifest.entries}
                 self._transfer.rebuild(
                     {
                         name: replace(decl, shape=final[name].shape, dtype=final[name].dtype, stride=final[name].stride)

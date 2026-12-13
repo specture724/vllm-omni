@@ -18,7 +18,7 @@ import torch
 
 from vllm_omni.diffusion.weight_management.errors import CommitError, LifecycleError, RuntimeFault
 from vllm_omni.diffusion.weight_management.interfaces import StartupContext
-from vllm_omni.diffusion.weight_management.offload.layout import plan_rings
+from vllm_omni.diffusion.weight_management.offload.layout import plan_rings, service_use_bytes
 from vllm_omni.diffusion.weight_management.offload.plan import (
     PlacementPlan,
     Transport,
@@ -142,6 +142,19 @@ class UnitRecord:
     assembled_views: tuple[tuple[torch.Tensor, ...], ...] = ()
     order: torch.Tensor | None = None
 
+    def typed_views(self, buffer: torch.Tensor, start: int = 0) -> dict[str, torch.Tensor]:
+        """Interpret a ring position or use allocation with the final tensor strides."""
+        try:
+            return {
+                extent.name: buffer.narrow(0, start + offset, extent.nbytes)
+                .view(extent.dtype)
+                .as_strided(extent.shape, extent.stride)
+                for extent, offset in self.layout
+            }
+        finally:
+            # A failure traceback must not extend the lifetime of the allocation.
+            del buffer
+
     def prepare_spans(self) -> None:
         """Merge only physically adjacent ranges with contiguous destination offsets."""
         if self.unit.transport is Transport.RANK_LOCAL:
@@ -222,38 +235,33 @@ class UnitTransfer:
         def size(tensor: torch.Tensor | None) -> int:
             return 0 if tensor is None else tensor.numel() * tensor.element_size()
 
+        def ring_size(transport: Transport) -> int:
+            ring = self._rings.get(transport)
+            return size(ring.buffer) if ring is not None else 0
+
         return sum(size(stage.buffer) for stage in self._staging), {
-            "ring_rank_local": size(self._rings[Transport.RANK_LOCAL].buffer)
-            if Transport.RANK_LOCAL in self._rings
-            else 0,
-            "ring_allgather": size(self._rings[Transport.ALLGATHER].buffer)
-            if Transport.ALLGATHER in self._rings
-            else 0,
+            "ring_rank_local": ring_size(Transport.RANK_LOCAL),
+            "ring_allgather": ring_size(Transport.ALLGATHER),
             "shard": sum(size(slot.buffer) for slot in self.shard_slots),
         }
 
     def prepare_fixed(self) -> None:
         """Acquire present Transport rings, shard slots and order receives in slots()."""
         ctx, plan = self._ctx, self._plan
-        with (
-            torch.inference_mode(False),
-            torch.enable_grad(),
-            (
-                ctx.memory_pools.slots()
-                if plan.rings or any(unit.transport is Transport.ALLGATHER for unit in plan.units.values())
-                else nullcontext()
-            ),
-        ):
+        sharded = [unit for unit in plan.units.values() if unit.transport is Transport.ALLGATHER]
+        if not plan.rings and not sharded:
+            return
+        with torch.inference_mode(False), torch.enable_grad(), ctx.memory_pools.slots():
             for transport, ring in plan.rings.items():
                 resources = RingResources()
                 self._rings[transport] = resources
-                self._allocate(resources, "buffer", ring.buffer_bytes)
-            shard_size = max((self._layout(unit)[2] for unit in plan.units.values()), default=0)
-            if any(unit.transport is Transport.ALLGATHER for unit in plan.units.values()):
+                self._allocate(resources, ring.buffer_bytes)
+            if sharded:
+                shard_size = max(self._layout(unit)[2] for unit in sharded)
                 for _ in range(2):
                     slot = ShardSlot()
                     self.shard_slots.append(slot)
-                    self._allocate(slot, "buffer", shard_size)
+                    self._allocate(slot, shard_size)
                 for component in plan.components.values():
                     if component.group_size is not None:
                         tensor = torch.empty(component.group_size, dtype=torch.int64, device=ctx.device)
@@ -300,15 +308,6 @@ class UnitTransfer:
                 self._units[unit.unit_id] = state
                 self._ledger.register(state, ResourceKind.DEVICE, state.close)
                 self._views(state)
-                for extent, _ in layout:
-                    if extent.dtype not in self._placeholders:
-                        placeholder = torch.empty(0, dtype=extent.dtype, device=ctx.device)
-                        self._placeholders[extent.dtype] = placeholder
-                        self._ledger.register(
-                            placeholder,
-                            ResourceKind.PLACEHOLDER,
-                            partial(self._placeholders.pop, extent.dtype, None),
-                        )
             identities: dict[int, str] = {}
             with ctx.memory_pools.weights() if self.shard_slots else nullcontext():
                 for state in self._units.values():
@@ -368,11 +367,15 @@ class UnitTransfer:
     def finish_assembly(self) -> None:
         """Surface asynchronous collective assertions before an execution returns outputs."""
         if self._last_assembly is not None:
-            try:
-                self._last_assembly.synchronize()
-            except BaseException as exc:
-                self.quarantine(str(exc))
-                raise
+            self._wait_assembly(self._last_assembly)
+
+    def _wait_assembly(self, event: torch.Event) -> None:
+        """Retain collective targets if synchronization fails."""
+        try:
+            event.synchronize()
+        except BaseException as exc:
+            self.quarantine(str(exc))
+            raise
 
     def gather_into(self, unit_id: str, position: int, *, wait_done: bool) -> None:
         """Assemble one Unit from alternating H2D slots on the ordered assembly stream."""
@@ -384,11 +387,7 @@ class UnitTransfer:
         slot = self.shard_slots[slot_index]
         assert slot.buffer is not None and slot.h2d is not None and slot.assembled is not None
         if self._shard_used[slot_index]:
-            try:
-                slot.assembled.synchronize()
-            except BaseException as exc:
-                self.quarantine(str(exc))
-                raise
+            self._wait_assembly(slot.assembled)
         self._shard_position = 1 - slot_index
         self.copy_into(unit_id, slot.buffer, stream=resources.copy_stream)
         slot.h2d.record(resources.copy_stream)
@@ -419,13 +418,13 @@ class UnitTransfer:
                 self.quarantine(str(exc))
             raise
 
-    def _allocate(self, owner: RingResources | ShardSlot, field: str, size: int) -> None:
+    def _allocate(self, owner: RingResources | ShardSlot, size: int) -> None:
         """Allocate one fixed uint8 slot and register its single release callback."""
         if self._ctx.faults is not None:
             self._ctx.faults.hit("offload_prepare_slots", self._ctx.rank)
         tensor = torch.empty(size, dtype=torch.uint8, device=self._ctx.device)
-        setattr(owner, field, tensor)
-        self._ledger.register(tensor, ResourceKind.DEVICE, lambda: setattr(owner, field, None))
+        owner.buffer = tensor
+        self._ledger.register(tensor, ResourceKind.DEVICE, partial(setattr, owner, "buffer", None))
 
     def _stream(self, owner: RingResources | UnitTransfer, field: str) -> None:
         """Create one platform stream and keep its lifetime in the resource ledger."""
@@ -473,37 +472,31 @@ class UnitTransfer:
 
     def _views(self, state: UnitRecord) -> None:
         """Build both ring positions without allocating per-Unit device storage."""
-        state.shard_views = (
-            tuple(
-                tuple(slot.buffer.narrow(0, group.slot_offset, group.segment_bytes) for group in state.groups)
-                for slot in self.shard_slots
-                if slot.buffer is not None
-            )
-            if state.groups
-            else ()
+        for extent, _ in state.layout:
+            if extent.dtype not in self._placeholders:
+                placeholder = torch.empty(0, dtype=extent.dtype, device=self._ctx.device)
+                self._placeholders[extent.dtype] = placeholder
+                self._ledger.register(
+                    placeholder,
+                    ResourceKind.PLACEHOLDER,
+                    partial(self._placeholders.pop, extent.dtype, None),
+                )
+        state.shard_views = tuple(
+            tuple(slot.buffer.narrow(0, group.slot_offset, group.segment_bytes) for group in state.groups)
+            for slot in self.shard_slots
+            if state.groups and slot.buffer is not None
         )
         if state.unit.trigger is not Trigger.RING:
             return
         buffer = self._rings[state.unit.transport].buffer
         assert buffer is not None
         starts = (0, buffer.numel() - state.unit.device_bytes)
-        state.assembled_views = (
-            tuple(
-                tuple(buffer.narrow(0, start + group.assembled_offset, group.padded_bytes) for group in state.groups)
-                for start in starts
-            )
-            if state.groups
-            else ()
-        )
-        state.positions = tuple(
-            {
-                extent.name: buffer.narrow(0, start + offset, extent.nbytes)
-                .view(extent.dtype)
-                .as_strided(extent.shape, extent.stride)
-                for extent, offset in state.layout
-            }
+        state.assembled_views = tuple(
+            tuple(buffer.narrow(0, start + group.assembled_offset, group.padded_bytes) for group in state.groups)
             for start in starts
+            if state.groups
         )
+        state.positions = tuple(state.typed_views(buffer, start) for start in starts)
 
     def rebuild(self, tensors: Mapping[str, TensorDecl]) -> None:
         """Validate final admission, then rebuild views using the original fixed addresses.
@@ -529,40 +522,13 @@ class UnitTransfer:
             self.shard_slots[0].buffer.numel() if self.shard_slots and self.shard_slots[0].buffer is not None else 0
         ):
             raise CommitError("final shard-slot demand exceeds admission")
-        uses = {
-            component: sum(
-                unit.device_bytes
-                for unit in units.values()
-                if unit.component == component and unit.trigger is Trigger.USE
-            )
-            for component in self._plan.components
-        }
-        roles = self._plan.components
-        peak = max(
-            max((size for name, size in uses.items() if roles[name].role == "dit"), default=0),
-            sum(
-                size
-                for name, size in uses.items()
-                if roles[name].role in {"text_encoder", "image_encoder", "audio_encoder"}
-            )
-            + max((size for name, size in uses.items() if roles[name].role == "vae"), default=0),
-        )
-        if peak > self._plan.device_demand.service_use_bytes:
+        if service_use_bytes(units, self._plan.components) > self._plan.device_demand.service_use_bytes:
             raise CommitError("final use demand exceeds admission")
         with torch.inference_mode(False), torch.enable_grad():
             for key, state in self._units.items():
                 state.unit = units[key]
                 state.layout, _, _, state.groups = layouts[key]
                 self._views(state)
-                for extent, _ in state.layout:
-                    if extent.dtype not in self._placeholders:
-                        placeholder = torch.empty(0, dtype=extent.dtype, device=self._ctx.device)
-                        self._placeholders[extent.dtype] = placeholder
-                        self._ledger.register(
-                            placeholder,
-                            ResourceKind.PLACEHOLDER,
-                            partial(self._placeholders.pop, extent.dtype, None),
-                        )
 
     def ring(self, transport: Transport) -> RingResources:
         """Return the owned Transport resources, raising LifecycleError after close."""
@@ -690,45 +656,38 @@ class UnitTransfer:
         for name in self._unit(unit_id).unit.tensors:
             self._bindings[name].empty()
 
-    def _wait(self) -> None:
-        """Attempt every staging completion before propagating the first failure."""
-        failures = []
-        for stage in self._staging:
-            try:
-                stage.wait()
-            except BaseException as exc:
-                failures.append(exc)
-        if failures:
-            raise next((exc for exc in failures if not isinstance(exc, Exception)), failures[0])
-
-    def drain(self) -> None:
-        """Drain independent host reads, then assembly and device only when trusted."""
-        if self._closed:
-            return
-        actions = [self._wait]
-        actions.extend(
-            resources.copy_stream.synchronize for resources in self._rings.values() if resources.copy_stream is not None
-        )
+    def _complete(self, actions: Iterable[Callable[[], None]], *, quarantine: bool = False) -> None:
+        """Attempt every completion, prioritizing interrupts over ordinary failures."""
         failures = []
         for action in actions:
             try:
                 action()
             except BaseException as exc:
                 failures.append(exc)
-                if self.collective_count:
-                    self.quarantine(str(exc))
-        if not self.unsafe_assembly:
-            try:
-                if self.assembly_stream is not None:
-                    self.assembly_stream.synchronize()
-                if self._ctx.device.type != "cpu":
-                    current_omni_platform.synchronize()
-            except BaseException as exc:
-                failures.append(exc)
-                if self.collective_count:
+                if quarantine and self.collective_count:
                     self.quarantine(str(exc))
         if failures:
             raise next((exc for exc in failures if not isinstance(exc, Exception)), failures[0])
+
+    def _wait(self) -> None:
+        """Attempt every staging completion before propagating the first failure."""
+        self._complete(stage.wait for stage in self._staging)
+
+    def _drain_device(self) -> None:
+        """Avoid waiting on a potentially stuck collective after any copy failure."""
+        if self.unsafe_assembly:
+            return
+        if self.assembly_stream is not None:
+            self.assembly_stream.synchronize()
+        if self._ctx.device.type != "cpu":
+            current_omni_platform.synchronize()
+
+    def drain(self) -> None:
+        """Drain independent host reads, then assembly and device only when trusted."""
+        if self._closed:
+            return
+        copies = [ring.copy_stream.synchronize for ring in self._rings.values() if ring.copy_stream is not None]
+        self._complete([self._wait, *copies, self._drain_device], quarantine=True)
 
     def _release(self, state: UnitRecord) -> None:
         """Restore every alias to placeholders before releasing a Unit allocation."""
@@ -755,7 +714,8 @@ class UnitTransfer:
             or destination.numel() < state.copy_bytes
         ):
             raise RuntimeFault("invalid Unit copy destination", component=state.unit.component, where=unit_id)
-        raw = chunk = incoming = outgoing = None
+        raw = chunk = None
+        pinned = self._plan.pin_cpu_memory
         try:
             if self._ctx.faults is not None:
                 self._ctx.faults.hit("offload_runtime_load", self._ctx.rank)
@@ -769,20 +729,16 @@ class UnitTransfer:
                         stage.wait()
                         assert stage.buffer is not None
                         size = min(stage.buffer.numel(), raw.numel() - start)
-                        chunk, incoming, outgoing = (
-                            stage.buffer[:size],
-                            raw[start : start + size],
-                            destination[offset + start : offset + start + size],
-                        )
-                        chunk.copy_(incoming)
-                        outgoing.copy_(chunk, non_blocking=self._plan.pin_cpu_memory)
-                        if self._plan.pin_cpu_memory:
+                        chunk = stage.buffer[:size]
+                        chunk.copy_(raw[start : start + size])
+                        destination.narrow(0, offset + start, size).copy_(chunk, non_blocking=pinned)
+                        if pinned:
                             stage.event = current_omni_platform.record_device_event()
                             if stage.event is None:
                                 current_omni_platform.synchronize()
                         self._position += 1
         finally:
-            raw = chunk = incoming = outgoing = None
+            raw = chunk = None
             del destination
 
     def load(self, unit_id: str) -> None:
@@ -796,12 +752,7 @@ class UnitTransfer:
             return
         try:
             state.buffer = torch.empty(state.unit.device_bytes, dtype=torch.uint8, device=self._ctx.device)
-            for extent, offset in state.layout:
-                state.views[extent.name] = (
-                    state.buffer.narrow(0, offset, extent.nbytes)
-                    .view(extent.dtype)
-                    .as_strided(extent.shape, extent.stride)
-                )
+            state.views.update(state.typed_views(state.buffer))
             self.copy_into(unit_id, state.buffer)
             self._wait()
             self.activate(unit_id, state.views)
