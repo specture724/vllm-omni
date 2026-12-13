@@ -12,14 +12,13 @@ import torch
 from vllm_omni.diffusion.models.minimax_h3.fasth3 import (
     FastH3AdapterError,
     FastH3ServingContract,
+    _adapter_target,
     _check_block_coverage,
     _check_declared_counts,
     _is_fasth3_release,
     _ParamPatch,
     _reconstruct_patch,
     _resolve_adapter_file,
-    _resolve_native_target,
-    _split_adapter_key,
 )
 from vllm_omni.diffusion.weight_management.components import AdapterLocation, ComponentCatalog, pipeline_of
 from vllm_omni.diffusion.weight_management.errors import PreflightError
@@ -63,15 +62,12 @@ def read_header(path: str | Path, *, head_dim: int, num_blocks: int, num_refiner
     blocks: dict[str, set[int]] = {}
     counts = {"low_rank_tensors": 0, "diff_tensors": 0, "set_weight_tensors": 0}
     for key, ref in refs.items():
-        split = _split_adapter_key(key)
-        target = _resolve_native_target(split[0]) if split is not None else None
-        if target is None or split is None:
+        target = _adapter_target(key)
+        if target is None:
             raise FastH3AdapterError(f"{file}: unknown H3 adapter key {key}")
-        module, layout, block = target
-        role = split[1]
+        name, role, layout, block = target
         if block is not None:
             blocks.setdefault(block[0], set()).add(block[1])
-        name = module + (".bias" if role == "diff_b" else ".weight")
         if role == "set_weight":
             counts["set_weight_tensors"] += 1
             assignments.append(AdapterEntry(name, (Difference(ref),), ref.header.shape, assignment=True))

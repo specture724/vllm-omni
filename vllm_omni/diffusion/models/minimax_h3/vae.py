@@ -99,30 +99,22 @@ def _load_component_config(component_path: str) -> dict[str, Any]:
     return config
 
 
+def _remote_class(component_path: str, config: dict[str, Any]) -> type[nn.Module]:
+    """Resolve a wrapper only after the caller checks trust_remote_code."""
+    reference = (config.get("auto_map") or {}).get("AutoModel")
+    if not isinstance(reference, str):
+        raise ValueError(f"{component_path}/config.json must define auto_map.AutoModel")
+    return get_class_from_dynamic_module(reference, component_path)
+
+
 def _load_remote_component(
     component_path: str,
     config: dict[str, Any],
     *,
     trust_remote_code: bool,
 ) -> nn.Module:
-    auto_map = config.get("auto_map") or {}
-    class_reference = auto_map.get("AutoModel")
-    if not isinstance(class_reference, str):
-        raise ValueError(f"{component_path}/config.json must define auto_map.AutoModel")
-    if not trust_remote_code:
-        raise ValueError(
-            f"Loading {component_path} executes the modeling code shipped with "
-            f"the checkpoint (auto_map.AutoModel = {class_reference}). Pass "
-            "--trust-remote-code (or trust_remote_code=True) to allow it."
-        )
-    # ``trust_remote_code`` is checked here rather than forwarded to
-    # ``get_class_from_dynamic_module``: that helper takes no such argument and
-    # would silently absorb it into ``**kwargs``, so forwarding it would read
-    # like a gate while executing the remote code unconditionally.
-    component_cls = get_class_from_dynamic_module(
-        class_reference,
-        component_path,
-    )
+    _check_trust_remote_code(component_path, config, trust_remote_code)
+    component_cls = _remote_class(component_path, config)
     # Build on the host regardless of the ambient default device. Online
     # quantization wraps pipeline construction in a `with torch.device(<accel>)`
     # block for the DiT's quantized linears, and the checkpoint's own VAE code
@@ -169,14 +161,11 @@ def _remove_modules(model: nn.Module, names: tuple[str, ...]) -> None:
         delattr(model, name)
 
 
-def _load_video_vae_encoder(
-    component_path: str,
-    config: dict[str, Any],
-) -> nn.Module:
-    class_reference = (config.get("auto_map") or {}).get("AutoModel")
-    if not isinstance(class_reference, str):
-        raise ValueError(f"{component_path}/config.json must define auto_map.AutoModel")
-    component_cls = get_class_from_dynamic_module(class_reference, component_path)
+def _build_video_model(
+    component_path: str, config: dict[str, Any], *, dtype: torch.dtype
+) -> tuple[type[nn.Module], nn.Module]:
+    """Construct the video VAE structure without reading checkpoint tensors."""
+    component_cls = _remote_class(component_path, config)
     component_module = importlib.import_module(component_cls.__module__)
     source_classes = getattr(component_module, "_SOURCE_CLASSES", None)
     source_class_name = config.get("source_class_name")
@@ -189,7 +178,6 @@ def _load_video_vae_encoder(
         ensure_parallel_state()
 
     source_path = Path(component_path) / str(config["source_path"])
-    weights_path = source_path / str(config["source_safetensors_path"])
     load_kwargs = {
         "clip_length": int(config["vae_clip_length"]),
         "token_drop": int(config["vae_token_drop"]),
@@ -204,22 +192,25 @@ def _load_video_vae_encoder(
     }
     source_cls = source_classes[source_class_name]
     source_config = source_cls.load_config(str(source_path))
-    with set_default_torch_dtype(torch.float32), torch.device("cpu"):
+    with set_default_torch_dtype(dtype), torch.device("cpu"):
         model, _unused = source_cls.from_config(source_config, return_unused_kwargs=True, **load_kwargs)
+    return component_cls, model
+
+
+def _load_video_vae_encoder(component_path: str, config: dict[str, Any]) -> nn.Module:
+    component_cls, model = _build_video_model(component_path, config, dtype=torch.float32)
+    weights_path = Path(component_path) / str(config["source_path"]) / str(config["source_safetensors_path"])
     _remove_modules(model, ("decoder", "post_quant_conv"))
     _load_selected_state_dict(model, weights_path, ("encoder.", "quant_conv."))
     model.eval()
     return component_cls(model)
 
 
-def _load_audio_vae_encoder(
-    component_path: str,
-    config: dict[str, Any],
-) -> nn.Module:
-    class_reference = (config.get("auto_map") or {}).get("AutoModel")
-    if not isinstance(class_reference, str):
-        raise ValueError(f"{component_path}/config.json must define auto_map.AutoModel")
-    component_cls = get_class_from_dynamic_module(class_reference, component_path)
+def _build_audio_model(
+    component_path: str, config: dict[str, Any], *, dtype: torch.dtype
+) -> tuple[type[nn.Module], nn.Module]:
+    """Construct the audio VAE structure without reading checkpoint tensors."""
+    component_cls = _remote_class(component_path, config)
     component_module = importlib.import_module(component_cls.__module__)
     load_yaml = getattr(component_module, "_load_yaml", None)
     model_cls = getattr(component_module, "DacAudioVAE", None)
@@ -231,7 +222,7 @@ def _load_audio_vae_encoder(
     metadata_path = component_dir / str(config["source_metadata_path"])
     metadata_doc = json.loads(metadata_path.read_text(encoding="utf-8"))
     metadata = metadata_doc["metadata"]["kwargs"]
-    with set_default_torch_dtype(torch.float32), torch.device("cpu"):
+    with set_default_torch_dtype(dtype), torch.device("cpu"):
         model = model_cls(
             encoder_rates=metadata["encoder_rates"],
             decoder_rates=metadata["decoder_rates"],
@@ -241,8 +232,13 @@ def _load_audio_vae_encoder(
             vae_latent_channels=audio_config["model_config"]["vae_latent_channels"],
             sample_rate=metadata["sample_rate"],
         )
+    return component_cls, model
+
+
+def _load_audio_vae_encoder(component_path: str, config: dict[str, Any]) -> nn.Module:
+    component_cls, model = _build_audio_model(component_path, config, dtype=torch.float32)
+    weights_path = Path(component_path) / str(config["source_safetensors_path"])
     _remove_modules(model, ("decoder", "dec_in_proj", "logs_proj"))
-    weights_path = component_dir / str(config["source_safetensors_path"])
     _load_selected_state_dict(model, weights_path, ("encoder.", "pre_block.", "mean_proj."))
     model.eval()
     return component_cls(model)
@@ -414,22 +410,19 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
             raise ValueError("video_vae MXFP8 requires the native MiniMax H3 video decoder")
         self.config_dict = _load_component_config(component_path)
         _check_trust_remote_code(component_path, self.config_dict, trust_remote_code)
-        if self.encode_only:
-            self.remote = build_component(
-                legacy=lambda: _load_video_vae_encoder(component_path, self.config_dict),
-                unified=lambda: build_video_vae(component_path, self.config_dict, encode_only=True, decode_only=False),
-            )
-        else:
-            self.remote = build_component(
-                legacy=lambda: _load_remote_component(
-                    component_path, self.config_dict, trust_remote_code=trust_remote_code
-                ),
-                unified=lambda: build_video_vae(
-                    component_path, self.config_dict, encode_only=False, decode_only=self.decode_only
-                ),
-            )
-            if self.decode_only and not self._unified_weights:
-                _remove_modules(self.remote.model, ("encoder", "quant_conv"))
+        self.remote = build_component(
+            legacy=lambda: (
+                _load_video_vae_encoder(component_path, self.config_dict)
+                if self.encode_only
+                else _load_remote_component(component_path, self.config_dict, trust_remote_code=trust_remote_code)
+            ),
+            unified=lambda: build_video_vae(
+                component_path, self.config_dict, encode_only=self.encode_only, decode_only=self.decode_only
+            ),
+        )
+        if self.decode_only and not self._unified_weights:
+            _remove_modules(self.remote.model, ("encoder", "quant_conv"))
+        if not self.encode_only:
             if lightvae_decoder_path is not None:
                 from .lightvae import install_h3_lite_decoder, read_h3_lite_decoder_checkpoint
 
@@ -572,11 +565,9 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         """Keep split-part legacy movement outside unified runtime ownership."""
         if getattr(self, "_unified_weights", False):
             return
-        stager = self._part_stager(part)
+        stager = self._part_stager(part) or self._stager
         if stager is not None:
             stager.load()
-        elif self._stager is not None:
-            self._stager.load()
         else:
             # No staged residency (the component lives on the device already
             # or is fully CPU-resident): fall back to whole-module placement.
@@ -586,12 +577,9 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         """Keep split-part legacy movement outside unified runtime ownership."""
         if getattr(self, "_unified_weights", False):
             return
-        stager = self._part_stager(part)
+        stager = self._part_stager(part) or self._stager
         if stager is not None:
             stager.offload()
-            return
-        if self._stager is not None:
-            self._stager.offload()
             return
         self.remote.to("cpu")
         self._release_component_cache()
@@ -1004,14 +992,9 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
     def is_distributed_enabled(self) -> bool:
         return self.parallel_size > 1 and dist.is_initialized()
 
-    @torch.inference_mode()
-    def encode_image(self, image: Image.Image) -> torch.Tensor:
-        """Encode a seeded keyframe with FP32 encoder weights on the execution device."""
-        if getattr(self, "decode_only", False):
-            raise RuntimeError("MiniMax H3 decode-only video VAE cannot encode images")
-        previous_parallel = self.model.parallel_tiling
-        if int(getattr(self, "parallel_size", 1)) <= 1:
-            self.model.parallel_tiling = False
+    @contextmanager
+    def _seeded_encode(self, tiling: AbstractContextManager) -> Iterator[torch.device]:
+        """Temporarily cast legacy weights only. Unified owns a separate FP32 encoder."""
         if getattr(self, "_unified_weights", False):
             from vllm_omni.diffusion.weight_management import execution_device
 
@@ -1025,17 +1008,51 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
                 self.to(torch.float32)
         devices = [device] if device.type != "cpu" else []
         try:
-            with (
-                self._encoder_tiling_context(image.height, image.width),
-                torch.random.fork_rng(
-                    devices=devices,
-                    device_type=device.type,
-                ),
-            ):
+            with tiling, torch.random.fork_rng(devices=devices, device_type=device.type):
                 torch.default_generator.manual_seed(MINIMAX_H3_KEYFRAME_ENCODE_SEED)
-                for device in devices:
-                    with self.device_module.device(device):
+                for accelerator in devices:
+                    with self.device_module.device(accelerator):
                         self.device_module.manual_seed(MINIMAX_H3_KEYFRAME_ENCODE_SEED)
+                yield device
+        finally:
+            if previous_dtype != torch.float32:
+                self.to(previous_dtype)
+
+    def _patchify_reference(self, latent: torch.Tensor) -> tuple[torch.Tensor, tuple[int, int, int]]:
+        # Condition noise is sensitive to rounding. Normalize and patchify on CPU in FP32.
+        latent = latent.float().cpu()
+        if latent.ndim == 4:
+            latent = latent[None]
+        channels = int(self.config_dict["latent_channels"])
+        if latent.ndim != 5 or int(latent.shape[1]) != channels:
+            raise ValueError(f"unexpected reference video latent shape {tuple(latent.shape)}")
+        shape = (
+            int(latent.shape[2]),
+            int(latent.shape[3]),
+            int(latent.shape[4]),
+        )
+        mean = torch.tensor(
+            self.config_dict["latents_mean"],
+        ).view(1, channels, 1, 1, 1)
+        std = torch.tensor(
+            self.config_dict["latents_std"],
+        ).view(1, channels, 1, 1, 1)
+        rows = minimax_h3_patchify_video_latent(
+            (latent - mean) / std,
+            patch_size=(1, 2, 2),
+        ).float()
+        return rows, shape
+
+    @torch.inference_mode()
+    def encode_image(self, image: Image.Image) -> torch.Tensor:
+        """Encode a seeded keyframe with FP32 encoder weights on the execution device."""
+        if getattr(self, "decode_only", False):
+            raise RuntimeError("MiniMax H3 decode-only video VAE cannot encode images")
+        previous_parallel = self.model.parallel_tiling
+        if int(getattr(self, "parallel_size", 1)) <= 1:
+            self.model.parallel_tiling = False
+        try:
+            with self._seeded_encode(self._encoder_tiling_context(image.height, image.width)) as device:
                 with _minimax_h3_keyframe_encode_context(device):
                     latent = self.model.encode_images(
                         image,
@@ -1043,27 +1060,7 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
                     )[0]
         finally:
             self.model.parallel_tiling = previous_parallel
-            if previous_dtype != torch.float32:
-                self.to(previous_dtype)
-
-        # Match the reference contract exactly: normalization and patchify
-        # happen on CPU in FP32 after the sampled encode. The condition noise
-        # path is sensitive enough that doing these elementwise operations on
-        # CUDA can noticeably change the final conditioned video.
-        latent = latent.float().cpu()
-        if latent.ndim == 4:
-            latent = latent[None]
-        channels = int(self.config_dict["latent_channels"])
-        mean = torch.tensor(
-            self.config_dict["latents_mean"],
-        ).view(1, channels, 1, 1, 1)
-        std = torch.tensor(
-            self.config_dict["latents_std"],
-        ).view(1, channels, 1, 1, 1)
-        return minimax_h3_patchify_video_latent(
-            (latent - mean) / std,
-            patch_size=(1, 2, 2),
-        ).float()
+        return self._patchify_reference(latent)[0]
 
     def _stream_video_prep_metadata(
         self,
@@ -1184,18 +1181,6 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         """Encode video without changing unified decoder weight precision."""
         if getattr(self, "decode_only", False):
             raise RuntimeError("MiniMax H3 decode-only video VAE cannot encode videos")
-        if getattr(self, "_unified_weights", False):
-            from vllm_omni.diffusion.weight_management import execution_device
-
-            device = execution_device()
-            previous_dtype = torch.float32
-        else:
-            parameter = next(self.parameters())
-            device = parameter.device
-            previous_dtype = parameter.dtype
-            if previous_dtype != torch.float32:
-                self.to(torch.float32)
-        devices = [device] if device.type != "cpu" else []
         shape = getattr(frames, "shape", None)
         if int(getattr(self, "parallel_size", 1)) > 1:
             if shape is None or len(shape) != 4:
@@ -1207,50 +1192,20 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
             tiling_context = self._encoder_tiling_context(frame_height, frame_width)
         else:
             tiling_context = nullcontext()
-        try:
-            with tiling_context, torch.random.fork_rng(devices=devices, device_type=device.type):
-                torch.default_generator.manual_seed(MINIMAX_H3_KEYFRAME_ENCODE_SEED)
-                for device in devices:
-                    with self.device_module.device(device):
-                        self.device_module.manual_seed(MINIMAX_H3_KEYFRAME_ENCODE_SEED)
-                prepared = None
-                if isinstance(frames, np.ndarray) and not _legacy_encode_prep_enabled():
-                    prepared = self._stream_prepare_video_tensor(frames, device)
-                if prepared is not None:
-                    # Tensor inputs already carry the checkpoint's expected
-                    # (3, T, H, W) normalized-FP32 contract, so encode_videos
-                    # skips its own convert/transform/pad whole-video copies.
-                    frames = [prepared]
-                latent = self.model.encode_videos(
-                    frames,
-                    use_fp16_latent=True,
-                )[0]
-        finally:
-            if previous_dtype != torch.float32:
-                self.to(previous_dtype)
-
-        latent = latent.float().cpu()
-        if latent.ndim == 4:
-            latent = latent[None]
-        channels = int(self.config_dict["latent_channels"])
-        if latent.ndim != 5 or int(latent.shape[1]) != channels:
-            raise ValueError(f"unexpected reference video latent shape {tuple(latent.shape)}")
-        shape = (
-            int(latent.shape[2]),
-            int(latent.shape[3]),
-            int(latent.shape[4]),
-        )
-        mean = torch.tensor(
-            self.config_dict["latents_mean"],
-        ).view(1, channels, 1, 1, 1)
-        std = torch.tensor(
-            self.config_dict["latents_std"],
-        ).view(1, channels, 1, 1, 1)
-        rows = minimax_h3_patchify_video_latent(
-            (latent - mean) / std,
-            patch_size=(1, 2, 2),
-        ).float()
-        return rows, shape
+        with self._seeded_encode(tiling_context) as device:
+            prepared = None
+            if isinstance(frames, np.ndarray) and not _legacy_encode_prep_enabled():
+                prepared = self._stream_prepare_video_tensor(frames, device)
+            if prepared is not None:
+                # Tensor inputs already carry the checkpoint's expected
+                # (3, T, H, W) normalized-FP32 contract, so encode_videos
+                # skips its own convert/transform/pad whole-video copies.
+                frames = [prepared]
+            latent = self.model.encode_videos(
+                frames,
+                use_fp16_latent=True,
+            )[0]
+        return self._patchify_reference(latent)
 
     @torch.inference_mode()
     def encode_control_latents(self, pixels: torch.Tensor) -> torch.Tensor:
@@ -1501,22 +1456,18 @@ class MiniMaxH3AudioVAE(nn.Module):
             raise ValueError("MiniMax H3 audio VAE cannot be both encode-only and decode-only")
         self.config_dict = _load_component_config(component_path)
         _check_trust_remote_code(component_path, self.config_dict, trust_remote_code)
-        if self.encode_only:
-            self.remote = build_component(
-                legacy=lambda: _load_audio_vae_encoder(component_path, self.config_dict),
-                unified=lambda: build_audio_vae(component_path, self.config_dict, encode_only=True, decode_only=False),
-            )
-        else:
-            self.remote = build_component(
-                legacy=lambda: _load_remote_component(
-                    component_path, self.config_dict, trust_remote_code=trust_remote_code
-                ),
-                unified=lambda: build_audio_vae(
-                    component_path, self.config_dict, encode_only=False, decode_only=self.decode_only
-                ),
-            )
-            if self.decode_only and not self._unified_weights:
-                _remove_modules(self.remote.model, ("encoder", "pre_block", "mean_proj"))
+        self.remote = build_component(
+            legacy=lambda: (
+                _load_audio_vae_encoder(component_path, self.config_dict)
+                if self.encode_only
+                else _load_remote_component(component_path, self.config_dict, trust_remote_code=trust_remote_code)
+            ),
+            unified=lambda: build_audio_vae(
+                component_path, self.config_dict, encode_only=self.encode_only, decode_only=self.decode_only
+            ),
+        )
+        if self.decode_only and not self._unified_weights:
+            _remove_modules(self.remote.model, ("encoder", "pre_block", "mean_proj"))
         # The checkpoint's audio VAE contract is FP32 for both reference
         # encoding and waveform decoding.
         initial_device = load_device or device

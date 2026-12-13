@@ -2248,11 +2248,8 @@ class MiniMaxH3Pipeline(
         vision_kwargs: dict[str, torch.Tensor],
     ) -> torch.Tensor:
         """Enter the encoder root before any weight-dependent preparation."""
-        if getattr(self, "_unified_weights", False):
-            return self.text_encoder(input_ids, **vision_kwargs)
-        if getattr(self, "_model_cpu_offload_modules", None):
-            # Invoke nn.Module.__call__ so the generic model-level offloader
-            # swaps the resident DiT and encoder.
+        if getattr(self, "_unified_weights", False) or getattr(self, "_model_cpu_offload_modules", None):
+            # Both offloaders enter through the module's forward hooks.
             return self.text_encoder(input_ids, **vision_kwargs)
 
         if self._uses_manual_component_offload(self.text_encoder):

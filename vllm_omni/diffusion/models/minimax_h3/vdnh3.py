@@ -140,6 +140,41 @@ def _lora_scale(config: Mapping[str, Any], module: str, rank: int) -> float:
     return float(alpha) / rank
 
 
+def _vdn_spec(root: Path) -> dict[str, Any] | None:
+    """Identify a VDN artifact before validating the supported release."""
+    path = root / "model_spec.json"
+    if not path.is_file():
+        return None
+    spec = json.loads(path.read_text(encoding="utf-8"))
+    if any(t.get("type") == "hybrid_attention" for t in spec.get("transforms") or ()):
+        return spec
+    return None
+
+
+def _vdn_metadata(root: Path, spec: Mapping[str, Any]) -> dict[str, Any]:
+    transforms = spec["transforms"]
+    if [(t.get("type"), t.get("version")) for t in transforms] != [("hybrid_attention", 2)]:
+        raise ValueError(f"{root}: unsupported VDN transforms {transforms!r}")
+    if spec.get("base", {}).get("class_name") != "MiniMaxH3Transformer3DModel":
+        raise ValueError(f"{root}: VDN base is not MiniMax-H3: {spec.get('base')!r}")
+    metadata = json.loads((root / "metadata.json").read_text(encoding="utf-8"))
+    if metadata.get("kind") != "weights":
+        raise ValueError(f"{root}: not a VDN weights artifact")
+    return metadata
+
+
+def _vdn_adapters(root: Path) -> Iterator[tuple[Path, dict[str, Any]]]:
+    """Yield adapters in fusion order, including the older config filename."""
+    adapters = root / "adapters"
+    if not adapters.is_dir():
+        return
+    for adapter in sorted(p for p in adapters.iterdir() if p.is_dir()):
+        path = adapter / "adapter_spec.json"
+        if not path.is_file():
+            path = adapter / "adapter_config.json"
+        yield adapter, json.loads(path.read_text(encoding="utf-8"))["config"]
+
+
 def _checkpoint_dir(path: str, *, from_hub: bool) -> Path | None:
     """The checkpoint directory ``--lora-path`` names.
 
@@ -235,13 +270,7 @@ class VDNCheckpoint(VDNServingContract):
         self._head_dim = head_dim
         # native parameter -> [(layout, lora_A, lora_B, scale)], in merge order.
         self._loras: dict[str, list[tuple[str, torch.Tensor, torch.Tensor, float]]] = {}
-        adapters = root / "adapters"
-        for adapter in sorted(p for p in adapters.iterdir() if p.is_dir()) if adapters.is_dir() else ():
-            # Current releases name the file adapter_spec.json, earlier ones adapter_config.json.
-            spec_file = adapter / "adapter_spec.json"
-            if not spec_file.is_file():
-                spec_file = adapter / "adapter_config.json"
-            config = json.loads(spec_file.read_text(encoding="utf-8"))["config"]
+        for adapter, config in _vdn_adapters(root):
             factors: dict[str, dict[str, torch.Tensor]] = {}
             with safe_open(adapter / "adapter_model.safetensors", framework="pt", device="cpu") as f:
                 for name in f.keys():
@@ -271,20 +300,10 @@ class VDNCheckpoint(VDNServingContract):
     def from_path(cls, path: str | Path, *, head_dim: int) -> VDNCheckpoint | None:
         """The checkpoint at ``path``, or None when it is not a VDN artifact."""
         root = Path(path)
-        spec_path = root / "model_spec.json"
-        if not spec_path.is_file():
+        spec = _vdn_spec(root)
+        if spec is None:
             return None
-        spec = json.loads(spec_path.read_text(encoding="utf-8"))
-        transforms = spec.get("transforms") or []
-        if not any(t.get("type") == "hybrid_attention" for t in transforms):
-            return None
-        if [(t.get("type"), t.get("version")) for t in transforms] != [("hybrid_attention", 2)]:
-            raise ValueError(f"{root}: unsupported VDN transforms {transforms!r}")
-        if spec.get("base", {}).get("class_name") != "MiniMaxH3Transformer3DModel":
-            raise ValueError(f"{root}: VDN base is not MiniMax-H3: {spec.get('base')!r}")
-        metadata = json.loads((root / "metadata.json").read_text(encoding="utf-8"))
-        if metadata.get("kind") != "weights":
-            raise ValueError(f"{root}: not a VDN weights artifact")
+        metadata = _vdn_metadata(root, spec)
         return cls(root, spec, metadata, head_dim=head_dim)
 
     @classmethod

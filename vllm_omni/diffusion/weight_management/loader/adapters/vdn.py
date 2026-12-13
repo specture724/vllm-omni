@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -21,8 +20,12 @@ from vllm_omni.diffusion.models.minimax_h3.vdnh3 import (
     VDN_CHECKPOINT,
     VDNConfig,
     VDNServingContract,
+    _checkpoint_dir,
     _lora_scale,
     _reconstruct_lora,
+    _vdn_adapters,
+    _vdn_metadata,
+    _vdn_spec,
 )
 from vllm_omni.diffusion.weight_management.components import AdapterLocation, ComponentCatalog, pipeline_of
 from vllm_omni.diffusion.weight_management.errors import PreflightError
@@ -50,41 +53,28 @@ class VDNHeader(VDNServingContract):
     entries: tuple[AdapterEntry, ...]
 
 
+def _relative_refs(root: Path, path: Path) -> dict[str, TensorRef]:
+    refs, _ = references(path)
+    relative = str(path.relative_to(root))
+    return {key: replace(ref, file=replace(ref.file, relative=relative)) for key, ref in refs.items()}
+
+
 def read_header(path: str | Path, *, head_dim: int) -> VDNHeader | None:
     """Validate the native artifact, factors and branch using headers only."""
-    root = Path(path)
-    if (root / VDN_CHECKPOINT / "model_spec.json").is_file():
-        root = root / VDN_CHECKPOINT
-    spec_path = root / "model_spec.json"
-    if not spec_path.is_file():
+    root = _checkpoint_dir(str(path), from_hub=False)
+    if root is None or (spec := _vdn_spec(root)) is None:
         return None
-    spec = json.loads(spec_path.read_text(encoding="utf-8"))
-    transforms = spec.get("transforms") or []
-    if not any(transform.get("type") == "hybrid_attention" for transform in transforms):
-        return None
-    if [(transform.get("type"), transform.get("version")) for transform in transforms] != [("hybrid_attention", 2)]:
-        raise PreflightError("unsupported VDN transforms", where=str(root))
-    if spec.get("base", {}).get("class_name") != "MiniMaxH3Transformer3DModel":
-        raise PreflightError("VDN base is not MiniMax-H3", where=str(root))
-    metadata = json.loads((root / "metadata.json").read_text(encoding="utf-8"))
-    if metadata.get("kind") != "weights":
-        raise PreflightError("not a VDN weights artifact", where=str(root))
+    try:
+        metadata = _vdn_metadata(root, spec)
+    except ValueError as exc:
+        raise PreflightError(str(exc), where=str(root)) from exc
     serving = dict(metadata.get("metadata") or {})
     if serving.get("turbo_num_steps") is None:
         raise PreflightError("VDN serving requires the DMD checkpoint", where=str(root))
-    config = VDNConfig.from_transform(transforms[0]["config"], head_dim=head_dim)
+    config = VDNConfig.from_transform(spec["transforms"][0]["config"], head_dim=head_dim)
     entries = []
-    adapters = root / "adapters"
-    for adapter in sorted(path for path in adapters.iterdir() if path.is_dir()) if adapters.is_dir() else ():
-        spec_file = adapter / "adapter_spec.json"
-        if not spec_file.is_file():
-            spec_file = adapter / "adapter_config.json"
-        settings = json.loads(spec_file.read_text(encoding="utf-8"))["config"]
-        refs, _ = references(adapter / "adapter_model.safetensors")
-        refs = {
-            key: replace(ref, file=replace(ref.file, relative=str(Path(ref.file.path).relative_to(root))))
-            for key, ref in refs.items()
-        }
+    for adapter, settings in _vdn_adapters(root):
+        refs = _relative_refs(root, adapter / "adapter_model.safetensors")
         pairs: dict[str, dict[str, TensorRef]] = {}
         for key in sorted(refs):
             ref = refs[key]
@@ -109,12 +99,7 @@ def read_header(path: str | Path, *, head_dim: int) -> VDNHeader | None:
                 raise PreflightError("VDN gate/up rows must be even", where=module)
             term = LowRank(pair["A"], pair["B"], _lora_scale(settings, module, pair["A"].header.shape[0]), layout)
             entries.append(AdapterEntry(target[0] + ".weight", (term,), shape, head_dim))
-    refs, _ = references(root / "linear_branch" / "model.safetensors")
-    refs = {
-        key: replace(ref, file=replace(ref.file, relative=str(Path(ref.file.path).relative_to(root))))
-        for key, ref in refs.items()
-    }
-    for key, ref in refs.items():
+    for key, ref in _relative_refs(root, root / "linear_branch" / "model.safetensors").items():
         match = _BRANCH_KEY.match(key)
         if match is None:
             raise PreflightError("unexpected VDN branch tensor", where=key)
@@ -140,14 +125,8 @@ class VDNFormat(DiffusersFormat):
         configured = getattr(pipeline_of(catalog), "_vdn", None)
         if isinstance(configured, VDNHeader) and location.location in _configured_paths(pipeline_of(catalog)):
             return True
-        root = Path(location.location)
-        if (root / VDN_CHECKPOINT / "model_spec.json").is_file():
-            root = root / VDN_CHECKPOINT
-        path = root / "model_spec.json"
-        if not path.is_file():
-            return False
-        spec = json.loads(path.read_text(encoding="utf-8"))
-        return any(item.get("type") == "hybrid_attention" for item in spec.get("transforms", ()))
+        root = _checkpoint_dir(location.location, from_hub=False)
+        return root is not None and _vdn_spec(root) is not None
 
     def manifest(self, location: AdapterLocation, catalog: ComponentCatalog) -> AdapterManifest:
         """Resolve branch and sorted low-rank operations against native head dimensions."""

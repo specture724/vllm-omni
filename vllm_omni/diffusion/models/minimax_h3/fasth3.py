@@ -234,6 +234,19 @@ def _resolve_native_target(module: str) -> tuple[str, str, tuple[str, int] | Non
     return None
 
 
+def _adapter_target(name: str) -> tuple[str, str, str, tuple[str, int] | None] | None:
+    """Map a release key to its native parameter, role, layout and block."""
+    split = _split_adapter_key(name)
+    if split is None:
+        return None
+    module, role = split
+    target = _resolve_native_target(module)
+    if target is None:
+        return None
+    native, layout, block = target
+    return native + (".bias" if role == "diff_b" else ".weight"), role, layout, block
+
+
 def _split_adapter_key(name: str) -> tuple[str, str] | None:
     """Split an adapter tensor name into ``(module path, role)``."""
     for marker, role in (
@@ -640,33 +653,19 @@ class FastH3WeightFusion(FastH3ServingContract, MiniMaxH3WeightFusion):
             if not _is_fasth3_release(metadata):
                 return None
             for name in checkpoint.keys():
-                split = _split_adapter_key(name)
-                if split is None:
-                    unmapped.append(name)
-                    continue
-                module, role = split
-                target = _resolve_native_target(module)
-                if role == "set_weight":
-                    # A VSA compression gate. The base transformer has no such
-                    # parameter, so this is assigned into the stream rather than
-                    # fused onto an existing weight.
-                    if target is None:
-                        unmapped.append(name)
-                        continue
-                    native_module, _, block = target
-                    if block is not None:
-                        blocks_seen.setdefault(block[0], set()).add(block[1])
-                    gate_tensors.append(name)
-                    injections[f"{native_module}.weight"] = checkpoint.get_tensor(name)
-                    continue
+                target = _adapter_target(name)
                 if target is None:
                     unmapped.append(name)
                     continue
-                native_module, layout, block = target
+                native_param, role, layout, block = target
                 if block is not None:
                     blocks_seen.setdefault(block[0], set()).add(block[1])
+                if role == "set_weight":
+                    # VSA compression gates are absent from the base transformer.
+                    gate_tensors.append(name)
+                    injections[native_param] = checkpoint.get_tensor(name)
+                    continue
                 counted["diff_tensors" if role in ("diff", "diff_b") else "low_rank_tensors"] += 1
-                native_param = f"{native_module}.{'bias' if role == 'diff_b' else 'weight'}"
                 patch = patches.setdefault(native_param, _ParamPatch(layout=layout))
                 tensor = checkpoint.get_tensor(name)
                 if role in ("diff", "diff_b"):
