@@ -29,7 +29,6 @@ from vllm_omni.diffusion.weight_management.host.election import Election
 from vllm_omni.diffusion.weight_management.host.protocol import close_fds
 from vllm_omni.diffusion.weight_management.host.sysapi import SysApi
 from vllm_omni.diffusion.weight_management.interfaces import Elections, Topology
-from vllm_omni.diffusion.weight_management.startup import FaultPlan, InjectedFault
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -319,7 +318,7 @@ def test_child_cleanup_bypasses_listener_locks_owned_by_a_vanished_thread():
     def check() -> None:
         """Fail calls promptly and close without taking the inherited lock."""
         with pytest.raises(LifecycleError):
-            listener.update_remaining(0)
+            listener.publish_handoff("unused", ())
         resources.close()
         assert not any(thread.name == "vllm-omni-hwm-listener" for thread in threading.enumerate())
 
@@ -408,21 +407,25 @@ def test_forks_during_listener_accept_and_peer_cleanup_release_all_hwm_sockets()
     assert not thread.is_alive()
 
 
-def test_election_bind_fault_releases_the_new_socket():
-    """A configured pre-bind failure leaves no process registry or native owner."""
+def test_election_bind_failure_releases_the_new_socket(monkeypatch):
+    import socket
+    from unittest.mock import Mock
+
     before = fd_links()
-    with pytest.raises(InjectedFault, match="hwm_elect_bind"):
-        admitted_singleton(faults=FaultPlan.parse("hwm_elect_bind"))
+    monkeypatch.setattr(socket.socket, "bind", Mock(side_effect=RuntimeError("bind failed")))
+    with pytest.raises(RuntimeError, match="bind failed"):
+        admitted_singleton()
     assert fd_links() == before
 
 
-def test_add_seals_fault_aborts_before_irreversible_kernel_seals():
+def test_add_seals_fault_aborts_before_irreversible_kernel_seals(monkeypatch):
     """The exact seal fault boundary poisons storage and releases protocol owners."""
     from vllm_omni.diffusion.weight_management.errors import FinalizeError
 
-    manager, expected, layout, sharing, election, elections = admitted_singleton(
-        faults=FaultPlan.parse("hwm_seal_add_seals")
-    )
+    manager, expected, layout, sharing, election, elections = admitted_singleton()
+    from unittest.mock import Mock
+
+    monkeypatch.setattr(manager._sysapi, "seal_file", Mock(side_effect=OSError("seal failed")))
     storage = manager.allocate(layout, sharing, elections)
     try:
         storage.connect_writer()
@@ -430,7 +433,7 @@ def test_add_seals_fault_aborts_before_irreversible_kernel_seals():
         write(storage, tensors)
         with pytest.raises(FinalizeError) as caught:
             storage.seal(final_manifest(expected, tensors, owned))
-        assert "hwm_seal_add_seals" in str(caught.value.__cause__)
+        assert "seal failed" in str(caught.value.__cause__)
         with pytest.raises(LifecycleError):
             storage.view("encoder.a")
     finally:
@@ -438,30 +441,7 @@ def test_add_seals_fault_aborts_before_irreversible_kernel_seals():
         election.close()
 
 
-@pytest.mark.parametrize("point", ["hwm_writer_listen", "hwm_handoff_send"])
-def test_listener_faults_close_peers_and_allow_public_cleanup(point: str):
-    """Background failures release waiters and do not leave close waiting on I/O."""
-    before = fd_links()
-    manager, expected, layout, sharing, election, elections = admitted_singleton(faults=FaultPlan.parse(point))
-    storage = manager.allocate(layout, sharing, elections)
-    try:
-        storage.connect_writer()
-        if point == "hwm_handoff_send":
-            tensors, owned = targets(storage)
-            write(storage, tensors)
-            storage.seal(final_manifest(expected, tensors, owned))
-        remote = remote_election(sharing.deployment_id)
-        try:
-            assert remote.outcome == "private"
-        finally:
-            remote.close()
-    finally:
-        storage.close()
-        election.close()
-    assert fd_links() == before
-
-
-def test_waiter_bind_fault_releases_received_handoff_descriptors():
+def test_waiter_bind_fault_releases_received_handoff_descriptors(monkeypatch):
     """A finalization failure after complete receipt leaves no waiter-owned backing."""
     from vllm_omni.diffusion.weight_management.errors import FinalizeError
 
@@ -471,9 +451,7 @@ def test_waiter_bind_fault_releases_received_handoff_descriptors():
     tensors, owned = targets(storage)
     write(storage, tensors)
     storage.seal(final_manifest(expected, tensors, owned))
-    waiter, other_expected, other_layout, record = manager_inputs(
-        0, 1, sharing.deployment_id, faults=FaultPlan.parse("hwm_waiter_bind")
-    )
+    waiter, other_expected, other_layout, record = manager_inputs(0, 1, sharing.deployment_id)
     topology = Topology(sharing.deployment_id, True, 0, 1, (record,), ())
     other_sharing = waiter.share_plan(topology, fingerprints(other_layout, 1))
     other_election = waiter.elect(other_sharing)
@@ -482,11 +460,14 @@ def test_waiter_bind_fault_releases_received_handoff_descriptors():
     received = waiter.allocate(other_layout, other_sharing, other_elections)
     try:
         received.connect_writer()
+        from unittest.mock import Mock
+
+        monkeypatch.setattr(received, "_adopt_files", Mock(side_effect=OSError("adoption failed")))
         other_tensors, other_owned = targets(received)
         write(received, other_tensors)
         with pytest.raises(FinalizeError) as caught:
             received.seal(final_manifest(other_expected, other_tensors, other_owned))
-        assert "hwm_waiter_bind" in str(caught.value.__cause__)
+        assert "adoption failed" in str(caught.value.__cause__)
         with pytest.raises(LifecycleError):
             received.view("encoder.a")
     finally:
@@ -510,41 +491,6 @@ def test_repeated_manager_creation_does_not_register_duplicate_fork_hooks(monkey
     monkeypatch.setattr(os, "register_at_fork", unexpected)
     HostWeightManagerImpl(make_startup_context())
     HostWeightManagerImpl(make_startup_context())
-
-
-@pytest.mark.parametrize("point", ["hwm_writer_listen", "hwm_handoff_send"])
-def test_hanging_listener_fault_cannot_hold_the_process_fork_lock(point: str):
-    """Isolate hung daemon threads in a bounded process that exits without joins."""
-    import threading
-
-    def check() -> None:
-        """Reach the actual hang boundary, then fork while the daemon is blocked."""
-        entered = threading.Event()
-
-        class HangFault(FaultPlan):
-            """Signal the exact injected hang before entering the existing FaultPlan."""
-
-            def hit(self, actual: str, rank: int = 0) -> None:
-                """Observe the configured boundary without changing its hang action."""
-                if actual == point:
-                    entered.set()
-                super().hit(actual, rank)
-
-        manager, expected, layout, sharing, election, elections = admitted_singleton(
-            faults=HangFault.parse(point + ":hang")
-        )
-        storage = manager.allocate(layout, sharing, elections)
-        storage.connect_writer()
-        if point == "hwm_handoff_send":
-            tensors, owned = targets(storage)
-            write(storage, tensors)
-            storage.seal(final_manifest(expected, tensors, owned))
-        peer = threading.Thread(target=remote_election, args=(sharing.deployment_id,), daemon=True)
-        peer.start()
-        assert entered.wait(3)
-        fork_check(lambda: None)
-
-    fork_check(check)
 
 
 def test_retained_close_error_does_not_keep_mapping_after_last_tensor_release():

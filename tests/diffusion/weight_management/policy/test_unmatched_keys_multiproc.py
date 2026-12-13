@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from dataclasses import replace
-from datetime import timedelta
 
 import pytest
 import torch.distributed as dist
@@ -13,9 +12,9 @@ from tests.diffusion.weight_management.fakes import (
     FakeOffloader,
     FakePlacementPlan,
     make_startup_context,
+    run_stack,
 )
-from tests.diffusion.weight_management.test_group_multiproc import _free_port
-from tests.helpers.distributed import collective_context, configure_cpu_collective_worker
+from tests.diffusion.weight_management.test_group_multiproc import init_gloo, launch_workers
 from vllm_omni.diffusion.weight_management.components import ComponentDecl, declare_components
 from vllm_omni.diffusion.weight_management.errors import PlanningError
 from vllm_omni.diffusion.weight_management.group import GroupConfirmation
@@ -26,7 +25,6 @@ from vllm_omni.diffusion.weight_management.policy import (
     parse_policy_choice,
     resolve_selection,
 )
-from vllm_omni.diffusion.weight_management.startup import run_unified_startup
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu, pytest.mark.parallel]
 
@@ -60,16 +58,8 @@ class _Factory:
         return _Loader(ctx, events), self.hwm, _Offloader(ctx, events)
 
 
-def _worker(rank, world_size, port, key, queue):
-    configure_cpu_collective_worker()
-    if world_size > 1:
-        dist.init_process_group(
-            "gloo",
-            init_method=f"tcp://127.0.0.1:{port}",
-            rank=rank,
-            world_size=world_size,
-            timeout=timedelta(seconds=30),
-        )
+def _worker(rank, world_size, ports, key, queue):
+    init_gloo(rank, world_size, ports)
     channel = GroupConfirmation(
         world_size=world_size, rank=rank, cpu_group=dist.group.WORLD if world_size > 1 else None
     )
@@ -81,13 +71,13 @@ def _worker(rank, world_size, port, key, queue):
     factory = _Factory()
     try:
         try:
-            handle = run_unified_startup(context, factory=factory, group=channel)
+            handle = run_stack(context, factory=factory, group=channel)
         except PlanningError as exc:
             assert factory.hwm.storage is None
-            queue.put((rank, exc.what, exc.fix))
+            queue.put((rank, (exc.what, exc.fix)))
         else:
             handle.close()
-            queue.put((rank, "ok", None))
+            queue.put((rank, ("ok", None)))
     finally:
         if dist.is_initialized():
             dist.destroy_process_group()
@@ -95,29 +85,12 @@ def _worker(rank, world_size, port, key, queue):
 
 @pytest.mark.parametrize("world_size,key", [(1, "typo"), (1, "dit"), (2, "typo"), (2, "vae")])
 def test_driver_intersects_strict_misses_before_allocation(world_size, key):
-    context = collective_context("cpu")
-    queue = context.Queue()
-    port = _free_port()
-    workers = [context.Process(target=_worker, args=(rank, world_size, port, key, queue)) for rank in range(world_size)]
-    try:
-        for worker in workers:
-            worker.start()
-        for worker in workers:
-            worker.join(timeout=60)
-            assert worker.exitcode == 0
-        results = [queue.get(timeout=5) for _ in workers]
-        if key != "typo":
-            assert all(what == "ok" for _, what, _ in results)
-        else:
-            for rank, what, fix in results:
-                assert "offload policy key(s) 'typo' match no component of TinyPipeline on any rank" in what
-                assert (
-                    f"declared on this rank: {'vae' if rank == 1 else 'dit'} ({'vae' if rank == 1 else 'dit'})" in what
-                )
-                assert fix == "remove the key(s), or use one of the declared component names or roles"
-    finally:
-        for worker in workers:
-            if worker.is_alive():
-                worker.terminate()
-                worker.join(timeout=5)
-        queue.close()
+    results = launch_workers(_worker, world_size, key)
+    if key != "typo":
+        assert all(what == "ok" for what, _ in results.values())
+    else:
+        for rank, (what, fix) in results.items():
+            role = "vae" if rank else "dit"
+            assert "offload policy key(s) 'typo' match no component of TinyPipeline on any rank" in what
+            assert f"declared on this rank: {role} ({role})" in what
+            assert fix == "remove the key(s), or use one of the declared component names or roles"

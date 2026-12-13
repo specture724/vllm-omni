@@ -126,8 +126,7 @@ def test_full_payload_validation_catches_old_sample_blind_spot(monkeypatch):
     source = torch.arange(size, dtype=torch.uint8)
     destination = source.clone()
     extent = SimpleNamespace(name="weight", nbytes=size, dtype=source.dtype, shape=source.shape, stride=source.stride())
-    state = SimpleNamespace(layout=((extent, 0),), views={"weight": destination})
-    bindings = {"weight": SimpleNamespace(source=source)}
+    state = SimpleNamespace(sources=(source,), layout=((extent, 0),), views={"weight": destination})
     cpu_sizes = []
     original = torch.Tensor.cpu
 
@@ -136,13 +135,13 @@ def test_full_payload_validation_catches_old_sample_blind_spot(monkeypatch):
         return original(tensor, *args, **kwargs)
 
     monkeypatch.setattr(torch.Tensor, "cpu", cpu)
-    assert benchmark.validate_destination(state, bindings) == size
+    assert benchmark.validate_destination(state, {}) == size
     assert cpu_sizes == [benchmark.VALIDATION_CHUNK_BYTES, 257]
     destination[12345] ^= 1
     for start in (0, size // 2 - 32, size - 64):
         assert torch.equal(source[start : start + 64], destination[start : start + 64])
     with pytest.raises(AssertionError, match="weight"):
-        benchmark.validate_destination(state, bindings)
+        benchmark.validate_destination(state, {})
     assert max(cpu_sizes) <= benchmark.VALIDATION_CHUNK_BYTES
 
 
@@ -157,13 +156,13 @@ def test_full_payload_validation_dense_noncontiguous_and_gap_rejection():
         extent = SimpleNamespace(
             name="weight", nbytes=nbytes, dtype=source.dtype, shape=source.shape, stride=source.stride()
         )
-        state = SimpleNamespace(layout=((extent, 64),), views={"weight": destination})
-        assert benchmark.validate_destination(state, {"weight": SimpleNamespace(source=source)}, 17) == nbytes
+        state = SimpleNamespace(sources=(source,), layout=((extent, 64),), views={"weight": destination})
+        assert benchmark.validate_destination(state, {}, 17) == nbytes
     source = torch.arange(20, dtype=torch.float32)[::2]
     extent = SimpleNamespace(name="gapped", nbytes=76, dtype=source.dtype, shape=source.shape, stride=source.stride())
-    state = SimpleNamespace(layout=((extent, 0),), views={"gapped": source})
+    state = SimpleNamespace(sources=(source,), layout=((extent, 0),), views={"gapped": source})
     with pytest.raises(AssertionError, match="non-dense payload"):
-        benchmark.validate_destination(state, {"gapped": SimpleNamespace(source=source)})
+        benchmark.validate_destination(state, {})
 
 
 def test_write_notifications_separate_owned_and_meta_and_prove_disjointness():

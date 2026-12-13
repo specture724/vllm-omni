@@ -25,7 +25,6 @@ from vllm_omni.diffusion.weight_management.loader.catalog import build_catalog
 from vllm_omni.diffusion.weight_management.offload import transaction
 from vllm_omni.diffusion.weight_management.offload.planner import UnifiedOffloader
 from vllm_omni.diffusion.weight_management.policy import HostPolicy, parse_policy_choice
-from vllm_omni.diffusion.weight_management.startup import FaultPlan
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -253,10 +252,13 @@ def test_module_guard_keeps_declared_format_when_placeholders_are_empty(module_t
     runtime.close()
 
 
-def test_commit_failure_keeps_module_resources_for_explicit_abort(module_tx):
+def test_commit_failure_keeps_module_resources_for_explicit_abort(module_tx, monkeypatch):
     """A failed hook installation cannot transfer or prematurely close host ownership."""
     case = module_tx
-    ctx = replace(case.ctx, faults=FaultPlan.parse("offload_commit_hooks@0:raise"))
+    ctx = case.ctx
+    from unittest.mock import Mock
+
+    monkeypatch.setattr(transaction, "install_guard", Mock(side_effect=RuntimeError("hook failure")))
     tx = transaction.prepare_resident(ctx, case.model, case.plan, case.storage)
     manifest, _ = write_and_seal(case, tx)
     with pytest.raises(CommitError):

@@ -23,14 +23,15 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
 def prepare_transfer(ctx, plan):
     from vllm_omni.diffusion.weight_management.offload.transfer import UnitTransfer
+    from vllm_omni.diffusion.weight_management.startup import ResourceLedger
 
-    service = UnitTransfer(ctx, plan)
+    service = UnitTransfer(ctx, plan, ledger=ResourceLedger())
     try:
         service.prepare_fixed()
         service.prepare_copies(staging=True)
         service.prepare_views()
     except BaseException:
-        service.close()
+        service._ledger.close()
         raise
     return service
 
@@ -81,8 +82,8 @@ def test_capture_load_yield_preserves_values_layout_aliases_and_identity(transfe
         case.transfer.release("text/module")
         assert case.model.text.weight.numel() == case.model.text.strided.numel() == 0
         assert not case.transfer.resident("text/module")
-    case.transfer.close()
-    case.transfer.close()
+    case.transfer._ledger.close()
+    case.transfer._ledger.close()
     assert all(tensor[0].numel() == 0 for tensor in case.refs.values())
     with pytest.raises(LifecycleError):
         case.transfer.load("text/module")
@@ -106,7 +107,7 @@ def test_sync_copies_are_bounded_and_leave_sources_unchanged(transfer_case, monk
     assert copies and max(size for size, _ in copies) <= 16
     assert all(not nonblocking for _, nonblocking in copies)
     assert torch.equal(case.model.text.strided, case.expected["text.strided"])
-    case.transfer.close()
+    case.transfer._ledger.close()
 
 
 def test_pinned_staging_waits_before_reuse_and_publication(transfer_case, monkeypatch):
@@ -114,7 +115,7 @@ def test_pinned_staging_waits_before_reuse_and_publication(transfer_case, monkey
     from vllm_omni.diffusion.weight_management.offload import transfer as module
 
     case = transfer_case
-    case.transfer.close()
+    case.transfer._ledger.close()
     plan = replace(case.plan, pin_cpu_memory=True)
     allocate = torch.empty
     original_copy = torch.Tensor.copy_
@@ -159,7 +160,7 @@ def test_pinned_staging_waits_before_reuse_and_publication(transfer_case, monkey
     assert events.index(("wait", 0)) < first_reuse
     assert sum(kind == "wait" for kind, _ in events) == sum(kind == "record" for kind, _ in events)
     assert torch.equal(case.model.text.weight, case.expected["text.weight"])
-    service.close()
+    service._ledger.close()
 
 
 def test_failed_copy_drops_partial_device_allocation_with_exception_retained(transfer_case, monkeypatch):
@@ -196,7 +197,7 @@ def test_failed_copy_drops_partial_device_allocation_with_exception_retained(tra
     monkeypatch.setattr(torch.Tensor, "copy_", original_copy)
     case.transfer.load("text/module")
     assert torch.equal(case.model.text.weight, case.expected["text.weight"])
-    case.transfer.close()
+    case.transfer._ledger.close()
 
 
 def test_transfer_lifecycle_rejects_unbound_unknown_and_duplicate_bind(transfer_case):
@@ -209,13 +210,13 @@ def test_transfer_lifecycle_rejects_unbound_unknown_and_duplicate_bind(transfer_
         case.transfer.bind(case.refs.__getitem__)
     with pytest.raises(LifecycleError):
         case.transfer.load("absent")
-    case.transfer.close()
+    case.transfer._ledger.close()
 
 
 def test_partial_staging_allocation_is_released_with_exception_retained(transfer_case, monkeypatch):
     """A second-buffer failure cannot strand the first pinned/staging allocation."""
     case = transfer_case
-    case.transfer.close()
+    case.transfer._ledger.close()
     allocate = torch.empty
     acquired: list[weakref.ReferenceType[torch.Tensor]] = []
 
@@ -257,11 +258,11 @@ def test_close_attempts_all_cleanup_after_event_wait_failure(transfer_case):
     for index, stage in enumerate(stages):
         stage.event = Event(index)
     with pytest.raises(LifecycleError) as caught:
-        case.transfer.close()
+        case.transfer._ledger.close()
     assert isinstance(caught.value.__cause__, ValueError)
     assert sorted(calls) == [0, 1] and all(ref() is None for ref in buffers)
     assert all(tensors[0].numel() == 0 for tensors in case.refs.values())
-    case.transfer.close()
+    case.transfer._ledger.close()
 
 
 @pytest.mark.parametrize("registered", [False, True])
@@ -274,7 +275,7 @@ def test_transfer_preserves_transposed_storage_span(transfer_case, registered):
     case.transfer.load("text/module")
     assert torch.equal(case.model.text.transposed, expected)
     assert case.model.text.transposed.stride() == stride == (1, 3)
-    case.transfer.close()
+    case.transfer._ledger.close()
 
 
 @pytest.mark.parametrize("registered", [False, True])
@@ -298,5 +299,5 @@ def test_contiguous_host_views_share_one_copy_span(transfer_case, registered):
         for extent, _ in record.layout:
             assert torch.equal(case.refs[extent.name][0], case.expected[extent.name])
         case.transfer.release(key)
-    case.transfer.close()
+    case.transfer._ledger.close()
     assert not record.spans and not record.sources

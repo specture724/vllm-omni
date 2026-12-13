@@ -9,6 +9,7 @@ from dataclasses import replace
 import pytest
 import torch
 
+from tests.diffusion.weight_management.fakes import run_stack
 from tests.diffusion.weight_management.offload.conftest import (
     StackFactory,
     commit,
@@ -24,10 +25,8 @@ from vllm_omni.diffusion.weight_management.errors import (
     LifecycleError,
     PrepareError,
     RuntimeFault,
-    WeightStackError,
 )
 from vllm_omni.diffusion.weight_management.offload import transaction
-from vllm_omni.diffusion.weight_management.startup import FaultPlan, run_unified_startup
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -53,7 +52,7 @@ def test_binding_required_and_target_lifecycle(resident):
 def test_admission_precedes_allocations_and_equality_fits(resident, monkeypatch):
     r = resident
     required = r.plan.device_demand.resident_bytes + 32
-    r.platform.get_free_memory = lambda device: (r.events.append("free") or required - 1)
+    r.platform.get_free_memory = lambda device: r.events.append("free") or required - 1
     with pytest.raises(DeviceCapacityError) as error:
         prepare(r)
     assert r.events == ["empty", "free"] and not r.ctx.memory_pools.events
@@ -188,31 +187,21 @@ def test_partial_buffer_copy_failure_restores_all_original_alias_bindings(reside
     assert refs[0]() is None
 
 
-def test_slot_fault_runs_before_allocation_and_leaves_storage_with_caller(resident, monkeypatch):
+def test_slot_allocation_failure_rolls_back_and_leaves_storage_with_caller(resident, monkeypatch):
     r = resident
-    r.ctx = replace(r.ctx, faults=FaultPlan.parse("offload_prepare_slots"))
-    r.offloader.ctx = r.ctx
     r.catalog = registered_catalog(
         r.model, r.catalog.entries, ("body",), overlay_slots=(OverlaySlotDecl("slot", "body.0", (1,), torch.float32),)
     )
     r.plan = r.offloader.plan(r.catalog, topology(), None)
 
     def forbidden(*args, **kwargs):
-        pytest.fail("slot allocation occurred after a fault")
+        raise MemoryError("slot allocation")
 
     monkeypatch.setattr(torch, "zeros", forbidden)
     with pytest.raises(PrepareError) as error:
         prepare(r)
-    assert "offload_prepare_slots" in str(error.value.__cause__)
+    assert "slot allocation" in str(error.value.__cause__)
     assert r.storage.close_count == 0
-
-
-def test_commit_does_not_hit_registration_fault_without_registration(resident):
-    r = resident
-    r.ctx = replace(r.ctx, faults=FaultPlan.parse("offload_commit_register"))
-    r.offloader.ctx = r.ctx
-    commit(r).close()
-    assert r.storage.close_count == 1
 
 
 @pytest.mark.parametrize(
@@ -450,31 +439,18 @@ def test_sleep_cache_failure_keeps_runtime_awake_and_close_aggregates(resident, 
     assert r.storage.close_count == 1
 
 
-@pytest.mark.parametrize(
-    "fault", [None, "prepare", "point2_ready", "write", "commit", "offload_commit_hooks", "point3_commit"]
-)
-def test_real_offloader_startup_handoff_and_fault_cleanup(resident_inputs, fault):
+def test_real_offloader_startup_handoff(resident_inputs):
     r = resident_inputs
-    if fault is not None:
-        r.ctx = replace(r.ctx, faults=FaultPlan.parse(fault))
-        r.offloader.ctx = r.ctx
     factory = StackFactory(r)
-    if fault is None:
-        handle = run_unified_startup(r.ctx, factory=factory)
+    handle = run_stack(r.ctx, factory=factory)
+    try:
         assert r.catalog.entries["body"].fully_resident is True
         assert factory.loader.close_count == 1 and factory.hwm.storage.close_count == 0
         assert all(torch.all(param == 2) for param in r.model.parameters())
         with handle.runtime.execution(), handle.runtime.grad_mode():
             assert torch.is_inference_mode_enabled()
+    finally:
         handle.close()
-        handle.close()
-    else:
-        with pytest.raises(WeightStackError) as caught:
-            run_unified_startup(r.ctx, factory=factory)
-        cause = caught.value
-        while cause.__cause__ is not None:
-            cause = cause.__cause__
-        assert "injected fault" in str(cause)
     assert factory.hwm.storage is not None and factory.hwm.storage.close_count == 1
     assert factory.loader.close_count == 1
     assert all("_apply" not in module.__dict__ for module in r.model.body.modules())

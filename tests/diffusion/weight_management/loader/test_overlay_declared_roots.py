@@ -15,6 +15,7 @@ from vllm.lora.request import LoRARequest
 from vllm.model_executor.layers.linear import ReplicatedLinear
 
 from tests.diffusion.weight_management.fakes import make_startup_context
+from tests.diffusion.weight_management.loader.test_overlay import tp_one as tp_one
 from tests.diffusion.weight_management.loader.test_writer import Storage, Transaction
 from vllm_omni.diffusion.model_loader.construct import WeightSource, declare_weights
 from vllm_omni.diffusion.weight_management.components import ComponentDecl, declare_components
@@ -25,16 +26,6 @@ from vllm_omni.diffusion.weight_management.startup import clear_process_weight_s
 from vllm_omni.lora.manager import LoRAManager
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
-
-
-@pytest.fixture(autouse=True)
-def tp_one(monkeypatch):
-    from vllm.model_executor import parameter
-    from vllm.model_executor.layers import linear
-
-    for module in (parameter, linear):
-        monkeypatch.setattr(module, "get_tensor_model_parallel_rank", lambda: 0)
-        monkeypatch.setattr(module, "get_tensor_model_parallel_world_size", lambda: 1)
 
 
 @pytest.mark.parametrize(

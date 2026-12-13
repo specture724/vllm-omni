@@ -62,7 +62,9 @@ def test_unified_runner_and_execution_use_folded_fields(monkeypatch):
     monkeypatch.setenv("OMNI_DIFFUSION_PROMPT_EMBED_CACHE", "false")
     monkeypatch.setenv("OMNI_DIFFUSION_PROMPT_EMBED_CACHE_SIZE", "99")
     runner = _make_runner(config)
-    runner._weight_stack_factory = FakeStackFactory()
+    from tests.diffusion.weight_management.fakes import install_stack
+
+    install_stack(monkeypatch, FakeStackFactory())
     monkeypatch.setattr(module.current_omni_platform, "init_diffusion_model_runner_runtime", lambda **kw: None)
     monkeypatch.setattr(module.current_omni_platform, "supports_torch_inductor", lambda: False)
     seen = []

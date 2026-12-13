@@ -167,10 +167,9 @@ def validate_destination(
     assert chunk_bytes > 0
     checked = 0
     names = set()
-    for extent, _ in state.layout:
+    for (extent, _), source in zip(state.layout, state.sources, strict=True):
         assert extent.name not in names, extent.name
         names.add(extent.name)
-        source = bindings[extent.name].source
         destination = state.views[extent.name] if extent.name in state.views else bindings[extent.name].targets[0]
         assert source is not None and source.device.type == "cpu"
         for tensor in (source, destination):
@@ -847,11 +846,15 @@ def worker(rank: int, args: argparse.Namespace, conn: Connection) -> None:
             unit_probe()
         assert conn.recv() == "verify"
         assert sealed_manifest is not None
+        for state in transfer._units.values():
+            if state.unit.transport is Transport.RANK_LOCAL:
+                for (extent, _), source in zip(state.layout, state.sources, strict=True):
+                    canonical_hashes[extent.name] = tensor_digest(source)
         for entry in sealed_manifest.entries:
             if entry.name in canonical_hashes:
                 continue
-            binding = transfer._bindings.get(entry.name)
-            tensor = sealed_manifest.live(entry.name)[0] if binding is None else binding.source
+            assert entry.name not in transfer._bindings, ("missing host payload proof", entry.name)
+            tensor = sealed_manifest.live(entry.name)[0]
             assert tensor is not None, ("missing canonical payload proof", entry.name)
             canonical_hashes[entry.name] = tensor_digest(tensor)
         assert set(canonical_hashes) == {entry.name for entry in sealed_manifest.entries}

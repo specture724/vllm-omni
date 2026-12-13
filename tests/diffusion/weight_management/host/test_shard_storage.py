@@ -450,7 +450,7 @@ def test_full_trim_rejects_growth_beyond_admitted_transient_before_second_reserv
     try:
         with pytest.raises(FinalizeError, match="transient"):
             storage.seal(final_manifest(final_entries, tensors))
-        assert storage._closed
+        assert storage._phase == "closed"
         reserve.assert_not_called()
     finally:
         storage.close()
@@ -481,7 +481,7 @@ def test_relayout_rejects_growth_and_invalid_metadata_before_second_reservation(
             tensors[e.name] = torch.zeros(e.shape, dtype=e.dtype)
     with pytest.raises(FinalizeError):
         storage.seal(final_manifest(replacements, tensors))
-    assert storage._closed
+    assert storage._phase == "closed"
 
 
 def test_shard_storage_and_mapping_reject_fork_without_touching_parent_pages():
@@ -580,7 +580,7 @@ def test_checked_discard_rejects_invalid_pages_and_propagates_syscall_failure(mo
     storage.note_written("a.weight")
     with pytest.raises(WriteError, match="reclamation"):
         storage.note_written("b.weight")
-    assert storage._closed
+    assert storage._phase == "closed"
 
 
 def test_mapping_discard_checks_kernel_errno(monkeypatch):
@@ -789,4 +789,4 @@ def test_composite_validates_complete_host_union_before_seal(failure):
         tensors["a.shard"] = tensors["a.shard"].clone()
     with pytest.raises(FinalizeError):
         storage.seal(manifest)
-    assert storage._closed
+    assert storage._phase == "closed"

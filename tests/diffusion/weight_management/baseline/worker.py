@@ -185,7 +185,6 @@ def main(request_path: str) -> None:
                     memory_pools=OrdinaryPools(),
                     policy=None,
                     compile_enabled=False,
-                    faults=None,
                 )
                 handle = run_unified_startup(context)
                 model = handle.model

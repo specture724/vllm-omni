@@ -27,7 +27,6 @@ from vllm_omni.diffusion.weight_management.interfaces import (
     Topology,
 )
 from vllm_omni.diffusion.weight_management.loader.manifest import WriteGroup
-from vllm_omni.diffusion.weight_management.startup import EntryPointFactory, run_unified_startup
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -51,7 +50,7 @@ def test_startup_forwards_declared_write_groups_to_host_planning(monkeypatch):
 
     monkeypatch.setattr(FakeLoader, "preflight", declared)
     monkeypatch.setattr(FakeHostWeightManager, "share_plan", observe)
-    handle = run_unified_startup(make_startup_context(), factory=FakeStackFactory())
+    handle = run_stack(make_startup_context(), factory=FakeStackFactory())
     try:
         assert observed == [groups]
     finally:
@@ -102,9 +101,10 @@ def test_unified_startup_happy_path_states_pools_and_close(monkeypatch):
 
 
 def test_default_entry_point_factory_reports_missing_modules_and_legacy_fix(monkeypatch):
-    monkeypatch.setattr(
-        EntryPointFactory, "LOADER", "vllm_omni.diffusion.weight_management.loader:create_loader_missing"
-    )
+    from vllm_omni.diffusion.weight_management import loader
+    from vllm_omni.diffusion.weight_management.startup import run_unified_startup
+
+    monkeypatch.delattr(loader, "create_loader")
     ctx = make_startup_context(stage_id=2)
     with pytest.raises(StackUnavailableError) as exc_info:
         run_unified_startup(ctx)

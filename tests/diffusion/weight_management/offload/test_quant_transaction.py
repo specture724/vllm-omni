@@ -24,7 +24,6 @@ from vllm_omni.diffusion.weight_management.interfaces import Elections, RankFing
 from vllm_omni.diffusion.weight_management.offload import transaction
 from vllm_omni.diffusion.weight_management.offload.planner import UnifiedOffloader
 from vllm_omni.diffusion.weight_management.policy import HostPolicy, parse_policy_choice
-from vllm_omni.diffusion.weight_management.startup import FaultPlan
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 pytest_plugins = ("tests.diffusion.weight_management.loader.test_quant",)
@@ -71,7 +70,9 @@ def test_late_quant_output_cleanup(quant_loader, monkeypatch, tmp_path, shared, 
     ctx = quant_loader.ctx
     ctx.od_config.model_class_name = "MiniMaxH3Pipeline"
     if phase == "hook_failure":
-        ctx = replace(ctx, faults=FaultPlan.parse("offload_commit_hooks@0:raise"))
+        from unittest.mock import Mock
+
+        monkeypatch.setattr(transaction, "install_guard", Mock(side_effect=RuntimeError("hook failure")))
     offloader = UnifiedOffloader(ctx)
     model, catalog = quant_loader.build_structure()
     original = model.part.weight

@@ -80,7 +80,9 @@ def test_allgather_layout_signature_request_and_atomic_binding(monkeypatch):
     component = actual.components["dit"]
     assert (component.group_size, component.group_index, component.cold_start) == (3, 1, "thin")
     assert actual.rank == 1
-    assert actual.sharded_tensor_names() == frozenset({"dit.blocks.0.weight", "dit.blocks.1.weight"})
+    assert {n for unit in actual.host_request().units if unit.backend == "sharded" for n in unit.tensors} == frozenset(
+        {"dit.blocks.0.weight", "dit.blocks.1.weight"}
+    )
     expected = expected_manifest(catalog)
     from vllm_omni.diffusion.weight_management.host.manager import HostWeightManagerImpl
 
@@ -456,7 +458,7 @@ def test_layer_final_outputs_fixed_overlays_data_and_dynamic_slots():
     assert {quant.name, overlay.name, tensor.name} == set(first.tensors)
     assert actual.placement(data.name).residency == "device"
     assert actual.device_demand.overlay_bytes == 16
-    assert "slot" not in actual.sharded_tensor_names() and "slot" not in first.tensors
+    assert "slot" not in first.tensors
 
 
 def test_named_group_cannot_split_wrapper():

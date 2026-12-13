@@ -173,7 +173,7 @@ def test_third_inflight_shard_write_fails_before_touch_or_source_read(tmp_path, 
         assert loader._writer is None and preflight.reader_state._closed and not preflight.reader_state.streams
         if storage is not None:
             storage.close()
-            assert storage._closed and not storage._maps and not storage._views
+            assert storage._phase == "closed" and not storage._maps and not storage._views
 
 
 @pytest.mark.parametrize("rank", [0, 1, 2])

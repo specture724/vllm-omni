@@ -102,7 +102,7 @@ def nccl_worker(rank, rendezvous, pin, world_size=2):
             )
             case.runtime.close()
             case.runtime.close()
-            assert case.storage._closed
+            assert case.storage._phase == "closed"
     finally:
         if case is not None:
             case.runtime.close()

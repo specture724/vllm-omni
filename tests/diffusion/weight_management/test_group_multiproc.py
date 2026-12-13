@@ -58,6 +58,7 @@ def init_gloo(rank, world_size, ports):
     torch.set_num_threads(1)
     if world_size == 1:
         return
+    # Publish the port only once the store is listening.
     port = 0 if rank == 0 else ports.get(timeout=30)
     store = dist.TCPStore("127.0.0.1", port, world_size, rank == 0, wait_for_workers=False)
     if rank == 0:

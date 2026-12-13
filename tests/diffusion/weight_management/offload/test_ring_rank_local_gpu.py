@@ -71,7 +71,7 @@ def test_real_ring_queued_forwards_sleep_and_steady_memory(pin):
         storage.seal(manifest)
         runtime = transaction.commit(manifest)
         transfer = runtime._transfer
-        assert not transfer.registered_units
+        assert not transfer._registered_units
         assert all(stage.buffer.is_pinned() == pin for stage in transfer._staging)
         resources = transfer.ring(Transport.RANK_LOCAL)
         assert resources.copy_stream != current_omni_platform.current_stream()

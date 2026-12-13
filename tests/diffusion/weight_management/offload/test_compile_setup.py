@@ -216,8 +216,8 @@ def test_pipeline_root_repeated_blocks_use_unprefixed_catalog_names(unified):
 
 @pytest.mark.parametrize("enabled", [False, True])
 def test_real_startup_compiles_after_commit_only_when_enabled(unified, resident_inputs, enabled):
+    from tests.diffusion.weight_management.fakes import run_stack
     from tests.diffusion.weight_management.offload.conftest import StackFactory
-    from vllm_omni.diffusion.weight_management.startup import run_unified_startup
 
     r = resident_inputs
     r.ctx = replace(r.ctx, compile_enabled=enabled)
@@ -231,7 +231,7 @@ def test_real_startup_compiles_after_commit_only_when_enabled(unified, resident_
         calls.append(r.model.body(torch.ones(1, 3)).shape)
 
     r.model.setup_compile = setup
-    handle = run_unified_startup(r.ctx, factory=StackFactory(r))
+    handle = run_stack(r.ctx, factory=StackFactory(r))
     try:
         assert calls == ([torch.Size((1, 2))] if enabled else [])
     finally:

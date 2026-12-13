@@ -609,12 +609,12 @@
         {
           "path": "tests/diffusion/models/minimax_h3/test_minimax_h3_unified.py",
           "selection": "native_metadata_checkpoint",
-          "sha256": "8a8802ec81bece655a12c7e8b5110b41b8c50f2b7c00a4a030167e44731266ec"
+          "sha256": "1fa94e9bc6862467333467074f89f83974e9141d49cbd730c209fb812b8f2c70"
         },
         {
           "path": "vllm_omni/diffusion/models/minimax_h3/unified_build.py",
           "selection": "native component declarations and profile guards",
-          "sha256": "bc382e28dea3cb45970717e0daea78964f8c2f87bc23d70fff72a816ee445e6c"
+          "sha256": "0bd091df2d83818754453f99f900b3e7a9ae18f1645f7ac444fd8caa8b7a4142"
         },
         {
           "path": "tests/diffusion/weight_management/policy/test_constructed_translation.py",
@@ -678,12 +678,12 @@
         {
           "path": "tests/diffusion/models/minimax_h3/test_minimax_h3_unified.py",
           "selection": "native_metadata_checkpoint",
-          "sha256": "8a8802ec81bece655a12c7e8b5110b41b8c50f2b7c00a4a030167e44731266ec"
+          "sha256": "1fa94e9bc6862467333467074f89f83974e9141d49cbd730c209fb812b8f2c70"
         },
         {
           "path": "vllm_omni/diffusion/models/minimax_h3/unified_build.py",
           "selection": "native component declarations and profile guards",
-          "sha256": "bc382e28dea3cb45970717e0daea78964f8c2f87bc23d70fff72a816ee445e6c"
+          "sha256": "0bd091df2d83818754453f99f900b3e7a9ae18f1645f7ac444fd8caa8b7a4142"
         },
         {
           "path": "tests/diffusion/weight_management/policy/test_constructed_translation.py",

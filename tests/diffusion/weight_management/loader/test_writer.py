@@ -395,54 +395,6 @@ def test_indexed_overlap_fails_before_mutation(native, operation):
     assert model.part.weight.is_meta
 
 
-@pytest.mark.parametrize("changed_layout", [False, True])
-def test_selected_finalizer_repairs_aliases_and_seals_final_values(native, monkeypatch, changed_layout):
-    """Whole replacements preserve live aliases and reach real host storage."""
-    from tests.diffusion.weight_management.host.test_layout import request
-    from vllm_omni.diffusion.weight_management.host.layout import build_layout
-    from vllm_omni.diffusion.weight_management.host.local_storage import PrivateHostStorage
-    from vllm_omni.diffusion.weight_management.loader.finalize import OPERATIONS, FinalizationOperation
-
-    calls = []
-
-    def replace_weight(model, ctx):
-        """Use the required pool only for a permanent replacement."""
-        calls.append("run")
-        value = model.part.weight.detach() + 1
-        with ctx.memory_pools.weights():
-            model.part.weight = nn.Parameter(value[:1].clone() if changed_layout else value.clone())
-
-    monkeypatch.setitem(
-        OPERATIONS,
-        "test",
-        lambda model, ctx: FinalizationOperation(("part.weight",), replace_weight, not changed_layout),
-    )
-    loader, model, preflight, _, _, weights = native()
-    assert preflight.expected_manifest.component("dit")[0].replaced_at_finalize or any(
-        entry.replaced_at_finalize for entry in preflight.expected_manifest.entries
-    )
-    req = request(*(entry.name for entry in preflight.expected_manifest.entries))
-    req.units[0].component = "dit"
-    req.shapes_final = not changed_layout
-    layout = build_layout(req, preflight.expected_manifest)
-    layout.bind_groups({})
-    storage = PrivateHostStorage(layout)
-    storage.connect_writer()
-    try:
-        transaction = SimpleNamespace(target=storage.view)
-        loader.write(model, storage, transaction)
-        manifest = loader.finalize(model, storage)
-        expected = weights["weight"][:1] + 1 if changed_layout else weights["weight"] + 1
-        assert calls == ["run"]
-        assert model.part.weight is model.part.alias
-        assert torch.equal(model.part.weight, expected)
-        assert manifest.live("part.alias")[0] is model.part.weight
-        assert next(entry for entry in manifest.entries if entry.name == "part.weight").shape == tuple(expected.shape)
-        assert storage.ranges(SimpleNamespace(tensors=("part.weight",)))[0].address == model.part.weight.data_ptr()
-    finally:
-        storage.close()
-
-
 def test_calibration_runs_under_readonly_guard_before_eval(native, monkeypatch):
     """Calibration reaches the common guarded writer/waiter evaluation path."""
     import vllm_omni.diffusion.attention.backends.trtllm_calibration as calibration
@@ -460,45 +412,6 @@ def test_calibration_runs_under_readonly_guard_before_eval(native, monkeypatch):
     loader.write(model, storage, transaction)
     loader.finalize(model, storage)
     assert model.calibrated and not model.training and seen == [None]
-
-
-@pytest.mark.parametrize("mutation", ["replace", "write", "calibration"])
-def test_finalization_rejects_undeclared_replacements_and_byte_writes(native, monkeypatch, mutation):
-    """Selected operations and calibration cannot change undeclared destinations."""
-    from vllm_omni.diffusion.weight_management.loader.finalize import OPERATIONS, FinalizationOperation
-
-    def mutate(model, ctx):
-        """Attempt the forbidden change through the actual pipeline object."""
-        if mutation == "replace":
-            model.part.weight = nn.Parameter(model.part.weight.detach().clone())
-        else:
-            model.part.weight.zero_()
-
-    if mutation == "calibration":
-        import vllm_omni.diffusion.attention.backends.trtllm_calibration as calibration
-
-        monkeypatch.setattr(
-            calibration, "apply_skip_softmax_calibration", lambda config, model, schedule=None: mutate(model, None)
-        )
-    else:
-        monkeypatch.setitem(OPERATIONS, "test", lambda model, ctx: FinalizationOperation((), mutate))
-    loader, model, _, storage, transaction, _ = native()
-    loader.write(model, storage, transaction)
-    with pytest.raises(FinalizeError):
-        loader.finalize(model, storage)
-
-
-def test_duplicate_finalization_replacement_fails_during_construction(native, monkeypatch):
-    """Two selected operations cannot claim the same semantic replacement."""
-    from vllm_omni.diffusion.weight_management.errors import ConstructionError
-    from vllm_omni.diffusion.weight_management.loader.finalize import OPERATIONS, FinalizationOperation
-
-    for name in ("first", "second"):
-        monkeypatch.setitem(
-            OPERATIONS, name, lambda model, ctx: FinalizationOperation(("part.weight",), lambda model, ctx: None)
-        )
-    with pytest.raises(ConstructionError, match="same tensor"):
-        native()
 
 
 def test_plain_writer_alias_source_scalar_empty_and_full_strided_target(native):

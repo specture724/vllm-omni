@@ -34,7 +34,7 @@ def test_none_is_pure_empty_plan_with_immutable_alias_placements(resident, monke
     assert plan.placement(tensor.name) is plan.placement("another.weight")
     assert plan.placement(tensor.name).residency == "device"
     assert not plan.units and not plan.rings and not plan.triggers and not plan.yielders
-    assert not plan.collective_signature() and not plan.unmatched_policy_keys() and not plan.sharded_tensor_names()
+    assert not plan.collective_signature() and not plan.unmatched_policy_keys()
     assert plan.describe() == plan.registration_order == ()
     assert plan.pin_cpu_memory and plan.registration_limit_bytes == 0
     assert plan.cold_start("body") is None

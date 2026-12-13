@@ -71,7 +71,6 @@ def startup_context(root, dtype):
         memory_pools=CpuMemoryPools(),
         policy=None,
         compile_enabled=False,
-        faults=None,
     )
 
 
@@ -193,7 +192,7 @@ def test_real_h3_decoder_full_startup_matches_legacy(native_checkpoint, observed
         assert set(catalog.entries) == {"video_vae_decoder", "audio_vae"}
         assert all(entry.fully_resident for entry in catalog.entries.values())
         assert observed_startup.manager._layout.local_files == ()
-        assert observed_startup.storage._sealed and not observed_startup.storage._maps
+        assert observed_startup.storage._phase == "sealed" and not observed_startup.storage._maps
         assert model.vae is model.video_vae
         assert model.video_vae.remote.model is model.video_vae.model
         assert model.audio_vae.remote.model is model.audio_vae.model

@@ -117,9 +117,12 @@ def test_runner_passes_concrete_policy_to_startup(monkeypatch, pin, tmp_path):
     )
     runner = _make_runner(cfg)
     factory = FakeStackFactory()
-    runner._weight_stack_factory = factory
+    from tests.diffusion.weight_management.fakes import install_stack
+
+    install_stack(monkeypatch, factory)
     try:
         runner.load_model(memory_pools=FakeMemoryPools())
+        assert factory.offloader is not None
         policy = factory.offloader.ctx.policy
         assert policy is not None
         assert {selector.key for selector in policy.selectors} == {"dit", "image_encoder", "text_encoder"}

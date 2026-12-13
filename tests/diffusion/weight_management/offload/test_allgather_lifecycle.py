@@ -126,7 +126,7 @@ def test_escaping_postcollective_error_is_original_and_terminal(allgather_case, 
             raise original
     assert caught.value is original
     assert case.transfer.unsafe_assembly == pending
-    assert startup.has_device_quarantine() == pending
+    assert bool(startup._device_quarantine) == pending
     with pytest.raises(RuntimeFault, match="forward escaped"):
         with case.runtime.execution():
             pass
@@ -135,7 +135,7 @@ def test_escaping_postcollective_error_is_original_and_terminal(allgather_case, 
         assert ("synchronize",) not in assembly.actions
     case.runtime.close()
     case.runtime.close()
-    assert case.storage._closed and cleanup == ["unregister"]
+    assert case.storage._phase == "closed" and cleanup == ["unregister"]
     assert all(stage.buffer is None for stage in stages)
     assert all(parameter.numel() == 0 for parameter in case.model.parameters())
     if pending:
@@ -253,7 +253,7 @@ def test_unsafe_close_aggregates_cleanup_failure_and_still_closes_host(allgather
     case.transfer.quarantine("assembly uncertain")
     with pytest.raises(LifecycleError) as caught:
         case.runtime.close()
-    assert caught.value.__cause__ is original and case.storage._closed
+    assert caught.value.__cause__ is original and case.storage._phase == "closed"
     assert all(parameter.numel() == 0 for parameter in case.model.parameters())
     case.runtime.close()
 
@@ -292,7 +292,7 @@ def test_real_commit_quarantines_resident_overlay_moved_and_live_use_storage(all
             if isinstance(owner, torch.UntypedStorage)
         }
         assert expected <= held
-        assert case.storage._closed
+        assert case.storage._phase == "closed"
         assert all(parameter.numel() == 0 for parameter in case.model.dit.parameters())
     finally:
         case.runtime.close()

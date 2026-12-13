@@ -625,7 +625,7 @@ def test_wrapped_quantized_outputs_keep_canonical_source_and_aliases(unified, tm
 
 
 def test_prepare_abort_detaches_forwarded_base_parameter():
-    from vllm_omni.diffusion.weight_management.offload.transaction import _HostSlotCleanup
+    from vllm_omni.diffusion.weight_management.offload.transaction import _detach
 
     pipeline = nn.Module()
     pipeline.transformer = nn.Module()
@@ -636,8 +636,7 @@ def test_prepare_abort_detaches_forwarded_base_parameter():
     layer = pipeline.transformer.first
     layer.base_layer.to_empty(device="cpu")
     parameter = layer.base_layer.weight
-    cleanup = _HostSlotCleanup(layer, "weight", torch.device("cpu"), owned=True)
-    cleanup.close()
+    _detach(layer, "weight", torch.device("cpu"))
     assert layer.base_layer.weight is parameter
     assert parameter.numel() == 0
     assert plan.wrapped_layers == ("transformer.first",)

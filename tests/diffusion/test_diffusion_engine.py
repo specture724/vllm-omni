@@ -898,8 +898,8 @@ class TestRequestBatchAdmission:
     def test_config_keeps_finite_flow_shift(self, shift: float | None) -> None:
         assert OmniDiffusionConfig(flow_shift=shift).flow_shift == shift
 
-    def test_config_normalizes_request_batch_max_wait_ms_to_float(self) -> None:
-        config = OmniDiffusionConfig(model="test", request_batch_max_wait_ms=5)
+    def test_config_normalizes_request_batch_max_wait_ms_to_float(self, tmp_path) -> None:
+        config = OmniDiffusionConfig(model=str(tmp_path), request_batch_max_wait_ms=5)
 
         assert config.request_batch_max_wait_ms == 5.0
         assert isinstance(config.request_batch_max_wait_ms, float)

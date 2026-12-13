@@ -31,7 +31,6 @@ from vllm_omni.diffusion.weight_management.interfaces import (
     Topology,
 )
 from vllm_omni.diffusion.weight_management.loader import ExpectedManifest, FinalEntry, FinalManifest, WriteGroup
-from vllm_omni.diffusion.weight_management.startup import FaultPlan
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -42,10 +41,8 @@ class SpecialParameter(nn.Parameter):
     pass
 
 
-def manager_inputs(rank, count, deployment, *, sysapi=None, faults=None, write_groups=()):
-    manager = HostWeightManagerImpl(
-        replace(make_startup_context(), rank=rank, world_size=count, faults=faults), sysapi=sysapi
-    )
+def manager_inputs(rank, count, deployment, *, sysapi=None, write_groups=()):
+    manager = HostWeightManagerImpl(replace(make_startup_context(), rank=rank, world_size=count), sysapi=sysapi)
     expected = ExpectedManifest(1, ENTRIES, write_groups)
     layout = manager.layout(SimpleNamespace(host_request=lambda: request(*(entry.name for entry in ENTRIES))), expected)
     layout.bind_groups({})
@@ -376,9 +373,9 @@ class RecordingApi(SysApi):
         return super().seal_file(fd)
 
 
-def admitted_singleton(*, sysapi=None, faults=None):
+def admitted_singleton(*, sysapi=None):
     deployment = secrets.token_hex(16)
-    manager, expected, layout, record = manager_inputs(0, 1, deployment, sysapi=sysapi, faults=faults)
+    manager, expected, layout, record = manager_inputs(0, 1, deployment, sysapi=sysapi)
     topology = Topology(deployment, True, 0, 1, (record,), ())
     sharing = manager.share_plan(topology, fingerprints(layout, 1))
     election = manager.elect(sharing)
@@ -387,12 +384,10 @@ def admitted_singleton(*, sysapi=None, faults=None):
     return manager, expected, layout, sharing, election, elections
 
 
-@pytest.mark.parametrize("failure", ["partial", "faultpoint"])
-def test_memfd_allocation_failure_releases_mappings_and_retains_election_owner(monkeypatch, failure):
+def test_memfd_allocation_failure_releases_mappings_and_retains_election_owner(monkeypatch):
     monkeypatch.setattr(__name__ + ".ENTRIES", (ENTRIES[0], replace(ENTRIES[1], dtype=torch.float16, nbytes=12)))
-    api = RecordingApi(fail_second=failure == "partial")
-    faults = FaultPlan.parse("hwm_allocate_memfd") if failure == "faultpoint" else None
-    manager, _, layout, sharing, election, elections = admitted_singleton(sysapi=api, faults=faults)
+    api = RecordingApi(fail_second=True)
+    manager, _, layout, sharing, election, elections = admitted_singleton(sysapi=api)
     try:
         with pytest.raises(AllocationError):
             manager.allocate(layout, sharing, elections)
@@ -404,11 +399,10 @@ def test_memfd_allocation_failure_releases_mappings_and_retains_election_owner(m
         election.close()
 
 
-@pytest.mark.parametrize("failure", ["retained_view", "faultpoint", "header", "readonly_mode"])
+@pytest.mark.parametrize("failure", ["retained_view", "header", "readonly_mode"])
 def test_seal_failure_poisoning_rejects_retained_writable_views_and_reopen_faults(failure):
     api = RecordingApi(failure=failure)
-    faults = FaultPlan.parse("hwm_seal_reopen") if failure == "faultpoint" else None
-    manager, expected, layout, sharing, election, elections = admitted_singleton(sysapi=api, faults=faults)
+    manager, expected, layout, sharing, election, elections = admitted_singleton(sysapi=api)
     storage = manager.allocate(layout, sharing, elections)
     election.close()
     try:

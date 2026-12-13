@@ -16,15 +16,15 @@ from vllm.config import VllmConfig
 
 from tests.diffusion.models.minimax_h3 import test_minimax_h3_unified as native_fixtures
 from tests.diffusion.weight_management.fakes import make_startup_context
-from tests.diffusion.weight_management.policy import test_constructed_translation as translation_fixtures
-from vllm_omni.diffusion.data import OmniDiffusionConfig
-from vllm_omni.diffusion.models.minimax_h3.unified_build import validate_native_profile
-from vllm_omni.diffusion.weight_management.errors import ConstructionError
-from vllm_omni.diffusion.weight_management.loader.matrix import (
+from tests.diffusion.weight_management.loader.matrix import (
     ConstructionResult,
     construction_matrix,
     write_structure_matrix,
 )
+from tests.diffusion.weight_management.policy import test_constructed_translation as translation_fixtures
+from vllm_omni.diffusion.data import OmniDiffusionConfig
+from vllm_omni.diffusion.models.minimax_h3.unified_build import validate_native_profile
+from vllm_omni.diffusion.weight_management.errors import ConstructionError
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 unified = native_fixtures.unified
@@ -190,12 +190,6 @@ def _record(results, manifest, names):
     assert {name: expected[name] for name in names} == json.loads(
         json.dumps({name: asdict(results[name]) for name in names})
     )
-    print(
-        json.dumps(
-            {name: [results[name].status, results[name].failure, results[name].locations] for name in sorted(names)},
-            indent=2,
-        )
-    )
 
 
 def test_regenerate_non_native_matrix_from_available_metadata(request, tmp_path):
@@ -204,7 +198,6 @@ def test_regenerate_non_native_matrix_from_available_metadata(request, tmp_path)
     resource_root = os.environ.get("OFFLOADER_MATRIX_RESOURCE_ROOT")
     if not resource_root:
         pytest.skip("set OFFLOADER_MATRIX_RESOURCE_ROOT to rerun metadata bundles; no runtime support inference")
-    assert resource_root is not None
     if os.environ.get("OFFLOADER_MATRIX_CHILD") != "1":
         command = [sys.executable, "-m", "pytest", "-o", "addopts=", "-p", "no:cacheprovider", "-q", "-s"]
         if os.environ.get("PYTEST_DISABLE_PLUGIN_AUTOLOAD") == "1":
@@ -225,7 +218,7 @@ def test_regenerate_non_native_matrix_from_available_metadata(request, tmp_path)
     request.getfixturevalue("single_rank_tp")
     manifest = json.loads((HERE / "structure_resources.json").read_text())
     resources = _resources(manifest, resource_root, tmp_path)
-    results = construction_matrix(resources, expected_weight_bearing=set(resources))
+    results = construction_matrix(resources)
     names = DiffusionModelRegistry.get_supported_archs() - {"MiniMaxH3Pipeline", "MiniMaxH3DecoderPipeline"}
     _record(results, manifest, names)
     assert all(not getattr(context.memory_pools, "events") for context in resources.values())
@@ -234,7 +227,7 @@ def test_regenerate_non_native_matrix_from_available_metadata(request, tmp_path)
 def test_native_metadata_only_loader_and_profile_results(native_pipeline_options, tmp_path):
     manifest = json.loads((HERE / "structure_resources.json").read_text())
     resources = _resources(manifest, "", tmp_path, native_pipeline_options)
-    results = construction_matrix(resources, expected_weight_bearing=set(resources))
+    results = construction_matrix(resources)
     _record(results, manifest, set(resources))
     assert all(results[name].status == "success" for name in resources), {
         name: asdict(results[name]) for name in resources

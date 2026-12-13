@@ -14,7 +14,6 @@ from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineL
 from vllm_omni.diffusion.weight_management.components import ComponentDecl, declare_components
 from vllm_omni.diffusion.weight_management.errors import PreflightError
 from vllm_omni.diffusion.weight_management.loader.catalog import build_catalog
-from vllm_omni.diffusion.weight_management.loader.checkpoint_formats import register_checkpoint_format
 from vllm_omni.diffusion.weight_management.loader.context import StructureContext
 from vllm_omni.diffusion.weight_management.loader.manifest import expected_manifest
 from vllm_omni.diffusion.weight_management.loader.reader import NativeReader
@@ -29,7 +28,10 @@ def test_format_rename_transpose_then_fusion_then_tp(tmp_path, monkeypatch):
             for name, value in values:
                 yield name.replace("raw", "adapted"), value.t()
 
-    register_checkpoint_format(Transpose, lambda adapter, values: adapter.adapt(values))
+    monkeypatch.setattr(
+        "vllm_omni.diffusion.weight_management.loader.checkpoint_formats.adapt_checkpoint",
+        lambda adapter, values: dict(adapter.adapt(values)),
+    )
     monkeypatch.setattr(DiffusersPipelineLoader, "_get_checkpoint_adapter", lambda *args: Transpose())
     original = torch.arange(12.0).reshape(3, 4)
     save_file({"raw": original}, tmp_path / "weights.safetensors")
@@ -157,7 +159,10 @@ def test_pipeline_checkpoint_adapter_does_not_transform_other_source_components(
             for name, value in values:
                 yield name.replace(".raw", ".weight"), value.t()
 
-    register_checkpoint_format(Transpose, lambda adapter, values: adapter.adapt(values))
+    monkeypatch.setattr(
+        "vllm_omni.diffusion.weight_management.loader.checkpoint_formats.adapt_checkpoint",
+        lambda adapter, values: dict(adapter.adapt(values)),
+    )
     monkeypatch.setattr(
         DiffusersPipelineLoader,
         "_get_checkpoint_adapter",

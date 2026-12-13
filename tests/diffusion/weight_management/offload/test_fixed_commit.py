@@ -229,7 +229,7 @@ def test_allgather_registration_covers_owned_segments_without_full_meta_sources(
     manifest = seal_shards(case, tx)
     assert any(tensor.is_meta for references in manifest.bindings.values() for tensor in references)
     runtime = tx.commit(manifest)
-    assert runtime._transfer.registered_units == frozenset(case.plan.units)
+    assert runtime._transfer._registered_units == frozenset(case.plan.units)
     assert not runtime._transfer._staging
     registered = len([call for call in calls if call[0] == "register"])
     assert registered > 0

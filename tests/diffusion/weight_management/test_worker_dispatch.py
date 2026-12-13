@@ -53,6 +53,7 @@ def test_runner_unified_load_installs_services_and_rejects_reload_without_close(
     runner = _make_runner(od_config)
     factory = FakeStackFactory()
     pools = FakeMemoryPools()
+
     install_stack(monkeypatch, factory)
 
     runner.load_model(memory_pools=pools)

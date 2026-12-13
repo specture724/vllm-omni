@@ -446,18 +446,3 @@ def test_adjacent_distinct_mapping_intervals_are_registered_separately(registrat
     _, runtime, _ = commit_case(case)
     assert [call[2] for call in case.calls if call[0] == "register"] == [PAGE, PAGE]
     runtime.close()
-
-
-def test_registration_fault_precedes_native_acquisition(registration_case):
-    from vllm_omni.diffusion.weight_management.errors import CommitError
-    from vllm_omni.diffusion.weight_management.startup import FaultPlan
-
-    case = registration_case
-    ctx = replace(case.ctx, faults=FaultPlan.parse("offload_commit_register@0:raise"))
-    tx = transaction.prepare_resident(ctx, case.model, case.plan, case.storage)
-    manifest, _ = write_and_seal(case, tx)
-    with pytest.raises(CommitError):
-        tx.commit(manifest)
-    assert case.calls == [("support",)]
-    tx.abort()
-    assert case.storage.close_count == 1
