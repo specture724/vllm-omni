@@ -1036,17 +1036,13 @@ class NativeReader:
         """Use existing per-component quantization dispatch with exact native drivers."""
         if not isinstance(stream.source, WeightSource):
             return stream
-        from .checkpoint_formats import (
-            adapt_checkpoint,
-            register_builtin_formats,
-        )
+        from .checkpoint_formats import adapt_checkpoint
 
         adapter = self._resolution_loader()._get_checkpoint_adapter(
             model, source, stream.source.format == "safetensors"
         )
         if adapter is None:
             return stream
-        register_builtin_formats()
         adapt_checkpoint(adapter, ())
         return replace(stream, checkpoint_adapter=adapter)
 

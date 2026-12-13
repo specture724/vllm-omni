@@ -259,14 +259,6 @@ class PlacementPlan:
         except KeyError as exc:
             raise LifecycleError("unknown placement component", component=component) from exc
 
-    def sharded_tensor_names(self) -> frozenset[str]:
-        """Return canonical tensors assigned to the sharded host backend."""
-        return frozenset(
-            name
-            for name, placement in self._placements.items()
-            if name in self._tensors and placement.backend == "sharded"
-        )
-
     def describe(self) -> tuple[PlanEvent, ...]:
         """Return immutable planning events in emission order."""
         return self._events

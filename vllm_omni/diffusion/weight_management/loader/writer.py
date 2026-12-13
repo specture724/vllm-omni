@@ -43,7 +43,6 @@ from .rules.types import Initializer
 from .transient import WriteTransientPeak
 
 if TYPE_CHECKING:
-    from .finalize import FinalizationPlan
     from .hsdp import HSDPPlan
     from .overlay import OverlayPlan
 
@@ -403,13 +402,11 @@ class NativeWriter:
         *,
         quant_layer_bytes: int,
         overlay: OverlayPlan | None = None,
-        finalization: FinalizationPlan | None = None,
         hsdp: HSDPPlan | None = None,
     ) -> None:
         """Retain the actual native model and ordered construction declarations."""
         self.ctx = ctx
         self.overlay = overlay
-        self.finalization = finalization
         self.hsdp = hsdp
         self._preserved_buffers: set[str] = set()
         self.preflight = preflight
@@ -997,21 +994,7 @@ class NativeWriter:
             if self.hsdp is not None and self.hsdp.components:
                 self.hsdp.finalize(quantized=bool(self._layers))
                 self._refresh_hsdp()
-            if self.finalization is not None and self.finalization.operations:
-                guard = _WriteCoverage(
-                    {
-                        name: binding
-                        for name, binding in self.bindings.items()
-                        if not binding.entry.replaced_at_finalize
-                    },
-                    storage,
-                    sealed=True,
-                )
-                with torch.no_grad(), guard:
-                    self.finalization.run(self.model, self.ctx)
-                guard.verify(complete=False)
-                self._refresh_replacements()
-            self._verify_bindings()
+                self._verify_bindings()
             entries = []
             live = {}
             for binding in self.bindings.values():
@@ -1072,27 +1055,6 @@ class NativeWriter:
             if not isinstance(tensor, torch.Tensor):
                 raise FinalizeError("HSDP removed a bound tensor", where=entry.name)
             self._refresh_binding(binding, tensor, entry.aliases)
-
-    def _refresh_replacements(self) -> None:
-        """Repair declared aliases and copy equal-layout results into original targets."""
-        assert self.model is not None
-        for binding in self.bindings.values():
-            entry = binding.entry
-            if not entry.replaced_at_finalize:
-                continue
-            result = _resolve(self.model, entry.name)
-            if not isinstance(result, torch.Tensor):
-                raise FinalizeError("finalizer removed a declared tensor", where=entry.name)
-            if _layout(result) == (entry.shape, entry.dtype, entry.stride):
-                if not binding.tensor.is_meta and result is not binding.tensor:
-                    with torch.no_grad():
-                        binding.tensor.copy_(result)
-                result = binding.tensor
-            elif result.is_meta:
-                raise FinalizeError("finalizer left a replacement on meta", where=entry.name)
-            if isinstance(binding.tensor, nn.Parameter) != isinstance(result, nn.Parameter):
-                raise FinalizeError("finalizer changed tensor registration kind", where=entry.name)
-            self._refresh_binding(binding, result, (entry.name, *entry.aliases))
 
     def _refresh_binding(self, binding: _Binding, tensor: torch.Tensor, names: tuple[str, ...]) -> None:
         """Restore registered aliases and snapshot the new layout after replacement."""

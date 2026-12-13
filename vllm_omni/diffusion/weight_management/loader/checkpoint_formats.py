@@ -5,33 +5,24 @@
 from __future__ import annotations
 
 import copy
-from collections.abc import Callable, Iterable
+from collections.abc import Iterable
 from typing import Any
 
 import torch
 
 from ..errors import PreflightError
 
-FormatDriver = Callable[[Any, Iterable[tuple[str, torch.Tensor]]], Iterable[tuple[str, torch.Tensor]]]
-_DRIVERS: dict[type, FormatDriver] = {}
-
-
-def register_checkpoint_format(adapter: type, driver: FormatDriver) -> None:
-    """Register an exact adapter type whose operations preserve lazy inputs."""
-    if adapter in _DRIVERS:
-        raise ValueError(f"checkpoint format driver already registered: {adapter}")
-    _DRIVERS[adapter] = driver
-
 
 def adapt_checkpoint(adapter: object, values: Iterable[tuple[str, torch.Tensor]]) -> dict[str, torch.Tensor]:
     """Reject unknown drivers before allocation and validate transformed keys."""
-    driver = _DRIVERS.get(type(adapter))
-    if driver is None:
+    from vllm_omni.diffusion.model_loader.checkpoint_adapters import ModelOptFp8CheckpointAdapter
+
+    if type(adapter) is not ModelOptFp8CheckpointAdapter:
         raise PreflightError(
             f"unsupported native checkpoint format driver: {type(adapter).__module__}.{type(adapter).__qualname__}"
         )
     result = {}
-    for name, tensor in driver(adapter, values):
+    for name, tensor in _fp8(adapter, values):
         if not isinstance(name, str) or not isinstance(tensor, torch.Tensor) or name in result:
             raise PreflightError("invalid or duplicate transformed checkpoint key", where=str(name))
         result[name] = tensor
@@ -61,10 +52,3 @@ def _fp8(adapter: Any, values: Iterable[tuple[str, torch.Tensor]]) -> Iterable[t
 
     adapter._dequantize_weight = dequantize
     return adapter.adapt(values)
-
-
-def register_builtin_formats() -> None:
-    """Register the supported FP8 adapter without enabling FP4 or tensor subclasses."""
-    from vllm_omni.diffusion.model_loader.checkpoint_adapters import ModelOptFp8CheckpointAdapter
-
-    _DRIVERS.setdefault(ModelOptFp8CheckpointAdapter, _fp8)

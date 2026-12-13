@@ -43,7 +43,6 @@ from .catalog import (
     build_catalog,
 )
 from .context import StructureContext, swap_meta_parameter
-from .finalize import FinalizationPlan
 from .hsdp import HSDPPlan
 from .manifest import FinalManifest, expected_manifest, metadata_digest
 from .overlay import OverlayPlan
@@ -206,7 +205,6 @@ class UnifiedLoader:
         self._registry_settings_pending = False
         self._adapters: PreparedAdapters | None = None
         self._overlay: OverlayPlan | None = None
-        self._finalization: FinalizationPlan | None = None
         self._hsdp: HSDPPlan | None = None
 
     def _construct(self) -> nn.Module:
@@ -298,8 +296,6 @@ class UnifiedLoader:
                 tensor_replacements=quantization.catalog_outputs(base_sources),
                 overlay=self._overlay,
             )
-            self._finalization = FinalizationPlan(model, self.ctx)
-            self._finalization.record(catalog)
             assert self._hsdp is not None
             self._hsdp.record(model, catalog, quantization)
             if self._registry_settings_pending:
@@ -368,10 +364,6 @@ class UnifiedLoader:
             for name, identity in identities.items():
                 if overlays := self._overlay.content_metadata(name):
                     identities[name] = metadata_digest({"base": identity, "fixed_overlays": overlays})
-            if self._finalization is not None:
-                for name, identity in identities.items():
-                    if operations := self._finalization.content_metadata(name, catalog):
-                        identities[name] = metadata_digest({"base": identity, "finalization": operations})
             self.context.check_violations()
             sharded_names = frozenset(
                 name
@@ -414,7 +406,6 @@ class UnifiedLoader:
             self._quantization,
             quant_layer_bytes=self._catalog.write_transient.quant_layer_bytes,
             overlay=self._overlay,
-            finalization=self._finalization,
             hsdp=self._hsdp,
         )
         self._writer.write(storage, transaction)
@@ -443,7 +434,6 @@ class UnifiedLoader:
             self._quantization = None
             self._adapters = None
             self._hsdp = None
-            self._finalization = None
             if self._overlay is not None:
                 self._overlay.restore_wrappers()
             self._overlay = None

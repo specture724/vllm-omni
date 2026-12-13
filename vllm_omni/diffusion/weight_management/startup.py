@@ -77,11 +77,6 @@ def weight_runtime_failed() -> bool:
     return _runtime_failure is not None
 
 
-def has_device_quarantine() -> bool:
-    """Report device owners that cannot safely be synchronized or freed."""
-    return bool(_device_quarantine)
-
-
 def require_healthy_weight_process() -> None:
     """Reject another engine in a process whose collective order is untrusted."""
     if _runtime_failure is not None:
@@ -552,10 +547,10 @@ class _Startup:
     def construct_modules(self) -> None:
         """Load the concrete stack only after selecting the unified backend."""
         try:
-            from .host import create_host_weight_manager
-            from .loader import create_loader
-            from .offload import create_offloader
-        except ImportError as exc:
+            create_loader = import_module(".loader", __package__).create_loader
+            create_host_weight_manager = import_module(".host", __package__).create_host_weight_manager
+            create_offloader = import_module(".offload", __package__).create_offloader
+        except (ImportError, AttributeError) as exc:
             raise StackUnavailableError(str(exc), fix="use --weight-backend legacy") from exc
 
         self.loader = create_loader(self.ctx)

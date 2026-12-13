@@ -205,7 +205,6 @@ class WriterListener:
         self._total_bytes = total_bytes
         self._file_count = file_count
         self._member_pids = dict(member_pids)
-        self._remaining = total_bytes
         self._sealed: tuple[Packet, ...] | None = None
         self._held_fds: tuple[int, ...] = ()
         self._commands: queue.SimpleQueue[tuple[str, object]] = queue.SimpleQueue()
@@ -310,16 +309,6 @@ class WriterListener:
             if self._failure is not None or any(value != final_digest for value in self._quiescent.values()):
                 raise FinalizeError("shared producer final digest mismatch or failure") from self._failure
 
-    def update_remaining(self, remaining_bytes: int) -> None:
-        """Publish an immutable allocation-progress sample for future STATUS replies."""
-        self._require_live()
-        if not 0 <= remaining_bytes <= self._total_bytes:
-            raise ValueError("remaining bytes exceed storage size")
-        with self._lock:
-            if self._closed or self._failure is not None:
-                raise LifecycleError("writer listener is closed or failed")
-            self._notify("remaining", remaining_bytes)
-
     def _drop(self, client: _Client) -> None:
         """Remove one peer and its borrowed outgoing descriptor references."""
         self._clients.pop(client.socket.fileno(), None)
@@ -393,7 +382,7 @@ class WriterListener:
             client.rank = rank
         client.authenticated = True
         with self._lock:
-            remaining = self._remaining
+            remaining = self._total_bytes
             if self._producer_files is not None and self._sealed is None:
                 remaining = sum(max(0, size - os.fstat(fd).st_blocks * 512) for _, fd, size in self._producer_files)
         client.outgoing.append(
@@ -428,10 +417,7 @@ class WriterListener:
             command, value = self._commands.get_nowait()
             if command == "close":
                 return False
-            if command == "remaining":
-                if self._sealed is None:
-                    self._remaining = cast(int, value)
-            elif command == "grants":
+            if command == "grants":
                 self._grants, files = cast(
                     tuple[dict[int, tuple[Packet, ...]], tuple[tuple[str, int, int], ...]], value
                 )
