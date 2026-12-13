@@ -98,7 +98,7 @@ class UnifiedOffloadRuntime:
             self._yield_component(victim)
         self._last_component = component
 
-    def enter_unit(self, unit_id: str, path: str) -> None:
+    def enter_unit(self, unit_id: str, path: str, *, embedding_ids: torch.Tensor | None = None) -> torch.Tensor | None:
         """Authorize a managed owner, load ready bytes and balance nested Unit depth.
 
         Ring Units are globally exclusive across Transports. A failed prefetch
@@ -115,6 +115,7 @@ class UnifiedOffloadRuntime:
                 where=path,
             )
         self.use_component(unit.component, path)
+        rows = None
         assert self._transfer is not None
         if unit.trigger is Trigger.RING:
             ring = self._rings[unit.transport]
@@ -128,9 +129,15 @@ class UnifiedOffloadRuntime:
                     self._recover_rings(exc)
                     raise
                 self._active_streaming = unit_id
+        elif embedding_ids is not None:
+            # Gather a detached copy of just the requested rows. The sealed
+            # host mapping stays with the transfer owner.
+            rows = torch.nn.functional.embedding(embedding_ids.cpu(), self._transfer.record(unit_id).sources[0])
+            rows = rows.to(embedding_ids.device)
         else:
             self._transfer.load(unit_id)
         self._depths[unit_id] += 1
+        return rows
 
     def exit_unit(self, unit_id: str) -> None:
         """Leave exactly one successful pre-forward entry, including exceptional exits."""

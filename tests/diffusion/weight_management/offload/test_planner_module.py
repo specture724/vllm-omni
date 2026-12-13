@@ -73,6 +73,15 @@ def offloader():
     return UnifiedOffloader(ctx)
 
 
+def test_large_module_reserves_segment_tail_without_padding_host_weights(offloader, module_policy):
+    size = (10 << 20) + 4
+    entries = catalog(component("dit", "dit", count=size // 4), component("text", "text_encoder"))
+    plan = offloader.plan(entries, topology(), module_policy)
+    unit = plan.units["dit/module"]
+    assert unit.nbytes == size
+    assert unit.device_bytes == plan.device_demand.service_use_bytes == 12 << 20
+
+
 def test_module_partition_aliases_order_and_resident_vae(offloader, module_policy):
     """Selected components own one use Unit; VAE retains permanent storage."""
     entries = catalog(

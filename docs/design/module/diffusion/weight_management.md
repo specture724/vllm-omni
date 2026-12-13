@@ -1149,10 +1149,13 @@ these planning tests make no service or performance claim.
 registered and staged transfers for 04-5.
 It captures detached final host views before rebinding live tensors to empty
 execution-device placeholders. A Unit uses one allocation and the same typed
-extent layout as planning. Two shared CPU chunks bound copy memory; pinned
-copies wait for completion events before chunk reuse and live publication,
-while unpinned copies run synchronously. Yield restores placeholders and drops
-device storage without writing back to host. Local cleanup uses the existing
+extent layout as planning. Module allocations of at least 10 MiB round up to a
+2 MiB multiple in both admission and final binding. This keeps live activations out of
+the split tail of a large CUDA segment so yielding can release the whole segment.
+Host extents and copy lengths exclude this padding. Two shared CPU chunks bound
+copy memory. Pinned copies wait for completion events before chunk reuse and
+live publication. Unpinned copies run synchronously. Yield restores placeholders
+and drops device storage without writing back to host. Local cleanup uses the existing
 resource ledger and remains idempotent after partial allocation or copy failure.
 `offload/test_module_transfer.py` checks bytes, strides, aliases, tensor identity
 and event ordering on CPU. Event doubles establish no native pinned-memory claim.
@@ -1299,6 +1302,12 @@ for readiness before any model or cache hook reads weights. Normal execution
 retains the local ring; sleep and exceptional recovery drain and clear it.
 No ring Unit allocates another device backing during execution.
 
+A TP=1 H3 vocabulary embedding that forms its own rank-local remainder Unit
+opts into host lookup. The use hook selects the requested rows from the sealed
+host tensor and passes only the copied rows to the embedding forward. The full
+table stays behind its placeholder. TP-sharded embeddings, whole modules and
+ring blocks keep the regular transfer and binding path.
+
 HookRegistry ring/use hooks retain existing cache `new_forward` overrides.
 Both roots and direct tensor owners balance depth. Different streaming Units
 cannot nest, including across Transports. Current HookRegistry invokes
@@ -1342,9 +1351,10 @@ measure allocator-reserved cache or end-to-end H3 performance.
 
 `UnitTransfer.gather_into()` alternates the two prepared shard inputs. It waits
 on the host for a slot's prior assembly before enqueueing another host read.
-The dedicated assembly stream waits for H2D and the destination's compute-done
-event. It gathers a fixed int64 canonical Unit identity, asserts equality on the
-device, and gathers uint8 segments for each flattened dtype group. Readiness and
+The dedicated assembly stream gathers a fixed int64 canonical Unit identity and
+asserts equality on the device while H2D and prior compute can still run. Only
+the uint8 payload gathers wait for H2D and the destination compute-done event.
+Each flattened dtype group has its own payload. Readiness and
 slot completion record on assembly. Every operation uses `plan.group(component)`.
 Normal execution exit waits for the last assembly event to surface asynchronous
 assertions before outputs return. Compute can remain queued.
@@ -1388,9 +1398,11 @@ ordering and terminal cleanup, including a pinned native free-callback control.
 `test_ring_allgather_gpu.py` exercises real NCCL reconstruction with queued
 compute, fixed addresses, and pinned or pageable staging.
 CPU and Gloo checks do not establish CUDA ordering, native H3 encoder
-participation, H3 output parity, or performance. H3 encoder participation belongs
-to its integration task. The public none/module activation boundary and legacy
-default remain unchanged.
+participation, H3 output parity, or performance. For H3 with encoder TP=1,
+rank zero alone encodes and publishes errors, hidden states and tags unless
+the encoder itself uses AllGather. DiT AllGather alone does not require peer
+encoding. Encoder AllGather and unified multi-rank encoder TP retain collective
+input distribution and error publication across the replica.
 
 ## Policy source boundary
 

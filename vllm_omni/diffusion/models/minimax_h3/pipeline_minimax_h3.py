@@ -868,6 +868,7 @@ class MiniMaxH3Pipeline(
     denoise_step_updates_state: ClassVar[bool] = True
     manages_prompt_embed_cache: ClassVar[bool] = True
     _prompt_embed_cache: PromptEmbedCache | None = None
+    _encoder_allgather: bool = False
     # DiT implementation constructed for the primary ``transformer``.
     # ``None`` means this module's ``MiniMaxH3DiTModel`` (resolved at call time);
     # a derived pipeline may point this at a subclass.
@@ -1626,6 +1627,10 @@ class MiniMaxH3Pipeline(
                 if self._unified_weights and dist.is_initialized()
                 else self._build_text_encoder_group(text_encoder_tp_size)
             )
+            if self._unified_weights:
+                from .unified_build import encoder_uses_allgather
+
+                self._encoder_allgather = encoder_uses_allgather(od_config)
             load_encoder_weights = self._unified_weights or rank < text_encoder_tp_size
             with torch.device("meta") if file_backed else nullcontext():
                 from .unified_build import vision_rotary_device
@@ -2183,7 +2188,7 @@ class MiniMaxH3Pipeline(
         ids: torch.Tensor | None,
         vision_kwargs: dict[str, torch.Tensor],
     ) -> torch.Tensor:
-        """Fan inputs to every unified rank or the legacy encoder TP group.
+        """Distribute inputs only among ranks participating in encoding.
 
         Rank zero supplies ``ids`` and optional image/video tensors in
         ``vision_kwargs``. Update that mapping in place on every participant
@@ -2199,7 +2204,7 @@ class MiniMaxH3Pipeline(
         }
         group = self.text_encoder_group
         device = self.device
-        if getattr(self, "_unified_weights", False):
+        if getattr(self, "_unified_weights", False) and (self.text_encoder_tp_size > 1 or self._encoder_allgather):
             _, rank, _ = _dit_rank_world()
             mask = _broadcast_tensor(
                 torch.tensor([key in vision_kwargs for key in keys], dtype=torch.long) if rank == 0 else None,
@@ -3576,7 +3581,10 @@ class MiniMaxH3Pipeline(
         hit = _broadcast_rank0_result(cached is not None, error)
         if not hit:
             encode_error = None
-            if unified or rank < self.text_encoder_tp_size:
+            # Replicated TP=1 encoders can skip the forward on peers unless
+            # their weight hooks must participate in encoder AllGather.
+            all_ranks = unified and (self.text_encoder_tp_size > 1 or self._encoder_allgather)
+            if all_ranks or rank < self.text_encoder_tp_size:
                 # The encoder inputs and the encoder forward are rank-local work
                 # that the other DiT ranks wait for through the broadcasts below.
                 # An operator failure here (an Ascend tiling error, an OOM, a
@@ -3613,7 +3621,7 @@ class MiniMaxH3Pipeline(
             # the encoder: it is a collective, and the ranks that skipped the
             # encoder are exactly the ones that would otherwise wait in the
             # broadcast below for a rank that failed.
-            if unified or self.text_encoder_tp_size > 1:
+            if all_ranks or self.text_encoder_tp_size > 1:
                 # More than one rank runs the encoder, so the failure can come
                 # from any of them and the rank-0-only broadcast would drop the
                 # failure of a non-zero encoder rank.

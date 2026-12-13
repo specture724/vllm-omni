@@ -199,7 +199,7 @@ def _make_unit(
     paths = tuple(graph.paths[root] for root in roots)
     suffix = kind.value if kind in (UnitKind.MODULE, UnitKind.RESIDENT_LAYERS) else f"{kind.value}/{paths[0]}"
     tensors = [tensor for tensor in graph.entry.tensors if tensor.name in names]
-    layout, device_bytes = unit_layout(tensors)
+    layout, device_bytes = unit_layout(tensors, kind=kind)
     hooks = tuple(
         dict.fromkeys(
             (

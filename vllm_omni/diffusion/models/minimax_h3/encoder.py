@@ -129,8 +129,11 @@ class MiniMaxH3Qwen3VLVocabParallelEmbedding(nn.Module):
         self.weight.weight_loader = self.weight_loader  # type: ignore[attr-defined]
         self._tp_rank = tp_rank
         self._tp_size = tp_size
+        self.supports_host_embedding = tp_size == 1
 
-    def forward(self, input_: torch.Tensor) -> torch.Tensor:
+    def forward(self, input_: torch.Tensor, *, embedding_rows: torch.Tensor | None = None) -> torch.Tensor:
+        if embedding_rows is not None:
+            return embedding_rows
         if self._tp_size == 1:
             return F.embedding(input_, self.weight)
         # Mirror vLLM's `VocabParallelEmbedding`: token ids that fall outside

@@ -27,6 +27,31 @@ def prepared_inputs():
     )
 
 
+@pytest.mark.parametrize("component", ["transformer", "text_encoder"])
+def test_tp1_unified_encoder_peer_only_runs_for_encoder_allgather(monkeypatch, component):
+    from vllm_omni.diffusion.models.minimax_h3.unified_build import encoder_uses_allgather
+
+    config = SimpleNamespace(
+        diffusion_offload_policy={"components": {component: {"mode": "layer", "weight_transfer": "allgather"}}}
+    )
+    model = object.__new__(h3.MiniMaxH3Pipeline)
+    nn.Module.__init__(model)
+    model._unified_weights = True
+    model._encoder_allgather = encoder_uses_allgather(config)
+    model.text_encoder_tp_size = 1
+    model.device = torch.device("cpu")
+    model._distribute_encode_inputs = Mock(return_value=torch.tensor([1]))
+    model._encode_text_hidden = Mock()
+    monkeypatch.setattr(h3, "_dit_cpu_rank_world", lambda: (None, 1, 2))
+    monkeypatch.setattr(h3, "_broadcast_rank0_result", lambda result, error: result)
+    monkeypatch.setattr(h3, "_publish_any_rank_exception", lambda error: None)
+    outputs = (torch.ones(1, 2), torch.zeros(1))
+    monkeypatch.setattr(h3, "_broadcast_tensor", Mock(side_effect=outputs))
+    assert model.encode_prompt(None) == outputs
+    expected = int(component == "text_encoder")
+    assert model._distribute_encode_inputs.call_count == model._encode_text_hidden.call_count == expected
+
+
 def test_unified_prepares_before_prompt_cache(monkeypatch):
     model = object.__new__(h3.MiniMaxH3Pipeline)
     nn.Module.__init__(model)
@@ -223,6 +248,7 @@ def _participation_worker(rank, world, dit_tp, te_tp, rendezvous, native_identit
             model._unified_weights = True
             model.device = torch.device("cpu")
             model.text_encoder_tp_size, model.text_encoder_group = te_tp, te
+            model._encoder_allgather = True
             model.text_encoder = _native_encoder(monkeypatch, te)
             declare_native_components(model)
             catalog = build_catalog(model)

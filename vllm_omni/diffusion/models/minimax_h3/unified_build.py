@@ -34,6 +34,17 @@ def using_unified_weights() -> bool:
     return process_weight_stack() is WeightStack.UNIFIED
 
 
+def encoder_uses_allgather(config: OmniDiffusionConfig) -> bool:
+    """H3 names its encoder after its role, so both selectors use the same key."""
+    from vllm_omni.diffusion.weight_management.policy import WeightTransfer, cached_policy
+
+    policy = cached_policy(config)
+    return policy is not None and any(
+        s.key == "text_encoder" and s.setting is not None and s.setting.weight_transfer is WeightTransfer.ALLGATHER
+        for s in policy.selectors
+    )
+
+
 def vision_rotary_device(config: OmniDiffusionConfig, device: torch.device) -> torch.device:
     """Match legacy H3 initialization placement without accessing the device."""
     from vllm_omni.diffusion.weight_management.policy import cached_policy

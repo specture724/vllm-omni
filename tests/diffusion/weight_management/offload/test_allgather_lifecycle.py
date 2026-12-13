@@ -48,6 +48,7 @@ def allgather_case(shard_case, monkeypatch):
 
     def gather(destination, source, *, group):
         calls.append((destination, source, group))
+        case.transfer.assembly_stream.actions.append(("gather", source.dtype))
         if source.dtype == torch.int64:
             destination.fill_(source.item())
         else:
@@ -79,6 +80,11 @@ def test_order_precedes_uint8_payload_and_ready_is_on_assembly(allgather_case):
     assert all(source.dtype in (torch.uint8, torch.int64) for _, source, _ in case.calls)
     assert all(group is case.plan.group("dit") for _, _, group in case.calls)
     assert all(event.actions[-1] == ("record", case.transfer.assembly_stream) for event in resource.ready)
+    assert case.transfer.assembly_stream.actions[:3] == [
+        ("gather", torch.int64),
+        ("wait", case.transfer.shard_slots[0].h2d),
+        ("gather", torch.uint8),
+    ]
     assert any(("synchronize",) in slot.assembled.actions for slot in case.transfer.shard_slots)
     assert not any(action[0] == "wait" for action in resource.copy_stream.actions)
     assert any(action[0] == "wait" and action[1] in resource.done for action in case.transfer.assembly_stream.actions)

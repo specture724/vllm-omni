@@ -456,7 +456,7 @@ def test_encoder_weight_structure_preserves_execution_ownership(
                     video_timestamps=[],
                 )
                 pipeline.encode_prompt(prepared if rank == 0 else None)
-                assert encode.call_count == int(stack == "unified" or rank < tp_size)
+                assert encode.call_count == int((stack == "unified" and tp_size > 1) or rank < tp_size)
                 if context is None:
                     continue
                 modules = _modules(pipeline)

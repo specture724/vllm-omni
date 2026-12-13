@@ -15,7 +15,7 @@ from torch import nn
 from vllm_omni.diffusion.hooks.base import HookRegistry, ModelHook
 from vllm_omni.diffusion.weight_management.errors import CommitError, RuntimeFault
 from vllm_omni.diffusion.weight_management.interfaces import StartupContext
-from vllm_omni.diffusion.weight_management.offload.plan import PlacementPlan, Trigger
+from vllm_omni.diffusion.weight_management.offload.plan import PlacementPlan, Trigger, UnitKind
 from vllm_omni.diffusion.weight_management.startup import ResourceKind, ResourceLedger
 
 if TYPE_CHECKING:
@@ -48,15 +48,21 @@ class _ComponentHook(ModelHook):
 class _UseHook(_ComponentHook):
     """Balance managed Unit entry on normal returns and registry exceptional exits."""
 
-    def __init__(self, runtime: UnifiedOffloadRuntime, unit_id: str, component: str, path: str) -> None:
+    def __init__(
+        self, runtime: UnifiedOffloadRuntime, unit_id: str, component: str, path: str, *, host_embedding: bool = False
+    ) -> None:
         """Bind one canonical Unit without replacing any existing cache forward."""
         super().__init__(runtime, component, path)
         self.unit_id = unit_id
+        self.host_embedding = host_embedding
 
     @torch.compiler.disable
     def pre_forward(self, module: nn.Module, *args: Any, **kwargs: Any) -> tuple[tuple, dict]:
         """Load the Unit before any cache or model hook reads its tensors."""
-        self.owner().enter_unit(self.unit_id, self.path)
+        if self.host_embedding and args:
+            kwargs["embedding_rows"] = self.owner().enter_unit(self.unit_id, self.path, embedding_ids=args[0])
+        else:
+            self.owner().enter_unit(self.unit_id, self.path)
         return args, kwargs
 
     @torch.compiler.disable
@@ -89,7 +95,17 @@ def install_hooks(
                 (
                     module,
                     "_weight_stack_ring" if unit.trigger is Trigger.RING else "_weight_stack_use",
-                    _UseHook(runtime, unit.unit_id, unit.component, path),
+                    _UseHook(
+                        runtime,
+                        unit.unit_id,
+                        unit.component,
+                        path,
+                        host_embedding=(
+                            unit.kind is UnitKind.REMAINDER
+                            and unit.tensors == (f"{path}.weight",)
+                            and getattr(module, "supports_host_embedding", False) is True
+                        ),
+                    ),
                     unit.unit_id,
                 ),
             )

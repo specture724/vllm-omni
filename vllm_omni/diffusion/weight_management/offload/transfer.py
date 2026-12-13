@@ -395,9 +395,6 @@ class UnitTransfer:
         group = self._plan.group(state.unit.component)
         receive = self.order_receives[state.unit.component]
         try:
-            stream.wait_event(slot.h2d)
-            if wait_done:
-                stream.wait_event(resources.done[position])
             with current_omni_platform.stream(stream):
                 if self._ctx.faults is not None:
                     self._ctx.faults.hit("offload_runtime_gather", self._ctx.rank)
@@ -405,6 +402,11 @@ class UnitTransfer:
                 self._last_assembly = None
                 torch.distributed.all_gather_into_tensor(receive, state.order, group=group)
                 torch._assert_async((receive == state.order).all(), "AllGather Unit order mismatch")
+                # Identity uses separate storage. Overlap its collective with H2D
+                # and prior compute, gating only the payload on slot readiness.
+                stream.wait_event(slot.h2d)
+                if wait_done:
+                    stream.wait_event(resources.done[position])
                 for source, destination in zip(state.shard_views[slot_index], state.assembled_views[position]):
                     if source.numel():
                         torch.distributed.all_gather_into_tensor(destination, source, group=group)
@@ -452,7 +454,7 @@ class UnitTransfer:
         source = self._plan._tensors if tensors is None else tensors
         members = [source[name] for name in unit.tensors]
         if unit.transport is Transport.RANK_LOCAL:
-            layout, size = unit_layout(members)
+            layout, size = unit_layout(members, kind=unit.kind)
             return layout, size, 0, ()
         from vllm_omni.diffusion.weight_management.host.layout import flatten_shard_unit
 

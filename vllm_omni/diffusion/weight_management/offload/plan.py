@@ -272,7 +272,9 @@ class PlacementPlan:
         return self._events
 
 
-def unit_layout(tensors: Sequence[TensorDecl]) -> tuple[tuple[tuple[TensorDecl, int], ...], int]:
+def unit_layout(
+    tensors: Sequence[TensorDecl], *, kind: UnitKind | None = None
+) -> tuple[tuple[tuple[TensorDecl, int], ...], int]:
     """Pack canonical extents in dtype/name order with 256-byte dtype groups."""
     offset = 0
     previous = None
@@ -285,4 +287,7 @@ def unit_layout(tensors: Sequence[TensorDecl]) -> tuple[tuple[tuple[TensorDecl, 
         offset = (offset + itemsize - 1) // itemsize * itemsize
         layout.append((tensor, offset))
         offset += tensor.nbytes
-    return tuple(layout), (offset + 255) // 256 * 256
+    # Large CUDA allocations use 2 MiB segments. A live activation in the
+    # split tail can retain the entire module after its weights are yielded.
+    alignment = 2 << 20 if kind is UnitKind.MODULE and offset >= 10 << 20 else 256
+    return tuple(layout), (offset + alignment - 1) // alignment * alignment
