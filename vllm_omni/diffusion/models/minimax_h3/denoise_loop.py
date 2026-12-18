@@ -501,6 +501,7 @@ def minimax_h3_denoise_loop(
     base: MiniMaxH3DenoiseBranch | None = None,
     keep_steps: int | None = None,
     base_cond_rows: torch.Tensor | None = None,
+    unified_weights: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run the full denoise loop; returns final (video_rows, audio_rows).
 
@@ -508,6 +509,9 @@ def minimax_h3_denoise_loop(
     conditional task, pass ``keyframe_cond_rows`` and/or ``audio_ref_rows`` to
     pin those rows across every step. The model's raw positive velocity is the
     update signal; MiniMax H3 only supports cfg-distilled checkpoints.
+
+    ``unified_weights`` preserves the caller's inference state for managed
+    tensor version counters; legacy calls still enter inference mode.
 
     ``base``/``keep_steps``/``base_cond_rows`` implement the CodeVideoModel
     early-only video reference: the first ``keep_steps`` steps denoise with the
@@ -638,7 +642,8 @@ def minimax_h3_denoise_loop(
                 begin_step(step, num_steps - step)
             return step_profiler(step) if step_profiler is not None else nullcontext()
 
-        with torch.inference_mode():
+        mode = torch.no_grad() if unified_weights else torch.inference_mode()
+        with mode:
             sampler_object(sampler).sample(
                 MiniMaxH3ModelBatch({state: adapter}),
                 [state],

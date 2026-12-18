@@ -46,3 +46,21 @@ def test_fused_activation_matches_the_eager_activation1d(logscale: bool, layout:
     assert fused.shape == eager.shape
     torch.testing.assert_close(fused, eager, atol=1e-4, rtol=1e-4)
     torch.testing.assert_close(x, original, atol=0, rtol=0)
+
+
+@torch.inference_mode()
+def test_live_activation_tracks_rebound_weights():
+    """Loading new weights after installation must not leave stale coefficients."""
+    device = torch.device("cuda")
+    if resolve_audio_vae_operators(device) is None:
+        pytest.skip("no audio VAE operator set on this device")
+    activation = Activation1d(channels=6, logscale=True).eval()
+    state = activation.state_dict()
+    activation.to("meta")
+    assert install_audio_vae_fast_ops(activation, device=device, live_weights=True) == (0, 1)
+    assert not any("_omni_" in name for name, _ in activation.named_buffers())
+    x = _activation_input("contiguous", 257)
+    for factor in (1.0, 0.5):
+        activation.load_state_dict({k: v.to(device) * factor for k, v in state.items()}, assign=True)
+        eager = activation._omni_orig_forward(x)
+        torch.testing.assert_close(activation(x), eager, atol=1e-4, rtol=1e-4)

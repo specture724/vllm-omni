@@ -43,7 +43,7 @@ from vllm_omni.diffusion.cache.prompt_embed_cache import PromptEmbedCache
 from vllm_omni.diffusion.cache.teacache.hook import TeaCacheHook
 from vllm_omni.diffusion.cancellation import check_request_cancellation
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
-from vllm_omni.diffusion.distributed.parallel_state import get_world_group, init_world_group
+from vllm_omni.diffusion.distributed.parallel_state import get_text_encoder_tp_group, get_world_group, init_world_group
 from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.forward_context import (
     DenoiseProgressMixin,
@@ -85,6 +85,7 @@ from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import (
 from vllm_omni.diffusion.sampler import SamplingState, resolve_sampler_name, sampler_object
 from vllm_omni.diffusion.sched.sigma_schedule import DMD2SigmaSchedule
 from vllm_omni.diffusion.utils.media_utils import normalize_preencode_batch_frames, normalize_video_codec_options
+from vllm_omni.diffusion.weight_management.components import using_unified_weights
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.errors import OmniClientError, client_error_from_metadata
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
@@ -234,6 +235,7 @@ from .time_request import (
     MINIMAX_H3_SHAPE_PLANNER,
     minimax_h3_time_shift_sigmas,
 )
+from .unified_build import declare_native_components, validate_native_profile
 from .vae import (
     MiniMaxH3AudioVAE,
     MiniMaxH3VideoVAE,
@@ -874,6 +876,8 @@ class MiniMaxH3Pipeline(
     denoise_step_updates_state: ClassVar[bool] = True
     manages_prompt_embed_cache: ClassVar[bool] = True
     _prompt_embed_cache: PromptEmbedCache | None = None
+    _unified_weights: bool = False
+    _encoder_allgather: bool = False
     # DiT implementation constructed for the primary ``transformer``.
     # ``None`` means this module's ``MiniMaxH3DiTModel`` (resolved at call time);
     # a derived pipeline may point this at a subclass.
@@ -1312,9 +1316,12 @@ class MiniMaxH3Pipeline(
         od_config: OmniDiffusionConfig,
         prefix: str = "",
     ) -> None:
+        """Build native components with one selected weight owner."""
         del prefix
         super().__init__()
         self.od_config = od_config
+        self._unified_weights = using_unified_weights()
+        validate_native_profile(od_config)
         self.parallel_config = od_config.parallel_config
         if int(self.parallel_config.cfg_parallel_size) != 1:
             raise ValueError("MiniMax-H3 is CFG-distilled and has no negative branch; cfg_parallel_size must be 1")
@@ -1405,6 +1412,8 @@ class MiniMaxH3Pipeline(
         if not self.load_vae_encoder:
             self._PROFILER_TARGETS.remove("_encode_local_media")
         modular = is_minimax_h3_modular(str(od_config.model), od_config.revision)
+        if self._unified_weights and modular:
+            raise ValueError("native H3 unified does not support modular checkpoints")
         self.partition = _minimax_h3_partition_for_task(
             od_config.task_type,
             str(od_config.model),
@@ -1618,6 +1627,8 @@ class MiniMaxH3Pipeline(
 
             transformer_quant_config = fasth3_fp8_config(model_path / transformer_component)
         packed_dit = model_path / transformer_component / "nvfp4_weights.safetensors"
+        if self._unified_weights and packed_dit.is_file():
+            raise ValueError("native H3 unified does not support packed DiT checkpoints")
         if packed_dit.is_file():
             from vllm.distributed import get_tensor_model_parallel_rank
 
@@ -1680,7 +1691,7 @@ class MiniMaxH3Pipeline(
             self._vdn.check_serving_contract(partition=self.partition, od_config=od_config)
             # The hybrid modules must exist before the branch tensors stream in.
             self.transformer.enable_vdn(self._vdn.config)
-        if self._vdn is None and not modular:
+        if self._vdn is None and not modular and not self._unified_weights:
             self._regenerate = self._load_refinement_adapter(od_config)
         if self._regenerate is not None:
             self._regenerate.check_serving_contract(partition=self.partition, od_config=od_config)
@@ -1758,18 +1769,36 @@ class MiniMaxH3Pipeline(
                     f"got {text_encoder_tp_size}"
                 )
             self.text_encoder_tp_size = text_encoder_tp_size
-            self.text_encoder_group = self._build_text_encoder_group(text_encoder_tp_size)
+            self.text_encoder_group = (
+                get_text_encoder_tp_group(text_encoder_tp_size)
+                if self._unified_weights and dist.is_initialized()
+                else self._build_text_encoder_group(text_encoder_tp_size)
+            )
+            if self._unified_weights:
+                from .unified_build import encoder_uses_allgather
+
+                self._encoder_allgather = encoder_uses_allgather(od_config)
+            load_encoder_weights = self._unified_weights or rank < text_encoder_tp_size
             with torch.device("meta") if file_backed else nullcontext():
+                from .unified_build import vision_rotary_device
+
                 self.text_encoder = MiniMaxH3Qwen3VLEncoder(
                     os.path.join(encoder_model_path, "text_encoder"),
                     device=self.device,
-                    load_model=rank < text_encoder_tp_size,
+                    load_model=load_encoder_weights,
                     encoder_group=self.text_encoder_group,
                     quant_config=self._record_component_quantization(
                         "text_encoder", _resolve_minimax_h3_text_encoder_quant_config(od_config.quantization_config)
                     ),
+                    vision_rotary_device=vision_rotary_device(od_config, self.device)
+                    if self._unified_weights
+                    else None,
                 )
-            if rank < text_encoder_tp_size:
+            cudnn_sdp = additional_config.get("text_encoder_cudnn_sdp", True)
+            if type(cudnn_sdp) is not bool:
+                raise ValueError(f"text_encoder_cudnn_sdp must be a bool, got {cudnn_sdp!r}")
+            self.text_encoder.cudnn_sdp = cudnn_sdp
+            if load_encoder_weights:
                 self.weights_sources.append(
                     DiffusersPipelineLoader.ComponentSource(
                         model_or_path=str(encoder_model_path),
@@ -1784,7 +1813,11 @@ class MiniMaxH3Pipeline(
             self.text_encoder_group = None
             self.text_encoder = None
             self._encoder_modules = []
-        legacy_manual_components = od_config.diffusion_offload_config is None and offload_streams_blocks(od_config)
+        legacy_manual_components = (
+            not self._unified_weights
+            and od_config.diffusion_offload_config is None
+            and offload_streams_blocks(od_config)
+        )
         # Preserve the legacy MiniMax-H3 low-residency path. The compact API
         # deliberately limits explicit component selection to dit/text_encoder,
         # so VAEs stay resident for new configurations.
@@ -1810,9 +1843,10 @@ class MiniMaxH3Pipeline(
                 lightvae_decoder_path=lightvae_decoder_path,
                 stack_decode_tiles=od_config.vae_stack_tiles,
                 quantization_config=od_config.quantization_config,
-                allow_decoder_compile=vae_compile_allowed(
-                    bool(od_config.enforce_eager),
-                    current_omni_platform,
+                allow_decoder_compile=(
+                    False
+                    if self._unified_weights
+                    else vae_compile_allowed(bool(od_config.enforce_eager), current_omni_platform)
                 ),
             )
             audio_vae_factory = partial(
@@ -1870,6 +1904,7 @@ class MiniMaxH3Pipeline(
         self._cache_dit_runtime = RequestScopedCacheDiTRuntime(self)
         self._latent_clip_cache = LatentClipCache(latent_cache_clips(od_config.additional_config))
 
+        declare_native_components(self)
         self.setup_diffusion_pipeline_profiler(
             enable_diffusion_pipeline_profiler=(od_config.enable_diffusion_pipeline_profiler)
         )
@@ -2001,6 +2036,8 @@ class MiniMaxH3Pipeline(
         self,
         weights: Iterable[tuple[str, torch.Tensor]],
     ) -> set[str]:
+        """Keep native DiT/Qwen mappings and report only genuinely owned writes."""
+
         def source_prefix(item: tuple[str, torch.Tensor]) -> str:
             name, _ = item
             prefix = name.partition(".")[0] + "."
@@ -2008,6 +2045,8 @@ class MiniMaxH3Pipeline(
                 return prefix
             raise ValueError(f"unexpected MiniMax-H3 weight {name!r}")
 
+        # Unified fuses adapters in the reader before invoking this writer.
+        legacy = not self._unified_weights
         loaded_with_prefix = set(getattr(self, "_file_backed_weight_names", ()))
         loaded_prefixes: set[str] = set()
         transformer_loaded: set[str] = set()
@@ -2021,11 +2060,11 @@ class MiniMaxH3Pipeline(
             if component is None:
                 raise ValueError(f"MiniMax-H3 component {prefix.removesuffix('.')!r} is disabled in this deployment")
             stream = ((name[len(prefix) :], tensor) for name, tensor in grouped_weights)
-            if prefix == "transformer." and self._vdn is not None:
+            if prefix == "transformer." and legacy and self._vdn is not None:
                 stream = self._vdn.apply(stream)
             if prefix == "transformer." and self._regenerate is not None:
                 stream = self._regenerate.apply(stream)
-            if prefix == "transformer." and self._fasth3 is not None:
+            if prefix == "transformer." and legacy and self._fasth3 is not None:
                 # Fuse before the model shards anything, which is also the only
                 # point where the checkpoint's fused QKV/MLP layouts are intact.
                 stream = self._fasth3.apply(stream)
@@ -2048,14 +2087,14 @@ class MiniMaxH3Pipeline(
         # file-backed offload). The text encoder uses the shared component
         # loader so online quantization and offload processing follow the same
         # path as the DiT.
-        for component_name in ("video_vae", "audio_vae", "latent_upscaler"):
+        for component_name in ("video_vae", "audio_vae", "latent_upscaler") if legacy else ():
             component = getattr(self, component_name, None)
             if component is None:
                 continue
             loaded_with_prefix.update(f"{component_name}.{name}" for name, _ in component.named_parameters())
-        if self._vdn is not None:
+        if legacy and self._vdn is not None:
             self._vdn.validate(transformer_loaded, self.transformer.vdn_parameter_names())
-        if self._fasth3 is not None:
+        if legacy and self._fasth3 is not None:
             # load_weights only warns on a parameter the model does not have, so
             # close the adapter against what the DiT actually consumed.
             self._fasth3.validate_fully_applied(transformer_loaded)
@@ -2361,15 +2400,20 @@ class MiniMaxH3Pipeline(
         torch.distributed.broadcast(output, src=group.ranks[0], group=group.device_group)
         return output
 
+    def _all_ranks_encode(self) -> bool:
+        return self._unified_weights and (self.text_encoder_tp_size > 1 or self._encoder_allgather)
+
     def _distribute_encode_inputs(
         self,
         ids: torch.Tensor | None,
         vision_kwargs: dict[str, torch.Tensor],
     ) -> torch.Tensor:
-        """Fan out encode inputs from encoder rank 0 to the encoder TP ranks.
+        """Distribute inputs only among ranks participating in encoding.
 
-        Mutates ``vision_kwargs`` in place so every encoder rank ends up with
-        the same vision tensors, and returns the broadcast ``input_ids``.
+        Rank zero supplies ``ids`` and optional image/video tensors in
+        ``vision_kwargs``. Update that mapping in place on every participant
+        and return the shared IDs. A missing rank-zero ID tensor raises
+        ``ValueError`` through the selected broadcast helper.
         """
         keys = ("pixel_values", "image_grid_thw", "pixel_values_videos", "video_grid_thw")
         key_dtypes = {
@@ -2380,6 +2424,18 @@ class MiniMaxH3Pipeline(
         }
         group = self.text_encoder_group
         device = self.device
+        if self._all_ranks_encode():
+            _, rank, _ = _dit_rank_world()
+            mask = _broadcast_tensor(
+                torch.tensor([key in vision_kwargs for key in keys], dtype=torch.long) if rank == 0 else None,
+                dtype=torch.long,
+                device=device,
+            )
+            ids = _broadcast_tensor(ids, dtype=torch.long, device=device)
+            for index, key in enumerate(keys):
+                if mask[index].item():
+                    vision_kwargs[key] = _broadcast_tensor(vision_kwargs.get(key), dtype=key_dtypes[key], device=device)
+            return ids
         if group.world_size == 1:
             if ids is None:
                 raise ValueError("encoder rank 0 must produce input ids")
@@ -2411,9 +2467,9 @@ class MiniMaxH3Pipeline(
         input_ids: torch.Tensor,
         vision_kwargs: dict[str, torch.Tensor],
     ) -> torch.Tensor:
-        if getattr(self, "_model_cpu_offload_modules", None):
-            # Invoke nn.Module.__call__ so the generic model-level offloader
-            # swaps the resident DiT and encoder.
+        """Enter the encoder root before any weight-dependent preparation."""
+        if self._unified_weights or getattr(self, "_model_cpu_offload_modules", None):
+            # Both offloaders enter through the module's forward hooks.
             return self.text_encoder(input_ids, **vision_kwargs)
 
         if self._uses_manual_component_offload(self.text_encoder):
@@ -2425,6 +2481,9 @@ class MiniMaxH3Pipeline(
         return self.text_encoder.encode_ids(input_ids, **vision_kwargs)
 
     def _uses_manual_component_offload(self, component: nn.Module) -> bool:
+        """Keep model-owned staging exclusive to legacy weight management."""
+        if self._unified_weights:
+            return False
         od_config = getattr(self, "od_config", None)
         if od_config is None:
             return False
@@ -2621,7 +2680,10 @@ class MiniMaxH3Pipeline(
         only after ``_prepare_minimax_h3_video_output`` has quantized it, so the
         early D2H copy carries ``uint8`` frames rather than the decoded floats.
         """
-        if not getattr(self, "_model_cpu_offload_modules", None):
+        if self._unified_weights:
+            if not getattr(self, "_release_stage_outputs", False):
+                return tensor
+        elif not getattr(self, "_model_cpu_offload_modules", None):
             return tensor
         if self._is_output_owner_rank():
             return tensor.cpu()
@@ -3234,6 +3296,7 @@ class MiniMaxH3Pipeline(
                 begin_step = offloader.begin_step if offloader is not None else None
             with self.progress_bar(total=len(inputs["sigmas_video"]) - 1) as progress:
                 video_rows, audio_rows = minimax_h3_denoise_loop(
+                    unified_weights=self._unified_weights,
                     sampler=inputs["sampler"],
                     model=transformer,
                     positive=branch,
@@ -3737,7 +3800,7 @@ class MiniMaxH3Pipeline(
                 if prepared is None:
                     raise ValueError("rank 0 must prepare MiniMax H3 text inputs")
                 if cache is not None:
-                    if self._text_encoder_uses_distributed_layerwise_offload():
+                    if self._unified_weights or self._text_encoder_uses_distributed_layerwise_offload():
                         cache.record_bypass()
                     else:
                         cache_key = self._prompt_embed_cache_key(prepared)
@@ -3776,7 +3839,10 @@ class MiniMaxH3Pipeline(
         hit = _broadcast_rank0_result(cached is not None, error)
         if not hit:
             encode_error = None
-            if rank < self.text_encoder_tp_size:
+            # Replicated TP=1 encoders can skip the forward on peers unless
+            # their weight hooks must participate in encoder AllGather.
+            all_ranks = self._all_ranks_encode()
+            if all_ranks or rank < self.text_encoder_tp_size:
                 # The encoder inputs and the encoder forward are rank-local work
                 # that the other DiT ranks wait for through the broadcasts below.
                 # An operator failure here (an Ascend tiling error, an OOM, a
@@ -3813,7 +3879,7 @@ class MiniMaxH3Pipeline(
             # the encoder: it is a collective, and the ranks that skipped the
             # encoder are exactly the ones that would otherwise wait in the
             # broadcast below for a rank that failed.
-            if self.text_encoder_tp_size > 1:
+            if all_ranks or self.text_encoder_tp_size > 1:
                 # More than one rank runs the encoder, so the failure can come
                 # from any of them and the rank-0-only broadcast would drop the
                 # failure of a non-zero encoder rank.
@@ -5215,6 +5281,7 @@ class MiniMaxH3Pipeline(
 
     @torch.no_grad()
     def forward(self, request: DiffusionRequestBatch) -> DiffusionOutput:
+        """Generate each requested seed and release earlier decoded outputs."""
         if len(request.prompts) != 1:
             raise OmniClientError("MiniMax H3 supports one request at a time")
         check_request_cancellation()
@@ -5225,6 +5292,7 @@ class MiniMaxH3Pipeline(
         check_request_cancellation()
         denoise_kwargs = self._denoise_kwargs(context)
         num_outputs = context["num_outputs"]
+        self._release_stage_outputs = num_outputs > 1
         upscale_target = context.get("latent_upscale")
         latent_refine = context.get("latent_refine")
         height, width = _minimax_h3_output_canvas(context, upscale_target)
@@ -5646,6 +5714,7 @@ class MiniMaxH3Pipeline(
     def post_decode(self, state: StepRequestState, **kwargs: Any) -> DiffusionOutput:
         """Unpack the denoised rows and run the joint video/audio VAE decode."""
         del kwargs
+        self._release_stage_outputs = False
         shape = state.extra[_STEP_SHAPE]
         video_latent, audio_latent = self._unpack_denoised_rows(
             state.extra[_STEP_BRANCH],

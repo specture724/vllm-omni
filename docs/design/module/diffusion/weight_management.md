@@ -120,9 +120,10 @@ catalog state to a pipeline. Keeping a catalog alive does not keep its pipeline
 alive. Discovered blocks, overlay bindings, and committed residency are each
 single-assignment. Overlay bindings require the declared shape and dtype.
 
-`loader/test_catalog.py` checks ownership on CPU and meta tensors.
-`loader/test_trap.py` exercises checkpoint read guards and cleanup.
-`loader/test_context_gpu.py` checks construction on a CUDA device.
+`tests/diffusion/weight_management/loader/test_catalog.py` exercises these
+contracts on CPU and meta tensors. Rule execution populates table identities and final dtype/layout metadata.
+Tensor output declarations and overlays populate the remaining catalog metadata
+in their own RFC units.
 
 `component_paths` returns canonical roots by role in declaration order, excluding
 components with no catalog tensors on this rank. `lora_target_paths` adds owned
@@ -130,7 +131,43 @@ components with no catalog tensors on this rank. `lora_target_paths` adds owned
 queries read committed booleans, including false for nonresident HSDP entries,
 and reject precommit reads. `execution_device` delegates to the distributed
 device resolver. Each catalog owns a generation counter starting at zero;
-`bump_weight_generation` advances it after a dynamic weight change.
+only dynamic slot writers advance it through `bump_weight_generation`.
+
+Cache-DiT and the concrete shared LoRA manager use these queries for target
+discovery. Native registry construction defers its settings until Loader has
+registered the catalog, then applies VAE settings to every selected VAE and SP
+hooks to every selected DiT before sealing construction. Legacy registry setup
+runs immediately. AR merged-LoRA discovery retains its original target list.
+The existing repeated-block query and role query provide the compile-selection
+seam for the postcommit compilation boundary below.
+
+The generic memory-format rules select by module type/path, configuration and
+execution platform, and preserve their strides through allocation and writing.
+Wan-specific rule tables and fast-path layout/restoration changes remain part
+of the excluded Wan model migration. This scope migrates only native H3 video;
+its in-memory AdaLN cache uses the committed generation binding below.
+External cache files and explicit AdaLN staging retain their profile guards.
+Dynamic LoRA now has a structure producer in `loader/overlay.py`. It resolves
+declared module roots through ordinary objects, discovers supported linears within
+each selected root, and preserves registered and declared aliases during wrapper
+installation, native writes, restoration, and failure cleanup. It wraps selected
+linears on meta, records canonical names, and declares slots
+outside the base manifest. Offloader commit binds the permanent slot tensors
+through the catalog's weak pipeline lookup. The shared manager uses those
+wrappers and tensors without rank growth or placement decisions. Adapter cache
+entries stay on CPU, and each activation or upload reset advances catalog weight
+generation once. Oversized or unwrapped adapters fail before slot writes.
+
+Fixed overlays use the same linear TP slicing and forward paths. Their A/B
+parameters and intrinsic scales enter the ordinary manifest, write coverage, content identity and
+target Units. `set_enabled(name, bool)` controls their output. The registry
+provides `ltx_phase` and `longcat_dmd` converters; the LTX and LongCat model
+callsites remain on their legacy paths. Loader temporarily exposes the same
+original base objects for native writes and restores wrappers before eval.
+`loader/test_overlay.py` covers construction, canonical source bindings, actual
+factor bytes and outputs, aliases, fixed enablement, and dynamic tensor/address
+stability. Public rank-option admission remains owned by the configuration task.
+`loader/test_query_api.py` covers the query contracts and both consumer modes.
 
 ## Structure construction boundary
 
@@ -142,302 +179,175 @@ Nested registrations carve inner module ownership. Buffer sources identify
 registered meta nonpersistent buffers, including component roots reached
 through ordinary objects.
 
-`loader/manifest.py` derives an expected manifest from canonical catalog
-entries. Each entry describes a strided storage extent, its aliases and whether
-finalization can replace it. A write group identifies tensors that need a
-single producer. The final manifest records their actual layout.
+`UnifiedLoader.build_structure()` uses the existing native registry constructor
+or custom pipeline resolver without a device or sleep-pool context. It applies
+typed `StructureFacts`, checks meta parameters and derived meta attributes,
+checks retained read violations, and assembles catalog metadata before sealing.
+Rule-produced component metadata enters `build_catalog` through typed inputs.
+Ownership and dtype diagnostics remain deferred until planning.
 
-`loader/checkpoint.py` inspects checkpoint metadata. `loader/rules/` supplies
-versioned loading rules for HF components, including UMT5. The Diffusers
-structure adapter reads the model index and constructs weight-bearing
-components from configuration. `loader/test_context.py` and
-`loader/test_manifest.py` cover the construction and manifest boundaries.
+HF dispatch reads JSON and constructs from configuration. It resolves AutoModel
+classes before checking their concrete rule tables. Tokenizers, schedulers,
+processors, and configuration classes keep their normal calls. Missing tables
+fail with the class name and generation command. Loading quantizers and
+unsupported loading-mechanism arguments fail before construction.
 
-## Local host observations
+Both transformer helper functions retain their linear replacement and other
+setup statements. D06 suppresses only their eager parameter initialization
+during CONSTRUCT. Legacy prefetch retry behavior remains unchanged.
 
-`host/` owns the Linux factory and frozen, picklable local records (RFC #9876,
-03-1). Every `local_record()` call rereads boot, namespace and memory-cgroup
-identities, probes memfd sealing with a locally closed descriptor, and samples
-capacity. Missing identity or capability disables sharing with reasons.
-Capacity is the minimum limited-ancestor headroom plus reclaimable active and
-inactive file pages, preferring v1 memory on hybrid systems and falling back to
-MemAvailable when no finite level is readable. Mount roots bound discovery and
-ancestor traversal. Discovery skips unsafe candidate roots and roots outside the
-process path so a later visible mount can identify the exact cgroup directory.
-Process paths and mountpoints still reject parent traversal. No visible mount
-disables sharing with a reason. `host/test_record.py` covers these contracts on CPU.
-The factory holds no system resources. The basic H3 profile validates a configured
-deployment identity or proposes a replica-local ID. `host/layout.py` packs local
-host tensors by component and dtype with canonical name ordering. Aliases share
-one extent. Strides and storage spans are preserved in tensor records and fixed
-JSON headers. BF16, F16, and F32 contiguous files have safetensors headers.
-Unsupported safetensors dtypes retain private layout metadata and report the
-fallback reason.
+The structure factory does not imply a complete loading implementation.
+Unavailable quantization, dynamic-adapter, and overlay producers fail explicitly.
+Dense native safetensors use the preflight and materialization paths below.
+Other unsupported loading producers fail explicitly; construction alone does
+not establish that a model's native sources and writers are available.
 
-Local layout eligibility requires nonempty local content, final local shapes,
-supported safetensors dtypes, and no finalization replacements in the expected
-manifest. Eligible fingerprints contain 32 hexadecimal characters. Ineligible
-local layouts append `/private`; layouts without local files use an empty
-fingerprint. The fingerprint describes physical local layout and excludes runtime
-capacity, local observations, and producer assignments. `share_plan()` groups
-eligible equal content using confirmed topology and deployment scope. An
-unscoped singleton or unavailable local identity uses private storage.
+The five Loader test seams cover context, traps, model-facing APIs, HF entry,
+and registry construction. The support matrix records actual construction,
+failure locations, missing rules, completeness diagnostics, and component roles.
+Missing resources are recorded as `not_attempted` / `missing_resource`; they
+are not runtime support failures. Actual construction failures retain their
+diagnostics. The matrix adds no
+migrated flag and does not imply GPU correctness or output parity.
 
-`flatten_shard_unit()` is the shared pure host and Offloader partition rule.
-It sorts dtype groups and canonical names, preserves storage extents, and rounds
-each rank's segment to an element boundary. Its records contain no backend
-alignment. Host shard layouts place each Unit/dtype group on separate pages using
-`max(4096, mmap.PAGESIZE)`. Offloader device alignment remains a separate concern.
-Component reservations preserve Unit plan order and retain canonical tensor and
-alias metadata. A component can have both local use Units and sharded streaming
-Units. Thin components reject replacements anywhere in that component's expected
-entries. `bind_groups()` checks actual process-group size and local rank
-against the estimates before marking the layout bound.
+`loader/matrix.py` accepts explicit resource expectations for cases that must
+construct weight-bearing components. Those expectations detect deferred-only
+constructors without changing Loader's valid tensorless-rank behavior.
+The tracked resource manifest records provenance. The [support matrix](../../../user_guide/diffusion/weight_management_support_matrix.md)
+is rendered deterministically from the recorded results and provenance; its
+equality test does not replace actual constructor runs. Native H3 metadata
+preparation is separate from tiny checkpoint payload generation. Available
+metadata resources can be rerun with `OFFLOADER_MATRIX_RESOURCE_ROOT`,
+`MINIMAX_H3_NATIVE_FIXTURE`, and `UPDATE_STRUCTURE_MATRIX=1` through
+`tests/diffusion/weight_management/loader/test_matrix_resources.py`. Then run
+`python tools/weight_management/render_support_matrix.py`.
+ A frozen baseline identifies
+pre-existing registry names with unresolved construction. Registry additions
+must supply checkpoint-free resources and construct successfully. The baseline
+hash prevents adding a new unsupported name through an artifact refresh.
 
-Capacity terms include pages covering each rank's shard intervals, the largest
-padded thin Unit plus the two largest page-rounded tensor storage extents across
-thin Units, and complete full-then-trim reservations. Logical tensor and Unit byte
-sizes remain unchanged. Physical admission rounds each incomplete tensor's storage
-extent up to a base page. An intersecting tensor covers at least one retained page,
-so its eligible unowned pages occupy no more than that rounded extent. Staging
-reserves two 256 MiB buffers when host Units exist. The transient bound includes
-the largest host tensor. The thin cold bound also requires the two-destination
-writer limit described below. Layout geometry alone does not establish that bound.
+## Diffusers structure construction
 
-`host/shard_storage.py` owns one anonymous `MAP_NORESERVE`, `MADV_DONTFORK`,
-`MADV_NOHUGEPAGE` reservation per sharded component. Checked advice precedes
-buffer export; failure releases the mapping and aborts allocation. Disabling
-transparent huge pages keeps physical allocation within the base-page capacity
-terms above. Private local and shared file mappings retain their existing THP
-policy. Creating strided views does not touch payload pages. Thin wholly outside
-extents are meta. Intersecting extents retain full
-views. Full-then-trim initially exposes every tensor as a full CPU view.
-`CompositeHostStorage` owns shards alongside shared local files or private local
-fallback. A local waiter and a rank with no local content still allocate their
-own private shards. The outer owner verifies the complete host-name union before
-sealing its shard, private local, and shared local storage in that order.
+`loader/diffusers.py` reads `model_index.json` and resolves the existing pipeline
+class selection. Weight-bearing HF components use configuration constructors,
+checked-in rules and declared sources. Tokenizers, schedulers, image processors
+and configuration objects retain their ordinary metadata loaders. Components
+are declared at `_pipeline.<key>` with roles selected from the index key.
 
-Thin completion notifications accumulate eligible unowned base-page bytes once
-per canonical name. Credit is the sum of the queued page interval lengths, which
-can exceed the tensor's logical out-of-owned bytes. One pending list spans all thin
-components. At the largest padded thin Unit's byte threshold, the writing thread
-synchronously discards queued
-pages covering completed extents, excluding every page containing owned bytes.
-Each dtype group occupies separate pages, so outward rounding cannot discard
-owned bytes in a neighboring group. Within a group, the two possible boundary
-tensors have eligible pages on opposite sides of the retained owned pages. Their
-intervals are disjoint, so canonical completion tracking prevents double credit
-without a page registry. Partial writes receive no credit.
-The native write tracker admits at most two real sharded host destinations in
-flight globally, including incomplete destinations and the next operation's
-destinations. A third raises a retained `WriteError` before executing the write
-or reading its lazy payload, even if that write would complete a whole tensor.
-This conservatively includes fully owned tensors. Meta targets, nonsharded
-targets, and quantization device preweights do not count. Custom writers must
-finish existing partial destinations before starting a third. Unit ordering
-alone cannot enforce this contract for arbitrary interleaved partial writers.
-Together with synchronous reclamation, this bounds extra retained shard pages
-by the threshold plus two largest page-rounded tensor extents. This corrects the
-raw-byte accounting in RFC #9876 sections 4.3, 4.6, and 9.2 to satisfy its physical
-memory bound. Source buffers are separate transient demand.
-Seal flushes all eligible pages, including Loader-approved missing completions.
-The Loader remains responsible for semantic completeness. Discard failures abort
-startup. Retained pages preserve owned bytes and segment padding. Discarded
-anonymous pages read zero. Sealed ranges expose one owned interval per nonempty
-dtype group in shared flatten order, with mapping kind `shard`.
+The constructor receives only accepted options from the index and pipeline
+utility hooks. The adapter attaches post-load settings, component evaluation,
+call arguments, VAE slicing/tiling and attention selection without device moves
+or Diffusers offload hooks. Unified permits the structured offload configuration;
+all other adapter restrictions remain. Omni quantization and Diffusers
+`quantization_config`, `device_map` and `dduf_file` fail before component loading.
 
-Full-then-trim seal accepts declared changed replacements using their final shape,
-dtype, and stride. It recomputes Units through `flatten_shard_unit`, rejecting
-growth in padded Unit bytes, owned-covering host pages, aligned device shard
-slots, or component reservation bytes. Individual tensors may grow within those
-aggregate limits and the admitted transient-byte bound. New virtual reservations
-receive only owned intervals from the final live tensors. Copying avoids a second
-full physical model. Live canonical and alias objects rebind before old pages are
-discarded. Offloader commit rechecks ring, shard-slot and use demand, then
-rebuilds final device views over the prepared fixed allocations.
+The existing Reader and Writer own preflight, completeness, final bytes and
+finalization. The legacy full-pipeline pretrained loader remains unchanged and
+fingerprinted. This framework path adds no model migration; weight-bearing
+classes still require validated rule tables. `loader/test_diffusers_pipeline.py`
+checks actual local Diffusers/Transformers components through the full lifecycle,
+including output, source coverage, roles, nonweights and legacy guard behavior.
 
-`host/test_shard_storage.py` checks real Linux residency and private bytes, zero
-readback, partial and duplicate notifications, global threshold reclamation,
-strided and empty targets, alias relayout, growth rejection, fork guards, exporter
-lifetimes, allocation cleanup, and mixed ownership through the real manager and
-election. Synthetic shard coordinates and final manifests establish the host
-backend contract. `loader/test_bounded_loading.py` additionally drives public
-Loader preflight/write/finalize with real native H3 packed QKV loaders, adversarial
-file/source and Unit order, multiple components and dtypes, exact owned bytes and
-aliases, payload-read counts, and mincore/smaps sampling before discarded-page
-readback. It also rejects a third partial or whole write before touching its
-destination. These CPU checks do not establish GPU registration, AllGather
-execution, or full H3 inference parity.
+## HF rule tables
 
-The direct-worker ID path validates 32 lowercase hexadecimal characters before
-topology exchange. `StageRuntime` generates one ID per runtime lifetime and
-propagates it through local startup and master registration before diffusion
-process construction. Headless replicas reject a conflicting configuration ID.
-The internal configuration field survives worker serialization and deepcopy.
-An unset ID produces a replica-local, unscoped HWM proposal. The
-[stage runtime contract](../stage_runtime.md) owns this propagation;
-`tests/engine/test_diffusion_deployment_id.py` and
-`host/test_deployment_id.py` cover it on CPU.
+`loader/rules/types.py` defines frozen `RuleTable` records. The registry has one
+checked-in `TABLE` per class; callers may pass a table, registered class name, or
+qualified table object. Each table pins its validated library versions. A version
+mismatch or unvalidated draft fails construction. Content identity includes the
+class, table version, all rule fields, and pinned library versions. Component
+content identities also include the declared JSON configuration and construction
+dtype because initializer values and intermediate rounding can depend on them.
 
-Whole-content sharing plans and `resolve_roles()` are pure. Each representative
-atomically binds an abstract Unix `SOCK_SEQPACKET` name or adopts an authenticated
-external writer. Roles stay fixed after collection. Local members of this
-replica's writer are producers; external replicas are waiters. Independent-set
-election failures select private copies before admission.
-Coupled TP sets fail the replica before allocation if their selected owner cannot
-complete the election; they never retry as private copies. Election records carry
-each rank's exact demand and fresh capacity observation.
+Construction uses table dtype rules, parameter ties, runtime dtype selections,
+and conditional memory formats to establish final meta layouts. Runtime dtype
+conditions use the execution device's platform type. Preserved/runtime fp32
+parameters reject quantization methods through deferred catalog diagnostics;
+planning reports the affected module and method. Qualified post-construction
+callbacks run during HF dispatch before source declaration.
 
-Point 1 also carries immutable Loader-declared `WriteGroup` values and exact
-local-backend canonical names. Groups identify outputs that must have one
-producer and may declare a real TP collective. This scheduling metadata has its
-own digest and does not alter content or physical-layout fingerprints. HWM
-rejects groups split between local host and other targets. Uncovered dense
-outputs form singleton groups. After election, HWM accounts for fixed TP cohort
-assignments first. It assigns the remaining groups in descending order of final
-bytes to the least loaded producer, breaking ties by group name and member order.
-The estimate excludes checkpoint conversions and runtime compute costs.
+Buffer dtype and memory-format rules retain object aliases across declaration
+boundaries. Construction compares each alias's final dtype and stride, including
+unselected aliases and native declarations. Conflicting requirements fail before
+buffer rebinding. Compatible aliases share one converted tensor.
 
-For local TP-dependent outputs, sharing identity also includes the opaque input
-identities of their complete TP tile. The physical layout fingerprint is unchanged.
-After gathering fingerprints, TP edges connect provisional whole-rank ShareSets.
-Any component touching a private or nonlocal materializer becomes private before
-election, including unrelated files in each affected whole-rank set. Admission
-charges each affected rank's complete local bytes and transient. Collectives with
-no local shared outputs leave unrelated sets eligible. The existing pure producer
-solver also checks placement feasibility before election. A component without an
-exact single-writer cover becomes private, including repeated vertices inside a
-TP tile or unequal numbers of physical TP slice copies. Unrelated components stay
-eligible. Repeated equivalent SP/CFG/DP tiles remain shareable and are deduplicated
-only in the anchor contract.
+The reader applies regex ignore patterns and ordered regex renames, ordered source-pattern merges,
+and naturally ordered stacks to metadata/lazy tensors. Later declared sources
+win duplicate keys before conversion. Merges and stacks retain bounded lazy view
+plans. Downstream TP slices or copying reshapes read only covered source runs in
+65,536-element tiles, and copying into meta targets reads no payload. Direct
+checkpoint fp32 and stage-rounded fp32 retain different conversion sequences.
 
-Each remaining TP component has one abstract-socket anchor on the host of its
-lexicographically first physical ShareSet. Its normalized contract removes repeated
-SP/CFG/DP tiles and retains physical placement, TP coordinates, group declarations,
-and source dependencies. A fresh rank-0 startup identity is propagated at point 0;
-it is excluded from sharing identities. The bounded `point1_cohorts` replica round
-propagates the anchor's owner to every host before perSet listeners bind. Only the
-selected startup may bind, while consumers strictly connect to that owner. PerSet
-HELLO/STATUS authenticate both component digest and owner startup identity using
-protocol version 1. The provisional component digest is folded once into each
-final logical sharing identity. Different TP placement graphs are different eligible sharing sets and
-admit independent copies, including overlapping physical slices. The selected
-startup epoch derives a separate bounded data endpoint and never enters content,
-physical layout or logical sharing identity. An old epoch's surviving listener
-therefore cannot block reconstruction or satisfy a new epoch's connection.
-Missing listeners and owner death fail dependent startup at election, connection
-or finalization boundaries; failures propagate at the next replica confirmation.
-The anchor follows Election-to-Storage ownership and closes locally without a
-collective. No TP declarations means the original confirmation rounds remain.
+The writer applies transpose, reshape, weight-normalization folding, and qualified
+custom transforms before the single tracked final-storage copy. Device transforms
+run on the execution device; meta destinations use validated metadata.
+`BufferSource` dtype validation uses planned rule metadata. Sources without a
+rule table require the exact file header dtype. Indivisible
+custom and weight-normalization transforms defer payload work until one target
+is copied, so their outputs cannot accumulate across the component. Custom
+transforms must support meta tensors for header-only preflight. Finalization
+initializes only wholly unwritten rule-declared parameters under the same write
+tracker, then verifies canonical/alias bindings before sealing storage. Unwritten
+parameters without an initializer still fail startup.
 
-For declared TP groups, the pure assignment helper uses confirmed group presence,
-local placement, and the independent SP/PP/CFG/DP coordinates to select complete
-TP cohorts. Private and independent device/shard materializers force selection;
-external local-host waiters forbid it. Every locally produced sharing set must
-have one writer. Coupled election gives equivalent replicas one startup owner
-before this exact-cover assignment. Actual online-quantization/TP numerical gates
-remain separate integration evidence.
+The initial generic table covers `transformers.UMT5EncoderModel`, the concrete
+class named in RFC #9875 section 6. Its tiny configuration lives under
+`loader/rules/configs/`. Native H3 keeps its existing custom encoder and writers.
+`tests/diffusion/weight_management/loader/rules/test_rule_tables.py` parametrizes
+all registry tables and compares actual `save_pretrained`/`from_pretrained` state
+against resident UnifiedLoader writes at fp32, bf16, and fp16, including names,
+shapes, dtypes, strides, bytes, buffers, and object aliases. Transformers 5.22.0
+applies UMT5's ordinary keep-fp32 metadata only in fp16; the table records that
+stage-dtype condition explicitly rather than consulting class metadata at runtime.
+`test_execution.py` covers real safetensors, default and TP loaders, exact source
+read selections, meta targets, transforms, initializers, and deferred dtype errors.
+These tests do not establish another model's migration or GPU inference parity.
 
-`host/test_coupled_plan.py` verifies TP source dependencies, normalized copy counts,
-private eligibility closure and capacity accounting. `host/test_coupled_election.py`
-uses real Gloo groups, Linux sockets and sealed memfds across two logical hosts on
-one machine. It verifies complete producer tiles, scalar MAX traces, concurrent
-replicas, late consumers, independent incompatible placement and owner death.
-`host/test_coupled_epoch.py` checks reconstruction while an older sealed listener
-survives. These logical hosts do not establish cross-machine networking or full
-H3 quantization behavior.
+`python -m vllm_omni.diffusion.weight_management.loader.rules.generate <cls>`
+prints a local class-metadata draft. It derives ties, ignored keys, fp32 patterns,
+and supported transformers conversion records, and marks unsupported conversions
+for manual translation. Drafts have no validation versions and cannot load until
+actual pretrained comparisons establish their checked-in versions and rules.
 
-`CompositeHostStorage` creates one sealable memfd per component/dtype file on the
-coordinator. Other producers initially allocate metadata only. `connect_writer()`
-authenticates their rank, stage and PID against Topology and `SO_PEERCRED`, then
-grants the existing file descriptors with a group-control digest. Only assigned
-tensor views are writable; all other targets are meta. Producer computation and
-direct writes can proceed concurrently on disjoint outputs. External replicas
-receive no writable grants and map no weight backing before seal. Writable file
-descriptors are not sub-file byte ACLs; the public target API limits ownership.
+## Legacy comparison baseline
 
-Protocol version 1 bounds packets to 64 KiB and 64 descriptors. Grants contain
-control digests and file metadata, not model-sized output-name lists. The
-selector listener serves other clients while producers compute or quiesce.
-Before sealing, every member reopens descriptors read-only, maps RO with
-`MADV_DONTFORK`, and swaps all canonical/alias live objects to final views without
-changing identity, subclass or loader metadata. Exported memoryviews prevent
-closing an mmap still retained by a writable tensor. Members drop all RW views
-and mappings, verify their local inode has no writable mapping, and report
-quiescence. The coordinator bounds this completion phase, checks final digests,
-and applies all four kernel seals only after every member is quiescent.
-A producer failure, timeout, retained RW mapping or seal error poisons startup.
+`tests/diffusion/weight_management/baseline/` exports `compare_against_legacy`
+and `export_legacy_hashes`. Each load runs in a separate subprocess. Legacy uses
+the normal pipeline loader without offload. Unified uses the complete resident
+startup with no policy and rejects any nonempty host allocation layout. This
+real empty resident runtime supplies the no-host-allocation semantics of the RFC's
+comparison doubles. The worker currently supports one rank on CPU or CUDA.
+Actual fixed H3 video structures require real checkpoints and GPU validation;
+the generated tiny fixture is an independent family, not a native H3 model.
 
-Only sealed read-only descriptors reach HANDOFF. Receivers verify UID, access,
-CLOEXEC, all seal bits, exact file keys/sizes, fixed headers and the shared final
-digest before rebinding. Producers also verify final inode identity. Read-only
-reopen precedes sealing for kernels before 6.7. Election resources transfer only
-after successful local allocation. Memfd/mapping/reopen/seal operations use the
-injectable SysApi boundary; allocation and reopen fault points are wired.
-`host/test_shared_storage.py` exercises the production manager/storage with two
-producers and an external consumer, disjoint direct writes, one backing inode,
-RO/seal checks, late handoff, producer death, owner-exit survival and cleanup.
-These CPU proofs do not establish H3 output parity or sharing performance.
+Snapshots include module paths/classes, parameters, persistent and nonpersistent
+buffers, and explicit external module/data paths. Unified component declarations
+extend those roots. H3 metadata includes VAE remote trees and the plain fp32
+vision rotary `_inv_freq` attribute. Effective configuration, module configuration,
+quantization metadata, and video normalization metadata accompany the tensors.
+Adaptive tiling is not executed during this load-only comparison.
 
-Private storage uses anonymous process-private mappings with `MADV_DONTFORK`.
-The Loader receives strided canonical CPU views during writing. Seal checks
-complete writes, metadata and every live alias binding before exposing Unit
-ranges. Service never writes weights back. Close drops local references; a live
-tensor retains its mapping until its final owner releases it. Calls after close
-or from a forked child fail. Host mappings use native Linux mapping calls without
-CPython's hidden duplicate descriptors. Their actual buffer exporters retain the
-mapping through derived tensors, and their final release unmaps only in the
-creating process. Retained writable exports still prevent writer sealing.
+SHA256 covers logical tensor values in row-major order through at most 65,536
+elements per compact CPU tile. Byte views preserve bfloat16 and float8. Tensor
+strides and storage offsets are separate fields. Hashes exclude unused storage
+gaps. Object alias relations are distinct from shared untyped-storage relations;
+the latter include disjoint views and do not claim overlap. Empty storages have
+no shared-storage relation. No numerical tolerance is applied.
 
-The first manager installs Python fork hooks once. One process registry covers
-memory-file, listener, accepted-peer, waiter, received, duplicate, wakeup and
-selector descriptors. Creation, receive registration and native-owner close are
-atomic relative to fork. Socket readiness waits run outside the registry lock.
-Child cleanup closes and invalidates native owners without acquiring listener
-locks or joining vanished threads. Later cleanup cannot close a reused child
-descriptor or unmap a reused DONTFORK address. Direct forks from native extensions
-that bypass Python's hooks remain unsupported. Finalization replacements are unsupported in this
-native profile and fail in preflight before any mapping is allocated.
+JSON requests, snapshots, logs, return codes, and comparison differences use
+separate files. Imported loader/writer paths and before/after source hashes
+accompany each snapshot. Existing mode evidence, including failed logs, cannot
+be overwritten. A saved legacy
+snapshot can be reused only for the same family, checkpoint, overrides, and
+device. Checkpoint immutability remains the caller's responsibility.
+`ComparisonException` requires a scoped path pattern, field, reason, and umbrella
+gate reference. The exception inventory is empty. Load failures propagate.
 
-Pure admission uses fixed election roles and the minimum collected capacity
-observation per machine. It counts one local allocation per sharing set produced
-by this replica, every private allocation, and every rank's shard, cold-extra,
-and staging bytes. Transients count for all local producers and private ranks,
-including ranks materializing shards while waiting for external local weights.
-External storage adds no local allocation. Each unsealed external sharing set
-subtracts its remaining unallocated bytes once from observed capacity. Admission
-runs before allocation without system reads. Missing observations produce one
-warning per machine. Allocation requires the admitted layout and
-election and succeeds at most once per manager.
-
-## Offload policy and placement
-
-`policy.py` parses presets and explicit policies. Name selectors override role
-selectors, and a null entry excludes a component. `policy/test_policy_parse.py`
-and `policy/test_resolve_selection.py` cover parsing and selector precedence.
-
-## Repeated-block discovery
-
-Planning validates explicit repeated containers and discovers automatic containers
-for every present non-HSDP component, including unselected and no-policy entries.
-Discovery uses the live pipeline's registered module graph and catalog ownership.
-It excludes carved subtrees and uses final strided tensor extents, including quant
-outputs and fixed overlays. Canonical tensor membership counts aliases once even
-when a binding outside a candidate is tied to a binding inside it.
-
-Automatic candidates are ModuleLists, including subclasses, with at least two
-positive-sized registered elements of one Python class with an executable forward.
-The component-wide largest candidate element defines the inclusive quarter-size
-threshold. Output follows root and child registration order. Qualified containers
-suppress nested output; other registered containers remain traversable.
-
-## Pure placement planning
-
-`offload/planner.py` checks catalog completeness before selecting transferable
-units. It combines policy, repeated blocks and topology into a placement plan
-and host requests. Tied tensors share ownership. Planning allocates no device
-buffers and installs no hooks. `offload/test_discovery.py` exercises block
-discovery and aliases.
+`loader/fingerprints.py` inventories the initial native H3 readers and converters,
+including notes for optional legacy-only profiles. It does not inventory other
+families. Fingerprints dedent source and hash its AST without source locations,
+comments, whitespace, or leading module/class/function docstrings. Other strings
+remain significant. Empty type-parameter fields are omitted across Python AST
+versions. Tests recompute the checked-in digests from imported source.
 
 ## Native checkpoint preflight
 
@@ -801,6 +711,267 @@ counts actual source, allocation and quantizer elements across thin owners and
 checks physical padding inversion without per-element index allocations. These tests do not establish
 full-model shared quantized inference or performance.
 
+## Local host observations
+
+`host/` owns the Linux factory and frozen, picklable local records (RFC #9876,
+03-1). Every `local_record()` call rereads boot, namespace and memory-cgroup
+identities, probes memfd sealing with a locally closed descriptor, and samples
+capacity. Missing identity or capability disables sharing with reasons.
+Capacity is the minimum limited-ancestor headroom plus reclaimable active and
+inactive file pages, preferring v1 memory on hybrid systems and falling back to
+MemAvailable when no finite level is readable. Mount roots bound discovery and
+ancestor traversal. Discovery skips unsafe candidate roots and roots outside the
+process path so a later visible mount can identify the exact cgroup directory.
+Process paths and mountpoints still reject parent traversal. No visible mount
+disables sharing with a reason. `host/test_record.py` covers these contracts on CPU.
+The factory holds no system resources. The basic H3 profile validates a configured
+deployment identity or proposes a replica-local ID. `host/layout.py` packs local
+host tensors by component and dtype with canonical name ordering. Aliases share
+one extent. Strides and storage spans are preserved in tensor records and fixed
+JSON headers. BF16, F16, and F32 contiguous files have safetensors headers.
+Unsupported safetensors dtypes retain private layout metadata and report the
+fallback reason.
+
+Local layout eligibility requires nonempty local content, final local shapes,
+supported safetensors dtypes, and no finalization replacements in the expected
+manifest. Eligible fingerprints contain 32 hexadecimal characters. Ineligible
+local layouts append `/private`; layouts without local files use an empty
+fingerprint. The fingerprint describes physical local layout and excludes runtime
+capacity, local observations, and producer assignments. `share_plan()` groups
+eligible equal content using confirmed topology and deployment scope. An
+unscoped singleton or unavailable local identity uses private storage.
+
+`flatten_shard_unit()` is the shared pure host and Offloader partition rule.
+It sorts dtype groups and canonical names, preserves storage extents, and rounds
+each rank's segment to an element boundary. Its records contain no backend
+alignment. Host shard layouts place each Unit/dtype group on separate pages using
+`max(4096, mmap.PAGESIZE)`. Offloader device alignment remains a separate concern.
+Component reservations preserve Unit plan order and retain canonical tensor and
+alias metadata. A component can have both local use Units and sharded streaming
+Units. Thin components reject replacements anywhere in that component's expected
+entries. `bind_groups()` checks actual process-group size and local rank
+against the estimates before marking the layout bound.
+
+Capacity terms include pages covering each rank's shard intervals, the largest
+padded thin Unit plus the two largest page-rounded tensor storage extents across
+thin Units, and complete full-then-trim reservations. Logical tensor and Unit byte
+sizes remain unchanged. Physical admission rounds each incomplete tensor's storage
+extent up to a base page. An intersecting tensor covers at least one retained page,
+so its eligible unowned pages occupy no more than that rounded extent. Staging
+reserves two 256 MiB buffers when host Units exist. The transient bound includes
+the largest host tensor. The thin cold bound also requires the two-destination
+writer limit described below. Layout geometry alone does not establish that bound.
+
+`host/shard_storage.py` owns one anonymous `MAP_NORESERVE`, `MADV_DONTFORK`,
+`MADV_NOHUGEPAGE` reservation per sharded component. Checked advice precedes
+buffer export; failure releases the mapping and aborts allocation. Disabling
+transparent huge pages keeps physical allocation within the base-page capacity
+terms above. Private local and shared file mappings retain their existing THP
+policy. Creating strided views does not touch payload pages. Thin wholly outside
+extents are meta. Intersecting extents retain full
+views. Full-then-trim initially exposes every tensor as a full CPU view.
+`CompositeHostStorage` owns shards alongside shared local files or private local
+fallback. A local waiter and a rank with no local content still allocate their
+own private shards. The outer owner verifies the complete host-name union before
+sealing its shard, private local, and shared local storage in that order.
+
+Thin completion notifications accumulate eligible unowned base-page bytes once
+per canonical name. Credit is the sum of the queued page interval lengths, which
+can exceed the tensor's logical out-of-owned bytes. One pending list spans all thin
+components. At the largest padded thin Unit's byte threshold, the writing thread
+synchronously discards queued
+pages covering completed extents, excluding every page containing owned bytes.
+Each dtype group occupies separate pages, so outward rounding cannot discard
+owned bytes in a neighboring group. Within a group, the two possible boundary
+tensors have eligible pages on opposite sides of the retained owned pages. Their
+intervals are disjoint, so canonical completion tracking prevents double credit
+without a page registry. Partial writes receive no credit.
+The native write tracker admits at most two real sharded host destinations in
+flight globally, including incomplete destinations and the next operation's
+destinations. A third raises a retained `WriteError` before executing the write
+or reading its lazy payload, even if that write would complete a whole tensor.
+This conservatively includes fully owned tensors. Meta targets, nonsharded
+targets, and quantization device preweights do not count. Custom writers must
+finish existing partial destinations before starting a third. Unit ordering
+alone cannot enforce this contract for arbitrary interleaved partial writers.
+Together with synchronous reclamation, this bounds extra retained shard pages
+by the threshold plus two largest page-rounded tensor extents. This corrects the
+raw-byte accounting in RFC #9876 sections 4.3, 4.6, and 9.2 to satisfy its physical
+memory bound. Source buffers are separate transient demand.
+Seal flushes all eligible pages, including Loader-approved missing completions.
+The Loader remains responsible for semantic completeness. Discard failures abort
+startup. Retained pages preserve owned bytes and segment padding. Discarded
+anonymous pages read zero. Sealed ranges expose one owned interval per nonempty
+dtype group in shared flatten order, with mapping kind `shard`.
+
+Full-then-trim seal accepts declared changed replacements using their final shape,
+dtype, and stride. It recomputes Units through `flatten_shard_unit`, rejecting
+growth in padded Unit bytes, owned-covering host pages, aligned device shard
+slots, or component reservation bytes. Individual tensors may grow within those
+aggregate limits and the admitted transient-byte bound. New virtual reservations
+receive only owned intervals from the final live tensors. Copying avoids a second
+full physical model. Live canonical and alias objects rebind before old pages are
+discarded. Offloader commit rechecks ring, shard-slot and use demand, then
+rebuilds final device views over the prepared fixed allocations.
+
+`host/test_shard_storage.py` checks real Linux residency and private bytes, zero
+readback, partial and duplicate notifications, global threshold reclamation,
+strided and empty targets, alias relayout, growth rejection, fork guards, exporter
+lifetimes, allocation cleanup, and mixed ownership through the real manager and
+election. Synthetic shard coordinates and final manifests establish the host
+backend contract. `loader/test_bounded_loading.py` additionally drives public
+Loader preflight/write/finalize with real native H3 packed QKV loaders, adversarial
+file/source and Unit order, multiple components and dtypes, exact owned bytes and
+aliases, payload-read counts, and mincore/smaps sampling before discarded-page
+readback. It also rejects a third partial or whole write before touching its
+destination. These CPU checks do not establish GPU registration, AllGather
+execution, or full H3 inference parity.
+
+The direct-worker ID path validates 32 lowercase hexadecimal characters before
+topology exchange. `StageRuntime` generates one ID per runtime lifetime and
+propagates it through local startup and master registration before diffusion
+process construction. Headless replicas reject a conflicting configuration ID.
+The internal configuration field survives worker serialization and deepcopy.
+An unset ID produces a replica-local, unscoped HWM proposal. The
+[stage runtime contract](../stage_runtime.md) owns this propagation;
+`tests/engine/test_diffusion_deployment_id.py` and
+`host/test_deployment_id.py` cover it on CPU.
+
+Whole-content sharing plans and `resolve_roles()` are pure. Each representative
+atomically binds an abstract Unix `SOCK_SEQPACKET` name or adopts an authenticated
+external writer. Roles stay fixed after collection. Local members of this
+replica's writer are producers; external replicas are waiters. Independent-set
+election failures select private copies before admission.
+Coupled TP sets fail the replica before allocation if their selected owner cannot
+complete the election; they never retry as private copies. Election records carry
+each rank's exact demand and fresh capacity observation.
+
+Point 1 also carries immutable Loader-declared `WriteGroup` values and exact
+local-backend canonical names. Groups identify outputs that must have one
+producer and may declare a real TP collective. This scheduling metadata has its
+own digest and does not alter content or physical-layout fingerprints. HWM
+rejects groups split between local host and other targets. Uncovered dense
+outputs form singleton groups. After election, HWM accounts for fixed TP cohort
+assignments first. It assigns the remaining groups in descending order of final
+bytes to the least loaded producer, breaking ties by group name and member order.
+The estimate excludes checkpoint conversions and runtime compute costs.
+
+For local TP-dependent outputs, sharing identity also includes the opaque input
+identities of their complete TP tile. The physical layout fingerprint is unchanged.
+After gathering fingerprints, TP edges connect provisional whole-rank ShareSets.
+Any component touching a private or nonlocal materializer becomes private before
+election, including unrelated files in each affected whole-rank set. Admission
+charges each affected rank's complete local bytes and transient. Collectives with
+no local shared outputs leave unrelated sets eligible. The existing pure producer
+solver also checks placement feasibility before election. A component without an
+exact single-writer cover becomes private, including repeated vertices inside a
+TP tile or unequal numbers of physical TP slice copies. Unrelated components stay
+eligible. Repeated equivalent SP/CFG/DP tiles remain shareable and are deduplicated
+only in the anchor contract.
+
+Each remaining TP component has one abstract-socket anchor on the host of its
+lexicographically first physical ShareSet. Its normalized contract removes repeated
+SP/CFG/DP tiles and retains physical placement, TP coordinates, group declarations,
+and source dependencies. A fresh rank-0 startup identity is propagated at point 0;
+it is excluded from sharing identities. The bounded `point1_cohorts` replica round
+propagates the anchor's owner to every host before perSet listeners bind. Only the
+selected startup may bind, while consumers strictly connect to that owner. PerSet
+HELLO/STATUS authenticate both component digest and owner startup identity using
+protocol version 1. The provisional component digest is folded once into each
+final logical sharing identity. Different TP placement graphs are different eligible sharing sets and
+admit independent copies, including overlapping physical slices. The selected
+startup epoch derives a separate bounded data endpoint and never enters content,
+physical layout or logical sharing identity. An old epoch's surviving listener
+therefore cannot block reconstruction or satisfy a new epoch's connection.
+Missing listeners and owner death fail dependent startup at election, connection
+or finalization boundaries; failures propagate at the next replica confirmation.
+The anchor follows Election-to-Storage ownership and closes locally without a
+collective. No TP declarations means the original confirmation rounds remain.
+
+For declared TP groups, the pure assignment helper uses confirmed group presence,
+local placement, and the independent SP/PP/CFG/DP coordinates to select complete
+TP cohorts. Private and independent device/shard materializers force selection;
+external local-host waiters forbid it. Every locally produced sharing set must
+have one writer. Coupled election gives equivalent replicas one startup owner
+before this exact-cover assignment. Actual online-quantization/TP numerical gates
+remain separate integration evidence.
+
+`host/test_coupled_plan.py` verifies TP source dependencies, normalized copy counts,
+private eligibility closure and capacity accounting. `host/test_coupled_election.py`
+uses real Gloo groups, Linux sockets and sealed memfds across two logical hosts on
+one machine. It verifies complete producer tiles, scalar MAX traces, concurrent
+replicas, late consumers, independent incompatible placement and owner death.
+`host/test_coupled_epoch.py` checks reconstruction while an older sealed listener
+survives. These logical hosts do not establish cross-machine networking or full
+H3 quantization behavior.
+
+`CompositeHostStorage` creates one sealable memfd per component/dtype file on the
+coordinator. Other producers initially allocate metadata only. `connect_writer()`
+authenticates their rank, stage and PID against Topology and `SO_PEERCRED`, then
+grants the existing file descriptors with a group-control digest. Only assigned
+tensor views are writable; all other targets are meta. Producer computation and
+direct writes can proceed concurrently on disjoint outputs. External replicas
+receive no writable grants and map no weight backing before seal. Writable file
+descriptors are not sub-file byte ACLs; the public target API limits ownership.
+
+Protocol version 1 bounds packets to 64 KiB and 64 descriptors. Grants contain
+control digests and file metadata, not model-sized output-name lists. The
+selector listener serves other clients while producers compute or quiesce.
+Before sealing, every member reopens descriptors read-only, maps RO with
+`MADV_DONTFORK`, and swaps all canonical/alias live objects to final views without
+changing identity, subclass or loader metadata. Exported memoryviews prevent
+closing an mmap still retained by a writable tensor. Members drop all RW views
+and mappings, verify their local inode has no writable mapping, and report
+quiescence. The coordinator bounds this completion phase, checks final digests,
+and applies all four kernel seals only after every member is quiescent.
+A producer failure, timeout, retained RW mapping or seal error poisons startup.
+
+Only sealed read-only descriptors reach HANDOFF. Receivers verify UID, access,
+CLOEXEC, all seal bits, exact file keys/sizes, fixed headers and the shared final
+digest before rebinding. Producers also verify final inode identity. Read-only
+reopen precedes sealing for kernels before 6.7. Election resources transfer only
+after successful local allocation. Memfd/mapping/reopen/seal operations use the
+injectable SysApi boundary; allocation and reopen fault points are wired.
+`host/test_shared_storage.py` exercises the production manager/storage with two
+producers and an external consumer, disjoint direct writes, one backing inode,
+RO/seal checks, late handoff, producer death, owner-exit survival and cleanup.
+These CPU proofs do not establish H3 output parity or sharing performance.
+
+Private storage uses anonymous process-private mappings with `MADV_DONTFORK`.
+The Loader receives strided canonical CPU views during writing. Seal checks
+complete writes, metadata and every live alias binding before exposing Unit
+ranges. Service never writes weights back. Close drops local references; a live
+tensor retains its mapping until its final owner releases it. Calls after close
+or from a forked child fail. Host mappings use native Linux mapping calls without
+CPython's hidden duplicate descriptors. Their actual buffer exporters retain the
+mapping through derived tensors, and their final release unmaps only in the
+creating process. Retained writable exports still prevent writer sealing.
+
+The first manager installs Python fork hooks once. One process registry covers
+memory-file, listener, accepted-peer, waiter, received, duplicate, wakeup and
+selector descriptors. Creation, receive registration and native-owner close are
+atomic relative to fork. Socket readiness waits run outside the registry lock.
+Child cleanup closes and invalidates native owners without acquiring listener
+locks or joining vanished threads. Later cleanup cannot close a reused child
+descriptor or unmap a reused DONTFORK address. Direct forks from native extensions
+that bypass Python's hooks remain unsupported. Finalization replacements are unsupported in this
+native profile and fail in preflight before any mapping is allocated.
+
+Pure admission uses fixed election roles and the minimum collected capacity
+observation per machine. It counts one local allocation per sharing set produced
+by this replica, every private allocation, and every rank's shard, cold-extra,
+and staging bytes. Transients count for all local producers and private ranks,
+including ranks materializing shards while waiting for external local weights.
+External storage adds no local allocation. Each unsealed external sharing set
+subtracts its remaining unallocated bytes once from observed capacity. Admission
+runs before allocation without system reads. Missing observations produce one
+warning per machine. Allocation requires the admitted layout and
+election and succeeds at most once per manager.
+
+`execution_device()` delegates to the rank-local distributed device utility.
+H3 callers use it instead of inspecting a temporary meta or empty weight binding.
+It resolves the device only when called and does not import a backend implementation.
+
 ## Unified resident Offloader
 
 `offload/` implements no-policy planning and the resident transaction (RFC #9877,
@@ -823,6 +994,167 @@ Basic module transfers and execution use the transaction and runtime described
 below. Loader and private HWM supply final host storage and overlay attachment.
 Compilation follows committed residency as described below. Legacy defaults are unchanged; CPU telemetry
 substitutes do not establish native memory-pool behavior.
+
+## Repeated-block discovery
+
+Planning validates explicit repeated containers and discovers automatic containers
+for every present non-HSDP component, including unselected and no-policy entries.
+Discovery uses the live pipeline's registered module graph and catalog ownership.
+It excludes carved subtrees and uses final strided tensor extents, including quant
+outputs and fixed overlays. Canonical tensor membership counts aliases once even
+when a binding outside a candidate is tied to a binding inside it.
+
+Automatic candidates are ModuleLists, including subclasses, with at least two
+positive-sized registered elements of one Python class with an executable forward.
+The component-wide largest candidate element defines the inclusive quarter-size
+threshold. Output follows root and child registration order. Qualified containers
+suppress nested output; other registered containers remain traversable.
+
+Explicit `repeated_blocks` replaces discovery, including an empty tuple. Planning
+revalidates ModuleList/Sequential paths and ownership after construction. Public
+paths retain declaration notation; private expansion retains canonical root paths.
+Containers do not become Units in this step.
+
+Automatic results are recorded exactly once, including empty results. A second
+plan against that catalog raises `LifecycleError`. `repeated_block_paths()` reads
+the explicit tuple or recorded result without walking modules or writing state.
+An automatic query before planning fails; HSDP automatic entries return an empty
+tuple without a write. Legacy queries call their original closure once.
+The D08 coexistence site owns the shared process selector.
+
+`offload/test_discovery.py` covers ownership, aliases, storage extents, candidate
+eligibility, overrides and lifecycle on CPU/meta. `test_discovery_expectations.py`
+checks small actual H3 native structures. Registry rows preserve existing
+construction failures; they do not imply all-pipeline inference support.
+
+## Pure offload policy
+
+`policy.py` implements RFC #9878 unit 05-1 with frozen, picklable values and
+pure functions. `parse_policy_document()` accepts JSON or mappings, validates
+P04–P18, and returns complete strict selectors with canonical JSON.
+Invalid top-level mode names `diffusion_offload_policy.mode` in its diagnostic;
+invalid component modes use the P10 component path.
+`parse_policy_choice()` adds preset selection and same-source exclusion.
+Role selectors precede names, each sorted by key. Names replace entire role
+settings; null excludes a component. Origins are excluded from policy equality.
+Canonical JSON retains nulls and all four setting fields and can be reused as
+a custom policy. Empty `units` means no named groups; scalar names normalize
+to tuples and duplicates retain first occurrence.
+
+`json_schema()` returns a fresh documentation schema, including resolved mode
+and combination constraints. Runtime uses no schema dependency. JSON Schema
+considers integral floats integers; runtime deliberately requires Python `int`
+counts and rejects booleans. Schema/parser equivalence tests cover native JSON
+integer values and record that numeric representation difference explicitly.
+
+`resolve_selection()` preserves declaration order, supplies per-role resident
+counts, and returns sorted strict local misses for replica-wide L01 confirmation.
+The existing cross-rank checker remains unchanged; full RFC L01 pipeline/local
+context formatting belongs to the later startup integration. It raises L02 for
+conflicting positive counts within a role, L03 for selected HSDP components, and L04 for name selectors matching role `other`. Null exclusions
+precede HSDP checks. L05 uses explicit optional `data_parallel_size` and
+`enable_prompt_embed_cache` keyword facts because component references do not
+contain configuration. Callers must supply these facts when enabling AllGather.
+This narrow addition to the RFC signature avoids configuration or global state
+inside selection. Missing blocks remain the planner's responsibility.
+
+`parse_legacy_offload_config()` independently validates the old structured schema
+and translates it to strict selectors. Equivalence tests compare its diagnostics
+and settings against the existing legacy parser without production imports.
+`translate_legacy_flags()` uses distributed-layerwise, layerwise, then module
+priority. Flags ignore absent roles, and layerwise text encoders skip missing
+blocks. Resident counts are pending only for distributed rank-local flags;
+`resolve_for_model()` applies them to the frozen resident-path model set and
+clears pending state. The current set also includes `MiniMaxH3ImagePipeline`,
+`MOSSImagePipeline`, and `PAN2ModularPipeline`, whose registered classes now declare
+resident paths beyond the RFC's frozen table. These entries preserve legacy
+translation and do not activate or migrate these pipelines. An AST test
+checks the exact registered resident-path classes. Startup owns warnings.
+
+`policy/test_constructed_translation.py` compares actual legacy resolver roots
+and primary block identities with unified catalog/Unit placement on registered
+tiny generic and native H3 pipelines. It covers ordinary roots, aliases,
+nonstandard declared encoder names, no-block skips, structured controls,
+resident counts and the existing HSDP/other-role errors. Parser/schema corpora
+and the AST-derived resident registry remain separate existing checks.
+
+Native H3 declares only primary `blocks` as repeated DiT blocks. Its token
+refiner is a DiT remainder, which stays resident under the placement rules below;
+legacy DLO may give it an auxiliary ring. Tests inspect that placement without
+claiming complete legacy Unit equivalence. The existing lifecycle mapping is
+the sole exemption list. Its `legacy_vae_hint` keeps model/recipe/suggested fields,
+adds the lifecycle explanation, and suggests a custom policy selecting VAE.
+The test applies that suggested policy to the actual native structure. Runner
+startup requests these diagnostics only on rank zero; quiet policy queries do
+not emit them.
+Old invalid AllGather/count combinations retain the existing validation even
+without active DLO. Ignoring counts without DLO applies after that validation.
+
+The current configuration boundary still permits only `none` and `module`.
+The pure planner supports layer partitioning and AllGather descriptions.
+The none/module configuration gate remains in place until runtime activation. Full activation, source propagation, environment checks and execution
+facts remain RFC #9878 units 05-2/05-3. Legacy remains the default.
+
+`policy/test_policy_parse.py`, `test_schema.py`, `test_legacy_translation.py`, and
+`test_resolve_selection.py` cover parsing, normalization, compatibility,
+selection, diagnostics and serialization on CPU. `offload/test_planner_module.py`
+covers the temporary execution capability boundary.
+
+## Pure placement planning
+
+`offload/planner.py` implements RFC #9877 unit 04-3. It calls the policy selector
+with declaration-ordered references and actual DP/prompt-cache configuration.
+Unresolved legacy resident counts fail explicitly; strict unmatched keys remain
+for point 1. Discovery runs for all non-HSDP components even without policy.
+No policy creates no Units, rings or registration limit.
+
+Module selection creates one use Unit. Layer selection partitions positive
+repeated blocks, initial per-role resident groups, or declaration-named groups
+in registration order. Blocks containing only resident data follow the policy's
+missing-block error or skip behavior. Named-group remainders stay permanent.
+Without named groups, non-DiT child remainders use local transfers. DiT
+remainders, root-direct tensors and data stay permanent. Canonical ties merge
+Units; block/outside ties and movable cross-component aliases fail. Container
+modules never become Units, and wrapper subtrees remain atomic.
+
+Native H3 declares the `adaln` group on its transformer component. The group
+matches `blocks.*.adaln_proj.linear` and `final_layer.adaln_proj.linear`, the
+actual linear roots used by MiniMaxH3AdalnProj. A wrapper remains one atomic
+root. Selecting this group leaves token-refiner and other DiT remainder tensors
+resident. Legacy AdaLN construction and staging remain unchanged.
+
+The local role table supplies yielders and hook-only triggers. Only use Units
+without an evictor become permanent; streaming blocks keep their ring placement.
+Use demand is the largest single-DiT sum versus all encoder sums plus the largest
+selected VAE sum. Each Transport ring holds its largest two streaming Units.
+AllGather layouts reuse host flattening, with two aligned shard slots and
+component order buffers. Candidate groups share TP/EP coordinates and declared
+shard modulo coordinates. Final shapes without replacements select thin loading;
+other components select full-then-trim.
+
+Plans contain paths and immutable records rather than live modules. Host requests
+use typed local/sharded Units and bounded staging/transient demand. Deterministic
+collective signatures exclude capacity, addresses and group index. Group binding
+validates every local membership, actual size and index before publishing any
+process-group references; HostLayout validates its own contract independently.
+Host capacity observations only enforce the single-component fit guard.
+
+The published quant-layer transient remains a preweights-only bound. Device
+admission additionally reserves twice the largest module's final quant-output
+storage spans plus eight float64 scalar slots. This conservatively covers the
+currently registered native per-tensor FP8/Cutlass producer's simultaneous
+unpadded and padded outputs and scalar amax/scale intermediates. Future quant
+producers need their own scratch proof. Host transient demand is the larger of
+preweight bytes and the largest requested tensor.
+
+`offload/test_planner.py`, `test_planner_module.py`, `test_plan_none.py` and native
+H3 metadata cases in `test_discovery_expectations.py` exercise pure planning.
+Planning allocates no payloads, installs no hooks and reads no free device memory.
+The public none/module activation gate and legacy default remain unchanged.
+Rank-local ring execution is implemented by RFC #9877 unit 04-6 below.
+The generic AllGather runtime is described below. Ordered H3 encoder
+participation remains later integration work;
+these planning tests make no service or performance claim.
 
 `offload/transfer.py` supplies `UnitTransfer`, fixed Unit records, and rank-local
 registered and staged transfers for 04-5.
@@ -948,6 +1280,21 @@ cache work and pipeline calls. The same paths serve memory profiling.
 `offload/test_runner_scope.py` invokes managed CPU modules in preparation and
 cache callbacks and verifies exceptional/early-return scope release.
 
+## Basic unified activation
+
+`--weight-backend unified --diffusion-offload module` selects module
+offload of DiT and text/image encoders with admitted CPU storage and rank-local
+registered copies when supported, with bounded staging fallback. Eligible colocated replicas share sealed local weights; private
+fallback remains available. VAEs stay resident. `none` or an omitted preset keeps weights
+resident. Python, CLI and stage configuration preserve the preset through the
+same engine projection as the weight backend selector. Legacy remains the default and
+keeps its existing offload options. New presets require unified. Unified parsing
+also translates legacy flags and structured policies, rejects conflicting old
+and new selections, and reports obsolete host options with migration guidance.
+Advanced policy activation is described below. Shard execution and unavailable
+quantization producers retain their explicit runtime gates. Native-extension forks that bypass Python's hooks remain
+unsupported.
+
 ## Rank-local Unit runtime
 
 `offload/runtime.py` owns the single nonblocking execution/lifecycle lock,
@@ -1068,21 +1415,6 @@ the encoder itself uses AllGather. DiT AllGather alone does not require peer
 encoding. Encoder AllGather and unified multi-rank encoder TP retain collective
 input distribution and error publication across the replica.
 
-## Basic unified activation
-
-`--weight-backend unified --diffusion-offload module` selects module
-offload of DiT and text/image encoders with admitted CPU storage and rank-local
-registered copies when supported, with bounded staging fallback. Eligible colocated replicas share sealed local weights; private
-fallback remains available. VAEs stay resident. `none` or an omitted preset keeps weights
-resident. Python, CLI and stage configuration preserve the preset through the
-same engine projection as the weight backend selector. Legacy remains the default and
-keeps its existing offload options. New presets require unified. Unified parsing
-also translates legacy flags and structured policies, rejects conflicting old
-and new selections, and reports obsolete host options with migration guidance.
-Advanced policy activation is described below. Shard execution and unavailable
-quantization producers retain their explicit runtime gates. Native-extension forks that bypass Python's hooks remain
-unsupported.
-
 ## Policy source boundary
 
 RFC #9878 policy configuration retains raw documents through stage and worker
@@ -1124,6 +1456,112 @@ tensor exporters retain the underlying pages. Offloader commit records merged
 registration bytes and fixed staging and device slots. Runtime close clears
 those counters. The worker's memory report only reads those records and PSS.
 See [memory metric semantics](../../metrics.md#path-6-diffusion-weight-memory).
+
+## Committed compilation boundary
+
+`offload/compile_setup.py` registers each committed component root in the weak
+residency table in `diffusion/compile.py`. Repeated targets come from the existing
+catalog query and container resolver; final catalog tensor metadata excludes
+empty blocks even when live nonresident tensors are placeholders. The resource
+ledger removes each record during HOOKS cleanup on close or aborted commit.
+Table values retain scalar facts and weak block references, so an unowned root
+or block is not kept alive by compilation metadata.
+
+The startup driver calls setup after commit. A pipeline's own setup runs inside
+its actual runtime gradient and execution contexts, including warmup forwards.
+Otherwise setup selects catalog DiT roots in declaration order. Full compilation
+calls each root's compile method; regional compilation builds every selected
+block callable before publishing the component. A setup failure leaves that
+component uncompiled and does not block later components. Dynamic compilation
+and existing graph-decode/denoise graph options retain their meanings.
+
+Unified immediate helpers and first lazy invocation reject missing residency
+registration. Constructing a compile_callable wrapper before commit is allowed.
+That registration requirement survives a startup abort clearing the process selector.
+Mode resolution considers all component roots equal to, above, or below any
+requested module; every involved component must be resident for graph modes.
+No related component counts as resident. Nonresident reduce-overhead,
+max-autotune, or explicit graph options select default and disable both
+triton.cudagraphs and triton.cudagraph_trees, preserving unrelated options and
+logging the original mode. Torch rejects simultaneous mode and options, so
+removing mode selects its default while explicit options disable graphs.
+
+Unified regional and module helpers compile the original forward. HookRegistry
+dispatch and Offloader control remain outside the graph; matching fn_ref handles
+receive the compiled original. Unified callable compilation is lazy, and legacy
+helper/regional decisions retain their original eager setup behavior.
+
+Native H3 video permits generic postcommit DiT compilation. Its dense video VAE
+remains eager during unified construction, while the legacy VAE compile decision
+is unchanged. Native external cache, backend and quantization gates remain in
+force. Other model C12 migrations are separate work. CPU eager-backend tests establish helper behavior and argument validity;
+real native H3 compiler and accelerator validation require a matching frozen
+source revision.
+
+### Native H3 audio VAE
+
+The unified audio decoder retains the original weight normalization parameters
+so the native writer can bind the released checkpoint keys. The fused CUDA
+activation reads the current filter and SnakeBeta parameters after the Unit is
+resident. It retains no derived tensor across a yield. Legacy installation folds
+materialized weight norms and captures the activation coefficients up front.
+The CUDA regression in `test_minimax_h3_audio_vae_cuda.py` installs on meta,
+then exercises two different parameter bindings.
+
+### Native H3 latent upscaler
+
+Native H3 video accepts `latent_upscaler_path` under unified loading. The
+model-facing `inspect_checkpoint` detects the container when `format` is omitted
+and returns immutable shape/dtype metadata. The upscaler selects the optional
+`model` mapping and `upscaler.` prefix from that metadata, then runs the existing
+architecture detector on meta tensors. Construction declares the same meta
+resizer and a source whose format matches the detected container; Reader
+revalidates its construction metadata before reading weights.
+
+`write_native_vae` also supplies strict dense copies for the resizer. Writer
+retains bound parameter objects, aliases, destination addresses and configured
+upscaler dtype. `latent_upscaler` owns `latent_upscaler.resizer` with role `other`
+and remains resident by default through Offloader allocation. Explicit selection
+of this role retains the L04 rejection. Native upscale performs no model-owned
+weight movement. Legacy eager readers and assign-based construction remain
+unchanged.
+
+`loader/test_h3_upscaler.py` covers generated released-layout safetensors and
+Torch ZIP `.pth`/`.bin` checkpoints, nesting, prefix filtering, misleading suffixes,
+metadata-only construction, source changes, dense host/device targets, resident
+placement and the native upscale method against the legacy numerical result.
+These CPU fixtures do not establish full-size native checkpoint or CUDA behavior.
+
+## Committed exact projection caches
+
+Commit inspects ordinary module attribute values for passive Python generation
+binders, including the native H3 DiT's AdaLN cache and aliases. It binds the
+existing catalog counter through `partial(weight_generation, model)` without
+importing the cache package. HOOKS cleanup rebinds zero on abort or close,
+releasing the callback's model ownership. Discovery does not evaluate opaque
+proxy attributes or descriptors.
+
+Exact projection signatures delegate to the byte-preserved legacy signature in
+legacy mode. Unified signatures use module/quant-method identity, active LoRA
+slices, generation, and named parameter/buffer/stacked-slot object identities.
+Neither placeholder shapes nor storage views affect these identities. H3 seed
+and runtime projection share this signature; binding generation zero preserves
+no-slot eval-seeded results through commit and automatic eviction/refill.
+Dynamic slot object replacements at first commit invalidate precommit entries;
+postcommit hits survive eviction/refill until real manager copies bump generation.
+See [exact cache identity](../cache_management.md#exact-projection-weight-identity)
+for the cache contract and retained hook exclusions.
+
+### Performance measurement harness
+
+`benchmarks/host_weight_runtime/h3_sharing` freezes committed source and external
+runtime/config/checkpoint identities before native H3 private/shared trials.
+Its CPU self-checks live in `tests/benchmarks/test_h3_sharing.py`. Real trials
+require Slurm compute, matching output/reconstruction gates, complete actual
+writes and bounded payload checks. The README supplies N2 validation and
+N1/2/4/8 plus NUMA commands. Sampled host peaks, per-rank PSS/VmHWM, unique
+sealed inodes and CUDA allocator peaks remain separate measurements. Harness
+preparation and prior correctness jobs establish no final-head performance.
 
 ## Storage lifetime and allocation
 

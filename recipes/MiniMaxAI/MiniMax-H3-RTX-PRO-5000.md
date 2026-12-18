@@ -1,5 +1,58 @@
 # MiniMax-H3 on RTX PRO 5000 Blackwell GPUs
 
+## Unified native video commands
+
+The existing commands, capacity figures and timings below describe the default
+legacy implementation. The unified forms here target native `FL2VA` video only.
+They have CPU parsing/selection checks and actual declared-group planning;
+SM120 output equivalence, memory capacity and speed remain separate hardware
+validation. They do not inherit the legacy measurements on this page.
+
+Use the same checkpoint and workload controls as the corresponding legacy
+profile. Keep the existing timeout, NUMA and process-launch environment where
+needed. Replace `/path/to/MiniMax-H3/FL2VA` with the local partition path.
+
+### 2 GPUs
+
+This translates the two-GPU rank-local distributed layerwise route and adds the VAE memory window. It does not add an AdaLN group to the legacy DLO policy.
+
+```bash
+vllm serve /path/to/MiniMax-H3/FL2VA --omni --task-type fl2va \
+  --trust-remote-code --num-gpus 2 --tensor-parallel-size 1 --usp 2 --ring 1 \
+  --text-encoder-tp-size 2 --vae-patch-parallel-size 2 \
+  --vae-parallel-mode tile --vae-use-tiling --diffusion-attention-backend CUDNN_ATTN --enforce-eager \
+  --weight-backend unified \
+  --diffusion-offload-policy '{"components":{"dit":{"mode":"layer","weight_transfer":"rank-local","resident_layers":20},"text_encoder":{"mode":"layer"},"vae":{"mode":"module"}}}'
+```
+
+### 4 GPUs
+
+This explicitly stages AdaLN projections in place of the legacy SM120 automatic choice. Other DiT tensors stay resident.
+
+```bash
+vllm serve /path/to/MiniMax-H3/FL2VA --omni --task-type fl2va \
+  --trust-remote-code --num-gpus 4 --tensor-parallel-size 2 --usp 2 --ring 1 \
+  --text-encoder-tp-size 4 --vae-patch-parallel-size 4 \
+  --vae-parallel-mode tile --vae-use-tiling --diffusion-attention-backend CUDNN_ATTN \
+  --weight-backend unified \
+  --diffusion-offload-policy '{"components":{"dit":{"mode":"layer","units":"adaln"}}}'
+```
+
+### 8 GPUs
+
+This explicitly stages AdaLN projections in place of the legacy SM120 automatic choice. Other DiT tensors stay resident.
+
+```bash
+vllm serve /path/to/MiniMax-H3/FL2VA --omni --task-type fl2va \
+  --trust-remote-code --num-gpus 8 --tensor-parallel-size 4 --usp 2 --ring 1 \
+  --text-encoder-tp-size 8 --vae-patch-parallel-size 8 \
+  --vae-parallel-mode tile --vae-use-tiling --diffusion-attention-backend CUDNN_ATTN \
+  --weight-backend unified \
+  --diffusion-offload-policy '{"components":{"dit":{"mode":"layer","units":"adaln"}}}'
+```
+
+See the [migration guide](../../docs/user_guide/diffusion/weight_management_migration.md) for VAE, token-refiner and resident-head differences. Ref2VA and the other optional features below retain their legacy scope.
+
 This recipe runs MiniMax-H3 in BF16 on 72 GiB RTX PRO 5000 Blackwell GPUs. It
 contains the validated two-GPU DLO configuration and the recommended resident
 configurations: TP1 x Ulysses2 with 20 resident layers on two GPUs, TP2 x

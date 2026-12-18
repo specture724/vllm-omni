@@ -170,6 +170,13 @@ def _fold_weight_norms(root: nn.Module) -> int:
     return folded
 
 
+def _polyphase_taps(filt: torch.Tensor, pad_left: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Reverse the six tap pairs and select the even phase from the left padding."""
+    taps = filt.detach().float().view(6, 2).T.flip(1).contiguous() * 2
+    even = pad_left % 2
+    return taps[even], taps[1 - even]
+
+
 def _extract_polyphase_upsample(up: nn.Module) -> tuple[torch.Tensor, torch.Tensor, int, int, int] | None:
     """Validate an ``UpSample1d(ratio=2, kernel_size=12)`` and build polyphase taps."""
     if not (
@@ -190,13 +197,9 @@ def _extract_polyphase_upsample(up: nn.Module) -> tuple[torch.Tensor, torch.Tens
         return None
 
     half_k = 6
-    scaled = filt.detach().float().view(12) * float(up.ratio)
-    p_even = pad_left % 2
+    w_even, w_odd = _polyphase_taps(filt, pad_left)
     j0_even = pad_left // 2
-    p_odd = (pad_left + 1) % 2
     j0_odd = (pad_left + 1) // 2
-    w_even = torch.stack([scaled[2 * (half_k - 1 - u) + p_even] for u in range(half_k)]).contiguous()
-    w_odd = torch.stack([scaled[2 * (half_k - 1 - u) + p_odd] for u in range(half_k)]).contiguous()
     s_even = int(j0_even - (half_k - 1))
     s_odd = int(j0_odd - (half_k - 1))
     return w_even, w_odd, s_even, s_odd, int(pad)
@@ -251,6 +254,18 @@ def _fast_activation1d_forward(self: nn.Module, x: torch.Tensor) -> torch.Tensor
     batch_size, channels, length = x.shape
     if length == 0 or batch_size == 0 or channels == 0:
         return self._omni_orig_forward(x)
+    if self._omni_live_weights:
+        # HWM may rebind the activation between calls. Read the current tensors
+        # and keep transformed coefficients local to this launch.
+        w_even, w_odd = _polyphase_taps(self.upsample.filter, self.upsample.pad_left)
+        dn_filter = self.downsample.lowpass.filter.view(12)
+        snake = _extract_snake_beta(self.act)
+        assert snake is not None
+        alpha, inv_beta = snake
+    else:
+        w_even, w_odd = self._omni_w_even, self._omni_w_odd
+        dn_filter = self._omni_dn_filter
+        alpha, inv_beta = self._omni_sn_alpha, self._omni_sn_inv_beta
     xc = x.contiguous()
     mid = torch.empty((batch_size, channels, 2 * length), device=xc.device, dtype=xc.dtype)
     out = torch.empty_like(xc)
@@ -259,10 +274,10 @@ def _fast_activation1d_forward(self: nn.Module, x: torch.Tensor) -> torch.Tensor
     _audio_fused_upsample2_snake_kernel[grid](
         xc,
         mid,
-        self._omni_w_even,
-        self._omni_w_odd,
-        self._omni_sn_alpha,
-        self._omni_sn_inv_beta,
+        w_even,
+        w_odd,
+        alpha,
+        inv_beta,
         channels,
         length,
         s_even=self._omni_s_even,
@@ -274,7 +289,7 @@ def _fast_activation1d_forward(self: nn.Module, x: torch.Tensor) -> torch.Tensor
     _audio_fused_downsample2_kernel[grid](
         mid,
         out,
-        self._omni_dn_filter,
+        dn_filter,
         2 * length,
         length,
         pad_l=self._omni_dn_pad_left,
@@ -309,12 +324,13 @@ def resolve_audio_vae_operators(device: torch.device) -> AudioVAEOperatorSet | N
     return None
 
 
-def install_audio_vae_fast_ops(root: nn.Module, *, device: torch.device) -> tuple[int, int]:
+def install_audio_vae_fast_ops(root: nn.Module, *, device: torch.device, live_weights: bool = False) -> tuple[int, int]:
     """Fold ``weight_norm`` and install the fused Triton ``Activation1d`` on ``root``.
 
     Returns ``(weight_norms_folded, activations_patched)``. A device without an
     operator set keeps the reference implementation. Safe to call more than
-    once on the same module.
+    once on the same module. With live weights, preserve checkpoint parameters
+    and defer reading coefficients until the owning component is resident.
     """
     if getattr(root, "_omni_audio_vae_fast_installed", False):
         return 0, 0
@@ -322,7 +338,7 @@ def install_audio_vae_fast_ops(root: nn.Module, *, device: torch.device) -> tupl
     if operators is None:
         return 0, 0
 
-    wn_folded = _fold_weight_norms(root)
+    wn_folded = 0 if live_weights else _fold_weight_norms(root)
     act_patched = 0
     for name, module in root.named_modules():
         if type(module).__name__ != "Activation1d":
@@ -342,15 +358,17 @@ def install_audio_vae_fast_ops(root: nn.Module, *, device: torch.device) -> tupl
         w_even, w_odd, s_even, s_odd, up_pad = up_spec
         dn_filter, dn_pad_left = dn_spec
         sn_alpha, sn_inv_beta = snake_spec
-        module.register_buffer("_omni_w_even", w_even, persistent=False)
-        module.register_buffer("_omni_w_odd", w_odd, persistent=False)
+        module._omni_live_weights = live_weights
         module._omni_s_even = s_even
         module._omni_s_odd = s_odd
         module._omni_up_pad = up_pad
-        module.register_buffer("_omni_dn_filter", dn_filter, persistent=False)
         module._omni_dn_pad_left = dn_pad_left
-        module.register_buffer("_omni_sn_alpha", sn_alpha, persistent=False)
-        module.register_buffer("_omni_sn_inv_beta", sn_inv_beta, persistent=False)
+        if not live_weights:
+            module.register_buffer("_omni_w_even", w_even, persistent=False)
+            module.register_buffer("_omni_w_odd", w_odd, persistent=False)
+            module.register_buffer("_omni_dn_filter", dn_filter, persistent=False)
+            module.register_buffer("_omni_sn_alpha", sn_alpha, persistent=False)
+            module.register_buffer("_omni_sn_inv_beta", sn_inv_beta, persistent=False)
         module._omni_orig_forward = module.forward
         module.forward = MethodType(operators.fused_activation, module)
         act_patched += 1
