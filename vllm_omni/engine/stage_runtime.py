@@ -9,6 +9,7 @@ import concurrent.futures
 import contextlib
 import copy
 import os
+import secrets
 import threading
 import uuid as _uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -216,6 +217,8 @@ class StageRuntime:
         client_config: OmniClientConfig | None = None,
         watermark_config: WatermarkConfig | None = None,
     ) -> None:
+        """Own stage resources and one identity for this runtime's lifetime."""
+        self._deployment_id = secrets.token_hex(16)
         self._stage_configs = stage_configs
         self._model = model
         self._config_path = config_path
@@ -1565,6 +1568,7 @@ class StageRuntime:
                         else getattr(engine_args, "custom_pipeline_args", None)
                     )
                 client, resources = launch_diffusion_stage_replica(
+                    deployment_id=self._deployment_id,
                     model=self._model,
                     stage_config=plan.stage_cfg,
                     metadata=plan.metadata,

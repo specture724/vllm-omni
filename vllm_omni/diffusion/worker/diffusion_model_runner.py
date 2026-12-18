@@ -236,6 +236,15 @@ class WorkerMemoryPools:
     def __init__(self, allocator: Any = None) -> None:
         self.allocator = allocator
 
+    @property
+    def _native_pool_owners(self) -> tuple[object, ...]:
+        """Include pools created after startup when quarantining a failed device."""
+        if self.allocator is None:
+            return ()
+        return tuple(
+            owner for entries in self.allocator.allocator_and_pools.values() for entry in entries for owner in entry
+        )
+
     def weights(self) -> AbstractContextManager[None]:
         """Enter the permanent weight pool."""
         return self.allocator.use_memory_pool(tag="weights") if self.allocator is not None else nullcontext()
@@ -432,6 +441,19 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             self.cache_backend = None
             self.prompt_embed_cache = None
 
+    def _configure_step_execution(self) -> None:
+        if self.od_config.streaming_output and not self.od_config.step_execution and self._supports_step_mode():
+            logger.warning("streaming_output=True enables step execution for a step-capable pipeline.")
+            self.od_config.step_execution = True
+
+        if self.od_config.step_execution and not self._supports_step_mode():
+            raise ValueError(
+                "step_execution=True requires a pipeline implementing "
+                "prepare_encode(), denoise_step(), post_decode(), and either "
+                "step_scheduler() or denoise_step_updates_state=True; "
+                f"{self.od_config.model_class_name} does not support that contract."
+            )
+
     def _install_runtime_services(self, enable_pec: bool, pec_size: int) -> None:
         """Install cache backend, prompt-embedding cache, and interaction coordinator."""
         self.cache_backend = get_cache_backend(self.od_config.cache_backend, self.od_config.cache_config)
@@ -466,8 +488,8 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             )
 
         self._interaction_coordinator = InteractionCoordinator.build(self.pipeline, self.od_config)
-        if self.pipeline is not None and hasattr(self.pipeline, "_interaction_coordinator"):
-            self.pipeline._interaction_coordinator = self._interaction_coordinator
+        if hasattr(self.pipeline, "_interaction_coordinator"):
+            setattr(self.pipeline, "_interaction_coordinator", self._interaction_coordinator)
 
         self._validate_service_attention_schedule()
 
@@ -477,6 +499,8 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         load_format: str = "default",
         custom_pipeline_name: str | None = None,
     ) -> None:
+        """Load through the unified startup transaction using frozen policy inputs."""
+        from vllm_omni.diffusion.weight_management import observability
         from vllm_omni.diffusion.weight_management.errors import LifecycleError
         from vllm_omni.diffusion.weight_management.interfaces import StartupContext
         from vllm_omni.diffusion.weight_management.startup import run_unified_startup
@@ -507,6 +531,11 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         if memory_pools is None:
             memory_pools = WorkerMemoryPools()
 
+        from vllm_omni.diffusion.weight_management.policy import startup_policy
+
+        observability.bind_context(getattr(self.od_config, "stage_id", 0), rank, world_size)
+        policy = startup_policy(self.od_config, log=(rank == 0))
+
         ctx = StartupContext(
             od_config=self.od_config,
             vllm_config=self.vllm_config,
@@ -517,7 +546,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             load_format=load_format,
             custom_pipeline_name=custom_pipeline_name,
             memory_pools=memory_pools,
-            policy=None,
+            policy=policy,
             compile_enabled=not self.od_config.enforce_eager and current_omni_platform.supports_torch_inductor(),
         )
 
@@ -530,19 +559,10 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         self.model_memory_usage = int(m.consumed_memory)
 
         try:
-            if self.od_config.streaming_output and not self.od_config.step_execution and self._supports_step_mode():
-                logger.warning("streaming_output=True enables step execution for a step-capable pipeline.")
-                self.od_config.step_execution = True
-
-            if self.od_config.step_execution and not self._supports_step_mode():
-                raise ValueError(
-                    "step_execution=True requires a pipeline implementing "
-                    "prepare_encode(), denoise_step(), post_decode(), and either "
-                    "step_scheduler() or denoise_step_updates_state=True; "
-                    f"{self.od_config.model_class_name} does not support that contract."
-                )
+            self._configure_step_execution()
 
             self._install_runtime_services(enable_pec, pec_size)
+            observability.log_startup_summary(handle)
             handle.mark_in_service()
         except BaseException:
             self.close_weight_runtime()
@@ -601,8 +621,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             max_size=self.od_config.prompt_embed_cache_size,
         )
         resolved_offload = resolve_offload(self.od_config)
-        assert self.od_config.parallel_config.data_parallel_size is not None
-        dp_size = int(self.od_config.parallel_config.data_parallel_size)
+        dp_size = int(cast(int, self.od_config.parallel_config.data_parallel_size))
         if (
             enable_pec
             and dp_size > 1
@@ -668,17 +687,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             self._execution_runtime = worker_runtime(self.pipeline)
         warn_if_denoise_graph_unsupported(self.od_config, self.pipeline)
 
-        if self.od_config.streaming_output and not self.od_config.step_execution and self._supports_step_mode():
-            logger.warning("streaming_output=True enables step execution for a step-capable pipeline.")
-            self.od_config.step_execution = True
-
-        if self.od_config.step_execution and not self._supports_step_mode():
-            raise ValueError(
-                "step_execution=True requires a pipeline implementing "
-                "prepare_encode(), denoise_step(), post_decode(), and either "
-                "step_scheduler() or denoise_step_updates_state=True; "
-                f"{self.od_config.model_class_name} does not support that contract."
-            )
+        self._configure_step_execution()
         from vllm_omni.diffusion.attention.strategy import (
             iter_attention_strategy_runners,
             validate_pipeline_attention_strategy,
@@ -1118,6 +1127,12 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         in_diffusion_kv_memory_profile: bool = False,
         diffusion_kv_metadata: list[DiffusionKVMetadata] | None = None,
     ) -> BatchRunnerOutput:
+        """Run ``reqs`` with ``od_config`` inside one weight execution scope.
+
+        Preparation, cache refresh and pipeline forward share the selected
+        gradient context. Return per-request outputs; raise ValueError for
+        missing prompts and RuntimeError for unsupported request batching.
+        """
         assert self.pipeline is not None, "Model not loaded. Call load_model() first."
         if not reqs:
             return BatchRunnerOutput.from_list([])
@@ -1136,16 +1151,26 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             AttentionScheduleTrace() if summary_enabled and (attention_schedule or sigma_schedule) else None
         )
 
-        # Use no_grad() for HSDP compatibility, inference_mode() otherwise for
-        # better perf. HSDP2's fully_shard pre-forward hooks need tensor version
-        # counters, which inference tensors do not track.
-        use_hsdp = od_config.parallel_config.use_hsdp
-        use_distributed_offload = resolve_offload_strategy(self.od_config) in (
-            OffloadStrategy.DISTRIBUTED_LAYER_WISE,
-            OffloadStrategy.SUBMODULE,
-        )
-        grad_context = torch.no_grad() if (use_hsdp or use_distributed_offload) else torch.inference_mode()
-        with grad_context:
+        from vllm_omni.diffusion.weight_management.startup import is_unified
+
+        execution_context: AbstractContextManager[None] = nullcontext()
+        grad_context: AbstractContextManager[None]
+        handle = getattr(self, "weight_runtime", None) if is_unified(self.od_config) else None
+        runtime = handle.runtime if handle is not None else None
+        if runtime is not None:
+            execution_context = runtime.execution()
+            grad_context = torch.no_grad() if od_config.parallel_config.use_hsdp else runtime.grad_mode()
+        else:
+            # Use no_grad() for HSDP compatibility, inference_mode() otherwise for
+            # better perf. HSDP2's fully_shard pre-forward hooks need tensor version
+            # counters, which inference tensors do not track.
+            use_hsdp = od_config.parallel_config.use_hsdp
+            use_distributed_offload = not is_unified(self.od_config) and resolve_offload_strategy(self.od_config) in (
+                OffloadStrategy.DISTRIBUTED_LAYER_WISE,
+                OffloadStrategy.SUBMODULE,
+            )
+            grad_context = torch.no_grad() if (use_hsdp or use_distributed_offload) else torch.inference_mode()
+        with execution_context, grad_context:
             for req in reqs:
                 self._prepare_request_for_forward(
                     req,
@@ -1946,9 +1971,19 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
     ) -> BatchRunnerOutput:
         """Run the denoise step after metadata admission and row installation."""
 
-        use_hsdp = self.od_config.parallel_config.use_hsdp
-        grad_context = torch.no_grad() if use_hsdp else torch.inference_mode()
-        with grad_context:
+        from vllm_omni.diffusion.weight_management.startup import is_unified
+
+        execution_context: AbstractContextManager[None] = nullcontext()
+        grad_context: AbstractContextManager[None]
+        handle = getattr(self, "weight_runtime", None) if is_unified(self.od_config) else None
+        runtime = handle.runtime if handle is not None else None
+        if runtime is not None:
+            execution_context = runtime.execution()
+            grad_context = torch.no_grad() if self.od_config.parallel_config.use_hsdp else runtime.grad_mode()
+        else:
+            use_hsdp = self.od_config.parallel_config.use_hsdp
+            grad_context = torch.no_grad() if use_hsdp else torch.inference_mode()
+        with execution_context, grad_context:
             pipeline = self.pipeline
             assert pipeline is not None, "Model not loaded. Call load_model() first."
             had_active_states = bool(self.state_cache)

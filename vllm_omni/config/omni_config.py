@@ -67,6 +67,7 @@ from vllm_omni.config.stage_config import (
     merge_pipeline_deploy,
     normalize_pipeline_cli_overrides,
     reconcile_diffusion_attention_overrides,
+    reconcile_diffusion_offload_overrides,
     resolve_stage_async_chunk,
     resolve_stage_runner_args,
     resolve_stage_sampling_defaults,
@@ -151,6 +152,7 @@ _DIFFUSION_STAGE_CLI_ALIASES = {
     "diffusion_attention_backend": "diffusion_attention_config",
     "fastvideo_vsa_topk": "diffusion_attention_config",
     "diffusion_quantization_config": "quantization_config",
+    "diffusion_max_lora_rank": "max_lora_rank",
 }
 
 
@@ -604,7 +606,7 @@ def _validate_global_stage_cli_ownership(
     global_lora_fields = explicit_global_fields & _LLM_LORA_ENGINE_FIELDS
     if any(stage.execution_type == StageExecutionType.DIFFUSION for stage in pipeline.stages):
         # A global max_cpu_loras sizes only the diffusion LoRA cache.
-        global_lora_fields -= _DIFFUSION_STAGE_ENGINE_FIELDS
+        global_lora_fields -= {"max_cpu_loras"}
     if global_lora_fields and len(pipeline.stages) > 1:
         names = ", ".join(sorted(global_lora_fields))
         llm_stage_ids = [
@@ -1098,6 +1100,10 @@ class _DiffusionConfigProjection(_TrackExplicitConfigFields):
     enable_session_state_manager: bool = False
     diffusion_load_format: str = "default"
     weight_backend: Literal["legacy", "unified"] = "legacy"
+    diffusion_offload: Literal["none", "module", "layerwise", "distributed-layerwise"] | None = None
+    diffusion_offload_policy: Mapping[str, Any] | str | None = None
+    host_registration_limit_gib: float = Field(default=0.0, ge=0)
+    max_lora_rank: int | None = None
     hsdp_weight_load_strategy: str = "full"
     diffusers_load_kwargs: dict[str, Any] = field(default_factory=dict)
     diffusers_call_kwargs: dict[str, Any] = field(default_factory=dict)
@@ -1225,8 +1231,14 @@ class _DiffusionConfigProjection(_TrackExplicitConfigFields):
 
     @classmethod
     def from_kwargs(cls, **kwargs: Any) -> _DiffusionConfigProjection:
+        """Validate diffusion kwargs and raw documents before stage construction.
+
+        Accepts the terminal diffusion schema and compatibility aliases, retains
+        raw mappings for worker serialization, and raises on malformed inputs.
+        """
         from vllm_omni.diffusion.data import (
             normalize_omni_diffusion_kwargs,
+            validate_diffusion_policy_options,
             validate_omni_diffusion_kwargs,
             validate_weight_backend,
         )
@@ -1237,9 +1249,23 @@ class _DiffusionConfigProjection(_TrackExplicitConfigFields):
         validate_omni_diffusion_kwargs(normalized, valid_fields)
         normalized = {name: value for name, value in normalized.items() if value is not None}
         validate_weight_backend(normalized)
+        if normalized.get("weight_backend") == "unified":
+            from vllm_omni.diffusion.weight_management.policy import check_migration
+
+            check_migration(normalized)
         # Validate before stage construction while retaining the raw mapping
         # needed by dataclass/config serialization across process boundaries.
-        parse_diffusion_offload_config(normalized.get("diffusion_offload_config"))
+        try:
+            parse_diffusion_offload_config(normalized.get("diffusion_offload_config"))
+        except (TypeError, ValueError) as exc:
+            if normalized.get("weight_backend") == "unified":
+                from vllm_omni.diffusion.weight_management.errors import ConfigError
+
+                error = ConfigError(str(exc))
+                error.stage_id = normalized.get("stage_id")
+                raise error from exc
+            raise
+        validate_diffusion_policy_options(normalized)
         from vllm_omni.diffusion.kv_offload_config import parse_reference_kv_config, validate_kv_isolate
 
         validate_kv_isolate(normalized.get("kv_isolate"))
@@ -1250,6 +1276,7 @@ class _DiffusionConfigProjection(_TrackExplicitConfigFields):
         return cls(**{name: value for name, value in normalized.items() if value is not None})
 
     def __post_init__(self) -> None:
+        """Normalize projected diffusion inputs and check migration before host validation."""
         from vllm_omni.diffusion.kv_offload_config import validate_kv_isolate
 
         validate_kv_isolate(self.kv_isolate)
@@ -1362,6 +1389,13 @@ class _DiffusionConfigProjection(_TrackExplicitConfigFields):
             self.max_cpu_loras = 1
         elif self.max_cpu_loras < 1:
             raise ValueError("max_cpu_loras must be >= 1 for diffusion LoRA")
+
+        from vllm_omni.diffusion.weight_management.startup import is_unified
+
+        if is_unified(self):
+            from vllm_omni.diffusion.weight_management.policy import check_migration
+
+            check_migration(self)
 
         validate_host_weight_runtime_options(
             mode=self.host_weight_runtime_mode,
@@ -1500,7 +1534,7 @@ _DIFFUSION_MOVED_SHARED_FIELDS = frozenset(
 )
 # Runtime-populated OmniDiffusionConfig state (init=False) that is never
 # user-configurable and therefore not part of the projection.
-_DIFFUSION_INTERNAL_FIELDS = frozenset({"ray_worker_env", "weight_sharing"})
+_DIFFUSION_INTERNAL_FIELDS = frozenset({"ray_worker_env", "weight_sharing", "deployment_id"})
 
 
 _STAGE_DEPLOY_ENGINE_FIELDS: tuple[str, ...] = tuple(_STAGE_DEPLOY_FIELDS)
@@ -1910,6 +1944,11 @@ def _stage_engine_values(
     pipeline: PipelineConfig | None = None,
     deploy: DeployConfig | None = None,
 ) -> _StageEngineValues:
+    """Resolve typed stage arguments with CLI values above deployment settings.
+
+    Diffusion preset/custom choices replace lower sources atomically; malformed
+    or unowned settings raise before structured stage construction.
+    """
     engine = _stage_engine_overrides(stage_deploy)
     if pipeline is not None and deploy is not None:
         add_live_session_logits_processor(engine, topology.stage_id, pipeline, deploy)
@@ -1926,13 +1965,18 @@ def _stage_engine_values(
             # flags when ``_build_parallel_config`` merges nested over flat.
             _apply_diffusion_parallel_runtime_overrides(engine, stage_cli_overrides)
             reconcile_diffusion_attention_overrides(engine, stage_cli_overrides)
+            reconcile_diffusion_offload_overrides(engine, stage_cli_overrides)
         for key, value in stage_cli_overrides.items():
             existing = engine.get(key)
             if key == "additional_config":
                 existing = _normalize_replica_route_aliases(existing)
                 if isinstance(value, Mapping):
                     value = _normalize_replica_route_aliases(dict(value))
-            if key != "omni_kv_config" and isinstance(existing, dict) and isinstance(value, Mapping):
+            if (
+                key not in {"omni_kv_config", "diffusion_offload_policy"}
+                and isinstance(existing, dict)
+                and isinstance(value, Mapping)
+            ):
                 engine[key] = _get_recursively_merged_dict(existing, dict(value))
             else:
                 engine[key] = _copy_value(value)
