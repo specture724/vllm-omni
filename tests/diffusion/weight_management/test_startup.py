@@ -20,7 +20,7 @@ from tests.diffusion.weight_management.fakes import (
     make_startup_context,
     run_startup,
 )
-from vllm_omni.diffusion.weight_management.errors import LifecycleError
+from vllm_omni.diffusion.weight_management.errors import BackendUnavailableError, LifecycleError
 from vllm_omni.diffusion.weight_management.interfaces import (
     LoadState,
     RankFingerprints,
@@ -98,3 +98,19 @@ def test_unified_startup_happy_path_states_pools_and_close(monkeypatch):
     assert factory.hwm.storage.close_count == 1
     handle.close()
     assert factory.offloader.slot_closed == 1
+
+
+def test_default_entry_point_factory_reports_missing_modules_and_legacy_fix(monkeypatch):
+    from vllm_omni.diffusion.weight_management import loader
+    from vllm_omni.diffusion.weight_management.startup import run_unified_startup
+
+    monkeypatch.delattr(loader, "create_loader")
+    ctx = make_startup_context(stage_id=2)
+    with pytest.raises(BackendUnavailableError) as exc_info:
+        run_unified_startup(ctx)
+    message = str(exc_info.value)
+    assert "[stage 2][rank 0/1][construct_modules]" in message
+    assert "create_loader" in message
+    assert "create_host_weight_manager" not in message
+    assert "create_offloader" not in message
+    assert "--weight-backend legacy" in message

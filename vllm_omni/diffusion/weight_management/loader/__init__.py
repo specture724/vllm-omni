@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from ..interfaces import StartupContext
 from .manifest import (
     ExpectedManifest,
     FinalEntry,
@@ -21,9 +22,11 @@ __all__ = [
     "ManifestEntry",
     "WriteGroup",
     "Preflight",
+    "create_loader",
 ]
 
 if TYPE_CHECKING:
+    from .loader import UnifiedLoader
     from .reader import Preflight
 
 
@@ -34,3 +37,10 @@ def __getattr__(name: str) -> type[Preflight]:
 
         return Preflight
     raise AttributeError(name)
+
+
+def create_loader(ctx: StartupContext) -> UnifiedLoader:
+    """Return a resource-free Loader; build_structure owns construction resources."""
+    from .loader import UnifiedLoader
+
+    return UnifiedLoader(ctx)
