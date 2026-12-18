@@ -15,7 +15,8 @@ def load_unit(transfer: UnitTransfer, unit_id: str, position: int, *, wait_done:
     """
     unit = transfer.record(unit_id).unit
     if unit.transport is Transport.ALLGATHER:
-        raise RuntimeError("AllGather requires collective transport")
+        transfer.gather_into(unit_id, position, wait_done=wait_done)
+        return
     resources = transfer.ring(unit.transport)
     assert resources.buffer is not None and resources.copy_stream is not None
     if wait_done:

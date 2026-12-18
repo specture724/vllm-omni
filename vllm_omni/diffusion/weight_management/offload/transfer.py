@@ -388,6 +388,45 @@ class UnitTransfer:
             self.quarantine(str(exc))
             raise
 
+    def gather_into(self, unit_id: str, position: int, *, wait_done: bool) -> None:
+        """Assemble one Unit from alternating H2D slots on the ordered assembly stream."""
+        state = self.record(unit_id)
+        resources = self._rings[Transport.ALLGATHER]
+        stream = self.assembly_stream
+        assert stream is not None and resources.copy_stream is not None and state.order is not None
+        slot_index = self._shard_position
+        slot = self.shard_slots[slot_index]
+        assert slot.buffer is not None and slot.h2d is not None and slot.assembled is not None
+        if slot.used:
+            self._wait_assembly(slot.assembled)
+        self._shard_position = 1 - slot_index
+        self.copy_into(unit_id, slot.buffer, stream=resources.copy_stream)
+        slot.h2d.record(resources.copy_stream)
+        group = self._plan.group(state.unit.component)
+        receive = self.order_receives[state.unit.component]
+        try:
+            with current_omni_platform.stream(stream):
+                self.collective_count += 1
+                self._last_assembly = None
+                torch.distributed.all_gather_into_tensor(receive, state.order, group=group)
+                torch._assert_async((receive == state.order).all(), "AllGather Unit order mismatch")
+                # Identity uses separate storage. Overlap its collective with H2D
+                # and prior compute, gating only the payload on slot readiness.
+                stream.wait_event(slot.h2d)
+                if wait_done:
+                    stream.wait_event(resources.done[position])
+                for source, destination in zip(state.shard_views[slot_index], state.assembled_views[position]):
+                    if source.numel():
+                        torch.distributed.all_gather_into_tensor(destination, source, group=group)
+                resources.ready[position].record(stream)
+                slot.assembled.record(stream)
+                self._last_assembly = slot.assembled
+                slot.used = True
+        except BaseException as exc:
+            if self._last_assembly is None and self.collective_count:
+                self.quarantine(str(exc))
+            raise
+
     def _allocate(self, size: int) -> torch.Tensor:
         """Allocate a fixed slot owned by the device pool."""
         return torch.empty(size, dtype=torch.uint8, device=self._ctx.device)
