@@ -10,7 +10,7 @@ from torch import nn
 from tests.diffusion.weight_management.fakes import make_startup_context
 from tests.diffusion.weight_management.offload.conftest import topology
 from vllm_omni.diffusion.weight_management.components import ComponentDecl, ShardGroupSpec, declare_components
-from vllm_omni.diffusion.weight_management.errors import GroupConfirmationError, PlanningError
+from vllm_omni.diffusion.weight_management.errors import GroupConfirmationError, LifecycleError, PlanningError
 from vllm_omni.diffusion.weight_management.host.layout import build_layout, flatten_shard_unit
 from vllm_omni.diffusion.weight_management.interfaces import AllGatherGroup, ParallelCoordinate
 from vllm_omni.diffusion.weight_management.loader.catalog import build_catalog
@@ -72,6 +72,45 @@ def test_layer_blocks_root_remainder_and_no_evictor():
         "dit/block/dit.blocks.0": "dit/block/dit.blocks.1",
         "dit/block/dit.blocks.1": "dit/block/dit.blocks.0",
     }
+
+
+def test_allgather_layout_signature_request_and_atomic_binding(monkeypatch):
+    model = inputs(ComponentDecl("dit", "dit", "dit", repeated_blocks=("blocks",)))
+    actual, catalog = plan(model, policy(dit={"mode": "layer", "weight_transfer": "allgather"}), ranks=3, rank=1)
+    component = actual.components["dit"]
+    assert (component.group_size, component.group_index, component.cold_start) == (3, 1, "thin")
+    assert actual.rank == 1
+    assert {n for unit in actual.host_request().units if unit.backend == "sharded" for n in unit.tensors} == frozenset(
+        {"dit.blocks.0.weight", "dit.blocks.1.weight"}
+    )
+    expected = expected_manifest(catalog)
+    from vllm_omni.diffusion.weight_management.host.manager import HostWeightManagerImpl
+
+    manager = HostWeightManagerImpl(replace(make_startup_context(), rank=1, world_size=3))
+    host = manager.layout(actual, expected)
+    assert host.sharded[0].group_size == 3
+    assert host.sharded[0].group_index == 1
+    assert actual.host_request().transient_bytes == 320
+    assert len(actual.collective_signature()["dit"]) == 32
+    assert actual.rings[Transport.ALLGATHER].successors["dit/block/dit.blocks.1"] is None
+    group = object()
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda value: 3)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda value: 0)
+    groups = {"dit": (AllGatherGroup("dit", (0, 1, 2), group),)}
+    with pytest.raises(GroupConfirmationError, match="dit"):
+        actual.bind_groups(groups)
+    assert not actual._bound
+    with pytest.raises(GroupConfirmationError):
+        host.bind_groups(groups)
+    assert not host._bound
+    with pytest.raises(LifecycleError):
+        actual.group("dit")
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda value: 1)
+    actual.bind_groups(groups)
+    host.bind_groups(groups)
+    assert host._bound and actual.group("dit") is group
+    with pytest.raises(LifecycleError):
+        actual.bind_groups(groups)
 
 
 def test_resident_role_count_spans_components_and_service_sums():
@@ -448,6 +487,57 @@ def test_data_only_blocks_do_not_create_empty_streaming_units(on_missing):
     assert not actual.units and not actual.rings
     assert actual.components["dit"].fully_resident
     assert all(actual.placement(tensor.name).residency == "device" for tensor in tensors)
+
+
+@pytest.mark.parametrize("cold_start", ["thin", "full_then_trim"])
+def test_sharded_cold_start_uses_actual_host_admission(cold_start):
+    from vllm_omni.diffusion.weight_management.errors import HostCapacityError
+    from vllm_omni.diffusion.weight_management.host.admission import admit
+    from vllm_omni.diffusion.weight_management.host.election import ElectionRecord
+    from vllm_omni.diffusion.weight_management.host.record import LocalRecord
+    from vllm_omni.diffusion.weight_management.host.share import SharePlan
+
+    gib = 1024**3
+    model = inputs(ComponentDecl("dit", "dit", "dit", repeated_blocks=("blocks",)))
+    model.dit.blocks = nn.ModuleList(Block(gib // 16) for _ in range(32))
+    catalog = build_catalog(model)
+    catalog.entries["dit"].shapes_final = cold_start == "thin"
+    context = replace(make_startup_context(), world_size=8)
+    context.od_config.model_class_name = "MiniMaxH3Pipeline"
+    base = topology()
+    records = tuple(
+        LocalRecord(rank, 100 + rank, f"host{rank}", f"machine{rank}", None, (), 4 * gib, "fixture")
+        for rank in range(8)
+    )
+    topo = replace(base, world_size=8, records=records, coordinates=base.coordinates * 8)
+    actual = UnifiedOffloader(context).plan(
+        catalog, topo, policy(dit={"mode": "layer", "weight_transfer": "allgather"})
+    )
+    assert actual.components["dit"].cold_start == cold_start
+    demand = build_layout(actual.host_request(), expected_manifest(catalog)).demand()
+    assert demand.shard_bytes == gib
+    required = (
+        demand.local_bytes
+        + demand.shard_bytes
+        + demand.cold_extra_bytes
+        + demand.staging_bytes
+        + demand.transient_bytes
+    )
+    assert required == (5 * gib // 2 if cold_start == "thin" else 39 * gib // 4)
+    sharing = SharePlan(topo.deployment_id, False, (), (None,) * 8, (None,) * 8)
+    elections = tuple(
+        ElectionRecord(rank, "none", None, None, None, None, None, None, demand, None) for rank in range(8)
+    )
+    if cold_start == "thin":
+        admit(topo, sharing, elections)
+    else:
+        with pytest.raises(HostCapacityError, match="host capacity exceeded"):
+            admit(topo, sharing, elections)
+    enough = replace(topo, records=tuple(replace(record, available_bytes=required) for record in records))
+    admit(enough, sharing, elections)
+    below = replace(topo, records=tuple(replace(record, available_bytes=required - 1) for record in records))
+    with pytest.raises(HostCapacityError, match="host capacity exceeded"):
+        admit(below, sharing, elections)
 
 
 @pytest.mark.parametrize("kind", ["module", "remainder"])
