@@ -269,6 +269,8 @@ def prefetch_subfolders(
     local_files_only: bool | None = None,
     revision: str | None = None,
     include_root_metadata: bool = True,
+    cache_dir: str | None = None,
+    ignore_patterns: list[str] | str | None = None,
 ) -> None:
     """Materialise ``model``'s ``subfolders`` in the HF cache before loading.
 
@@ -285,6 +287,8 @@ def prefetch_subfolders(
         include_root_metadata: When True, also pull ``*.json`` at the repo
             root so ``model_index.json`` / ``config.json`` resolution during
             ``from_pretrained`` also hits a warm cache.
+        cache_dir: Optional checkpoint cache selected by the load configuration.
+        ignore_patterns: Optional file exclusions from the load configuration.
     """
     if local_files_only is None:
         local_files_only = os.path.isdir(model)
@@ -336,10 +340,16 @@ def prefetch_subfolders(
     for attempt in range(1, _PREFETCH_MAX_ATTEMPTS + 1):
         try:
             with _repo_prefetch_lock(model):
+                options: dict[str, Any] = {}
+                if cache_dir is not None:
+                    options["cache_dir"] = cache_dir
+                if ignore_patterns is not None:
+                    options["ignore_patterns"] = ignore_patterns
                 hf_api().snapshot_download(
                     repo_id=model,
                     revision=revision,
                     allow_patterns=allow_patterns,
+                    **options,
                 )
             logger.info("Prefetch complete for %s", model)
             return
@@ -454,6 +464,19 @@ def from_pretrained_with_prefetch(
     ``local_files_only`` loads cannot be healed by re-fetching, so they raise
     on the first failure exactly as before.
     """
+    from vllm_omni.diffusion.weight_management.interfaces import WeightBackend
+    from vllm_omni.diffusion.weight_management.startup import process_weight_backend
+
+    if process_weight_backend() is WeightBackend.UNIFIED:
+        from vllm_omni.diffusion.model_loader.construct import hf_component
+
+        return hf_component(
+            factory,
+            model,
+            subfolder=subfolder,
+            local_files_only=local_files_only,
+            **from_pretrained_kwargs,
+        )
     prefetch_list = list(prefetch_list)
     revision = from_pretrained_kwargs.get("revision")
     can_heal = not local_files_only and bool(model) and not os.path.isdir(model)

@@ -439,6 +439,117 @@ and host requests. Tied tensors share ownership. Planning allocates no device
 buffers and installs no hooks. `offload/test_discovery.py` exercises block
 discovery and aliases.
 
+## Native checkpoint preflight
+
+`loader/reader.py` resolves ordered `WeightSource`, `BufferSource`, and existing
+native pipeline sources using the configured checkpoint resolver, cache and
+revision. Model-relative paths resolve beneath the local model directory.
+The reader accepts safetensors and ZIP Torch checkpoints, including `.pt`,
+`.pth`, `.bin` and explicitly selected files with other suffixes. Explicit file selections are each
+resolved, while unqualified directories use the existing index resolution.
+Header preflight checks file extent, tensor metadata, duplicate keys, filters,
+and strip/add prefixes without reading tensor payloads. Torch metadata uses
+`FakeTensorMode` with `mmap=True` and the declared `weights_only` setting.
+`nested_key` selects a state mapping; Torch `BufferSource.key=None` requires a
+whole-file tensor. Older Torch serialization and unsupported tensor subclasses
+fail explicitly without an eager retry. Ordinary declared state
+dictionaries require destination coverage. Native custom writers retain their
+packed-name mappings and ignored keys; final write tracking must verify their
+destination coverage. Later sources override earlier names before values are
+produced. Duplicate keys within one file or shard source remain invalid.
+
+Construction can call `construct.inspect_checkpoint()` for immutable shape,
+dtype and child-mapping metadata. It exposes no tensors or trusted scope.
+The structure context records file provenance, and Reader rejects changes
+between construction inspection and preflight.
+
+Checkpoint-format adapters use existing source quantization dispatch and an
+exact native driver registry, separate from LoRA delta fusion. Format conversion
+precedes fusion, rule conversion and native TP views. The ModelOpt FP8 adapter
+reuses existing mapping/dequantization operations through lazy per-output
+transforms. Source winners retain scale dependencies from earlier sources.
+FP4, mixed-precision adapters and arbitrary tensor subclasses remain unsupported.
+This generic adapter facility does not enable H3 serialized quantization profiles.
+
+`ManifestEntry` and `ExpectedManifest` follow RFC #9875 section 10.2. Their
+canonical entries preserve component, kind, final shape/dtype/stride, aliases,
+and finalization replacement facts. `nbytes` is the strided storage extent,
+including gaps, rather than only the element count. Dynamic slots are excluded.
+Host layout consumers use these entries and `digest(names)` directly.
+
+`Preflight` exposes `expected_manifest` and component `content_identities`, plus
+Loader-owned `reader_state`. Identities include declarative mappings, selected
+file names/sizes/header digests, and final catalog metadata. Resolved cache
+paths and process-specific file stamps are excluded. Local payload bytes are
+not hashed; local checkpoint immutability remains a startup assumption. The
+reader rejects a changed file stamp before materialization.
+
+`NativeReader.iter_tensors(binding, pipeline=False)` yields module-relative
+names; `pipeline=True` yields the native pipeline's prefixed stream. For
+AllGather, Loader copies only Unit roots from `PlacementPlan.units` into Reader
+preflight. Pipeline streams use the longest matching declared source prefix as
+their namespace, falling back to the first dot-delimited checkpoint segment.
+Streams keep each namespace
+contiguous in first-source order, including its resident remainder and adapter
+assignments, so native component writers receive one complete stream. Within
+each namespace, or across all files and sources of a declared binding, Reader
+assigns each prefixed name to the longest dot-delimited Unit root, follows planned Unit order,
+then natural key order within each Unit, and places unmatched keys last. Declared
+bindings prepend their module path for matching; pipeline names already include
+that path. All streams select later-source winners before ordering final names.
+This metadata-only schedule retains lazy transforms and uses no payload
+prefetch or loading threads. Configured safetensors workers open naturally
+ordered files and service selected reads for eligible ordinary streams.
+Bounded plans, online quantization, filtered streams and the torchao strategy
+disable workers. Other plans preserve source/file iteration order.
+
+Lazy tensor views and dtype conversions retain metadata only. Meta-target copies read no
+payload. Other operations read individual tensors through the existing trusted
+scope, which ends before control returns to model code. Safetensors `get_slice`
+reads only values covered by the composed view, before any dtype conversions.
+Exact source rectangles, including row/column TP narrows and permuted views,
+use one selection. Regular runs through copying reshapes and contiguous-input
+views compose source intervals from metadata, capped at 4,096 intervals. This
+includes grouped projection rows followed by native TP slicing. Remaining
+supported compositions invert logical indices in tiles of at most 65,536
+elements and coalesce contiguous source intervals.
+Intermediate dtype rounding is preserved. Public lazy metadata retains shape,
+stride, and storage offset; selected materialized payloads use compact storage
+instead of allocating the source view's unused gaps. Storage-based
+`as_strided` views are rejected. Basic slice/select indexing and copying
+reshapes remain lazy; advanced tensor indexing materializes its input first.
+Every read releases its file owner, and Loader close invalidates retained lazy
+tensors and drains its workers. Torch mmap owners last only for the selected
+operation. Releasing a mapping alone leaves clean pages in the kernel cache.
+On Linux each rank tracks the source byte ranges selected by its own reads.
+Safetensors offsets come from the validated header. Torch ZIP offsets come
+from fake storage metadata when available. Unknown offsets are skipped.
+The reader combines touching or overlapping runs and rounds inward to whole
+pages before requesting `POSIX_FADV_DONTNEED`. Gaps and partial boundary pages
+remain cached. File identity is checked again before issuing the advice.
+
+Each rank queues one background batch after 1 GiB of eligible source reads
+and drains pending work at close. The threshold controls scheduling and
+does not cap memory. The kernel may retain busy pages and readahead beyond the selected
+range. The page cache is shared, so readers of the same bytes can still
+experience cache misses. HWM mappings are separate.
+
+`meta_materialized` events report zero per component and actual selected bytes
+when an unsupported lazy operation forces values despite an explicit meta
+destination. Meta `copy_` continues to read no payload.
+
+`loader/test_reader.py`, `test_torch_sources.py`, `test_checkpoint_formats.py`,
+`test_reader_scheduling.py` and `test_manifest.py` use generated checkpoints to
+verify these contracts. Fake-tensor metadata tests do not prove absent payload
+syscalls or page faults. Passing preflight does not imply
+native H3 inference or CPU offload.
+`loader/test_h3_pipeline_order.py` reproduces the native H3 repeated-source failure
+with real pipeline, DiT QKV and encoder writers under actual two-rank placement,
+then verifies complete streams and exact owned bytes for thin AllGather,
+rank-local and ordinary loading. Native malformed-source rejection stays active.
+The same path tests nested source prefixes with planned Units on both components
+through a custom pipeline writer that requires complete component streams.
+
 ## Storage lifetime and allocation
 
 Private storage releases each temporary mapping reference after creating its
