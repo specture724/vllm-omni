@@ -801,6 +801,216 @@ counts actual source, allocation and quantizer elements across thin owners and
 checks physical padding inversion without per-element index allocations. These tests do not establish
 full-model shared quantized inference or performance.
 
+## Unified resident Offloader
+
+`offload/` implements no-policy planning and the resident transaction (RFC #9877,
+04-1). Plans snapshot canonical/alias placements and byte demand without model
+mutation or allocation. Group confirmation precedes capacity admission; declared
+overlay slots and unique unsourced nonpersistent buffers allocate in the weights
+pool. Preparation failure restores buffer bindings and leaves host storage with
+its caller. A returned transaction owns storage until commit or abort.
+
+Commit validates the entire final manifest and live bindings before publishing
+slots or one-time residency. It installs reversible instance movement guards on
+owned non-HSDP modules, then transfers the existing resource ledger to runtime.
+Guards validate conversions on small probes and preserve managed storage for
+same-device no-ops, including `to_empty`. Carved and HSDP ownership is respected.
+Execution, sleep and close share a nonblocking lock; local exceptions and cleanup
+start no collectives. `offload/test_plan_none.py`, `test_transaction.py`,
+`test_guard.py` and `test_dependencies.py` cover these contracts on CPU.
+
+Basic module transfers and execution use the transaction and runtime described
+below. Loader and private HWM supply final host storage and overlay attachment.
+Compilation follows committed residency as described below. Legacy defaults are unchanged; CPU telemetry
+substitutes do not establish native memory-pool behavior.
+
+`offload/transfer.py` supplies `UnitTransfer`, fixed Unit records, and rank-local
+registered and staged transfers for 04-5.
+It captures detached final host views before rebinding live tensors to empty
+execution-device placeholders. A Unit uses one allocation and the same typed
+extent layout as planning. Module allocations of at least 10 MiB round up to a
+2 MiB multiple in both admission and final binding. This keeps live activations out of
+the split tail of a large CUDA segment so yielding can release the whole segment.
+Host extents and copy lengths exclude this padding. Two shared CPU chunks bound
+copy memory. Pinned copies wait for completion events before chunk reuse and
+live publication. Unpinned copies run synchronously. Yield restores placeholders
+and drops device storage without writing back to host. Local cleanup uses the existing
+resource ledger and remains idempotent after partial allocation or copy failure.
+`offload/test_module_transfer.py` checks bytes, strides, aliases, tensor identity
+and event ordering on CPU. Event doubles establish no native pinned-memory claim.
+The shared transaction prepares staging after capacity admission, returns
+canonical host views only while OPEN, and validates CPU residency and storage
+keys before commit. Final live references supply the sealed host sources;
+commit never reacquires writable views. Preparation records cataloged host slots
+and aliases, including outputs registered by quantization after preparation.
+Abort resolves current parameter/buffer objects, tolerates absent outputs, and
+detaches storage before host close. Ownership activates only after successful
+preparation handoff.
+
+Movement guards capture original dtype/stride metadata before placeholder
+rebinding, so an empty placeholder cannot hide a format conversion. Commit
+transfers module resources through the existing ledger; close removes guards,
+detaches aliases and releases local host ownership once. The public module
+preparation entry point commits automatic use/trigger hooks.
+`offload/test_module_transaction.py` checks admission,
+targets, sealed-source commit, malformed manifests and fault/abort cleanup on
+CPU with telemetry substitutes; native hardware proof remains separate.
+
+`offload/registration.py` adds the registration bridge from RFC #9877 unit
+04-5. Preparation queries platform capabilities only for pinned host Units and
+uses a conservative component/dtype estimate without requesting unsealed ranges.
+It allocates two bounded staging buffers when currently needed. HWM admission
+continues to reserve their full capacity, including possible late fallback.
+
+Commit validates final ranges and live source coverage, aligns within mapping
+bounds, and admits complete Units in registration order against the union of
+unique mapped bytes. Zero limits are unlimited. Unsupported access modes and
+Units exceeding the limit use staging. Each successful interval enters the
+existing resource ledger before first/last-page verification. Failed intervals
+stage every touching Unit; successful intervals survive only while another
+fully registered Unit needs them. Unregister failures fail commit and retain
+ledger responsibility for abort. Malformed metadata never becomes a fallback.
+Late fallback allocates staging before publishing residency or hooks.
+
+At commit each Unit records zero-copy byte spans, merging adjacent ranges in
+the same host storage only when their device offsets also line up. Registered
+and staged transfers reuse these spans on every activation. Registered copies
+are nonblocking. Staged Units keep the existing alternating bounded
+chunks and completion waits. Close drains device work before unregistering and
+detaches live views before releasing host storage. Per-Unit transfer logs report
+`registered` or `staging` and `limit`, `unsupported`, `failed`, or `pin_disabled`;
+registered-byte accounting counts only surviving intervals. The CPU cases in
+`offload/test_registration_transaction.py` exercise limits, shared pages,
+fallback, corrupt sources and ownership using small actual Linux mappings.
+Preparation also allocates one fixed buffer per present Transport ring, two
+AllGather shard slots, and one int64 order receive buffer per AllGather component
+in `slots()`. Capacity admission adds eight permanent bytes for each AllGather
+Unit order tensor beyond the pure plan demand. Each ring holds its largest two Units, or its sole Unit. HEAD starts
+at zero; TAIL ends at the ring buffer end. Typed views share these addresses.
+Overlays, moved unsourced nonpersistent buffers and fixed per-AllGather-Unit
+order tensors use `weights()`. Unsourced HSDP buffers remain with their owner.
+The transaction prepares slots, overlays, copy resources, unsourced buffers,
+and typed views in that order. Normal tensors and version counters survive
+outer inference/no-grad contexts because fixed allocation and view construction
+explicitly disable those modes, restoring the caller's mode afterward.
+
+Before point 2, preparation validates canonical host-request coverage against
+placement and Units. Writable `HostStorage.view()` access requires the later
+`connect_writer()` phase. Shared waiters can have metadata-only targets before
+that barrier. Preparation does not connect waiters or read payloads. `target()`
+resolves actual canonical views only during the connected Loader phase.
+
+Commit permits planned sharded meta targets. Declared final replacements rebuild
+rank-local and shared flattened layouts. Ring top-two demand, maximum shard-slot
+demand and service-use demand must fit their original admission. Successful
+rebuilds keep fixed backing addresses. Rank-local records retain detached final
+host views. AllGather records retain zero-copy uint8 views of owned sealed ranges,
+one per positive dtype group, after validating exact counts, lengths, flatten
+order and mapping bounds. They do not read full meta or outside-shard tensors.
+
+The existing transaction ledger owns fixed buffers, streams/events, order
+tensors, registrations, staging and placeholder actions together. It drains work,
+removes hooks, releases device resources, unregisters intervals, releases staging,
+rebinds placeholders, and closes host storage in `ResourceKind` order. Preparation
+failure restores original unsourced buffer bindings and leaves storage with the
+caller. Commit failure retains transaction ownership until explicit abort.
+`offload/test_fixed_transaction.py` and `offload/test_fixed_commit.py` check fixed
+layouts, owned shard records,
+replacement admission, gradient-mode boundaries and failure/close ownership.
+`UnitTransfer.copy_into(unit_id, destination, stream=...)` enqueues the actual
+registered or bounded staged bytes into a ring-position Unit byte slice or a
+shard-slot buffer. It uses final record offsets, preserves live placeholders,
+and leaves readiness and scheduling to its caller. Use-triggered loading reuses
+this primitive before waiting and rebinding its live tensors.
+Rank-local ring scheduling is implemented. AllGather execution remains RFC 04-7
+and fails explicitly until that runtime dependency lands.
+
+`offload/hooks.py` uses the existing HookRegistry without replacing cache
+`new_forward` implementations. Unit roots and direct tensor owners enter a
+nested use depth; normal and exceptional exits balance that depth. Hook-only
+components record use without moving their own weights. All hooks require
+the thread owning `runtime.execution()`. Component transitions validate idle
+victims, release them and empty cache before allocating an incoming Unit.
+Encoders may coexist, while unselected VAE remains resident and hook-free.
+
+The runtime holds one nonblocking execution/lifecycle lock. Forward failure
+yields local Units and retains sealed host bytes for a later request. Sleep
+yields Units before allocator sleep; wake permits fresh copies. Close drains
+copies and compute before dropping device storage, removes owned hooks/guards
+and closes host storage locally. Capture cannot load or yield managed Units.
+Rank-local rings use the fixed resources described below. AllGather execution follows the fixed ring path below. Compilation uses the
+committed catalog boundary described below.
+`offload/test_module_runtime.py` exercises real CPU forwards, nested failures,
+cache-hook composition, role transitions, thread ownership and sleep/wake.
+
+Runner C17 enters execution and gradient contexts before request/step preparation,
+cache work and pipeline calls. The same paths serve memory profiling.
+`offload/test_runner_scope.py` invokes managed CPU modules in preparation and
+cache callbacks and verifies exceptional/early-return scope release.
+
+## Rank-local Unit runtime
+
+`offload/runtime.py` owns the single nonblocking execution/lifecycle lock,
+thread authorization, component yielding, Unit depths, and global streaming
+exclusion. `ring.py` owns one independent two-position table per Transport.
+`transfer.py` continues to own physical buffers, final host sources, prepared
+views, and bounded copies. Runtime binding uses `activate()` and `detach()`;
+startup retains its one-time `bind()` operation.
+
+Each rank-local ring uses the admitted top-two allocation. HEAD begins at zero;
+TAIL ends at the buffer boundary. Entry waits for readiness and binds prepared
+views. A miss replaces the side opposite the preceding Unit and updates its
+successor prediction. Prefetch runs on the copy stream and waits for the
+displaced position's compute-done event before writing. The compute stream waits
+for readiness before any model or cache hook reads weights. Normal execution
+retains the local ring; sleep and exceptional recovery drain and clear it.
+No ring Unit allocates another device backing during execution.
+
+A TP=1 H3 vocabulary embedding that forms its own rank-local remainder Unit
+opts into host lookup. The use hook selects the requested rows from the sealed
+host tensor and passes only the copied rows to the embedding forward. The full
+table stays behind its placeholder. TP-sharded embeddings, whole modules and
+ring blocks keep the regular transfer and binding path.
+
+HookRegistry ring/use hooks retain existing cache `new_forward` overrides.
+Both roots and direct tensor owners balance depth. Different streaming Units
+cannot nest, including across Transports. Current HookRegistry invokes
+`on_forward_error` for hooks whose entry completed. Runtime scope recovery
+handles propagated errors; a prefetch failure recovers immediately because its
+pre hook did not complete. Entry recovery preserves any enclosing use Unit's
+weights and depth. Neither recovery starts a collective.
+
+Managed hooks reject execution on another thread or outside `execution()`.
+Ring/use hooks reject capture; trigger hooks reject capture when yielding is
+required. Ring execution uses `no_grad`; resident/module execution uses
+`inference_mode`, with HSDP retaining `no_grad`. C17 scopes include request
+preparation, cache refresh, forward, and stepwise work. Unified dummy loads keep
+their existing gradient behavior without querying the legacy offload resolver.
+Native H3 encoder entry points and the denoise sampler preserve the unified
+caller's inference state, so ring activations retain version counters and
+module calls retain inference mode. Legacy encoder and denoise calls still
+enter inference mode. The actual ring controls are in
+`offload/test_h3_encoder_grad_mode.py` and `offload/test_h3_denoise_grad_mode.py`.
+C19 dispatch scopes extension methods, including unchanged DreamZero decode
+methods, and excludes custom pipeline reinitialization so it can close runtime.
+
+Sleep yields use allocations, empties both ring tables and live bindings, and
+preserves host storage plus permanent/fixed addresses. Wake retains empty rings
+for reload. Terminal close drains through the resource ledger, removes owned
+hooks/guards, and releases local resources without CPU restoration or a new
+collective.
+
+`test_ring_rank_local.py` checks actual CPU bytes, padded fixed-buffer bounds,
+misses, interleaved DiTs, cache hooks, nesting, failure recovery, event submission
+order, and sleep/wake addresses. `test_worker_extension_scope.py` checks actual
+DreamZero dispatch and selected VAE reload. `test_runtime_runner_grad.py` checks
+the HSDP context in both runner paths. CPU stream doubles do not establish
+asynchronous CUDA safety, physical device peaks, H3 output parity, or performance.
+`test_ring_rank_local_gpu.py` exercises actual queued forwards with pinned
+asynchronous staging and synchronous pageable fallback. It checks fixed backing,
+steady live allocation, error recovery, and runtime sleep/reset. It does not
+measure allocator-reserved cache or end-to-end H3 performance.
+
 ## Storage lifetime and allocation
 
 Private storage releases each temporary mapping reference after creating its
