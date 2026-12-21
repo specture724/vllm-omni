@@ -7,7 +7,7 @@ from __future__ import annotations
 import fnmatch
 from collections.abc import Iterable, Mapping
 from functools import partial
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 import regex
 import torch
@@ -15,7 +15,14 @@ from torch import nn
 from vllm.utils.import_utils import resolve_obj_by_qualname
 
 from ...errors import ConstructionError, PreflightError
+from ..catalog import ComponentFacts, _infer, _resolve
 from .types import RuleTable, RuntimeDtype
+
+if TYPE_CHECKING:
+    from vllm_omni.diffusion.model_loader.construct import WeightDeclaration
+
+    from ...interfaces import StartupContext
+    from ..loader import StructureFacts
 
 
 class DtypeConfig(Protocol):
@@ -68,6 +75,153 @@ def _dtype_override(table: RuleTable, name: str, stage: torch.dtype, platform: s
 def value_dtype(table: RuleTable, name: str, stage: torch.dtype, platform: str) -> tuple[torch.dtype, str]:
     """Resolve checkpoint dtype and rounding for both preflight and writes."""
     return _dtype_override(table, name, stage, platform) or (stage, "checkpoint")
+
+
+def construction_facts(
+    model: nn.Module, ctx: StartupContext, declarations: tuple[WeightDeclaration, ...]
+) -> StructureFacts:
+    """Set meta layout/ties and return catalog identity and no-quantization diagnostics."""
+    from ...components import _DECLARATIONS
+    from ..loader import StructureFacts, _modules, _sources
+    from . import resolve_table
+
+    modules = _modules(model)
+    source_owners, _ = _sources(modules, {id(item.module): item for item in declarations})
+    paths = {id(module): path for path, module in reversed(tuple(modules.items()))}
+    buffers: dict[int, list[tuple[str, nn.Module, str, torch.Tensor]]] = {}
+    buffer_specs: dict[tuple[int, str], tuple[torch.dtype, torch.memory_format]] = {}
+    for path, module in modules.items():
+        for name, tensor in module._buffers.items():
+            if tensor is not None:
+                full_name = f"{path}.{name}" if path else name
+                buffers.setdefault(id(tensor), []).append((full_name, module, name, tensor))
+    dtypes: dict[str, torch.dtype] = {}
+    identities: dict[str, list[str]] = {}
+    violations: list[str] = []
+    no_quantization: list[str] = []
+    components = _DECLARATIONS.get(model)
+    if components is None:
+        components = _infer(model)
+    for declaration in declarations:
+        if declaration.rules is None:
+            continue
+        table = resolve_table(declaration.rules)
+        root = paths[id(declaration.module)]
+        subtree = {id(module) for module in declaration.module.modules()}
+        carved = {
+            id(child)
+            for other in declarations
+            if other is not declaration and id(other.module) in subtree
+            for child in other.module.modules()
+        }
+        prefix = root + "." if root else ""
+        for alias, canonical in table.tied:
+            target = _resolve(declaration.module, canonical)
+            original = _resolve(declaration.module, alias)
+            if (
+                not isinstance(target, nn.Parameter)
+                or not isinstance(original, nn.Parameter)
+                or target.shape != original.shape
+                or target.dtype != original.dtype
+            ):
+                raise ConstructionError("invalid rule parameter tie", where=prefix + alias)
+            owner_path, _, key = alias.rpartition(".")
+            owner = _resolve(declaration.module, owner_path) if owner_path else declaration.module
+            owner._parameters[key] = target
+        stage = declaration.stage_dtype
+        aliases = dict(table.tied)
+        for name, parameter in declaration.module.named_parameters(remove_duplicate=False):
+            if source_owners.get(prefix + name) != f"declared:{root}":
+                continue
+            canonical_name = aliases.get(name, name)
+            override = _dtype_override(table, canonical_name, stage, ctx.device.type)
+            if parameter.is_floating_point():
+                dtypes[prefix + name] = override[0] if override else stage
+            if override and override[0] == torch.float32:
+                parent_path = name.rpartition(".")[0]
+                owner = declaration.module.get_submodule(parent_path)
+                method = getattr(owner, "quant_method", None)
+                if method is not None:
+                    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+                    from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
+
+                    if type(method) not in (UnquantizedLinearMethod, UnquantizedEmbeddingMethod):
+                        path = f"{prefix}{parent_path}".rstrip(".")
+                        no_quantization.append(path)
+                        violations.append(f"{path}: fp32 rule conflicts with {type(method).__qualname__}")
+        for path, module in declaration.module.named_modules():
+            if id(module) in carved:
+                continue
+            for name, tensor in module._buffers.items():
+                relative = f"{path}.{name}" if path else name
+                if tensor is None or not tensor.is_floating_point():
+                    continue
+                if override := _dtype_override(table, relative, stage, ctx.device.type):
+                    buffer_specs[id(module), name] = (override[0], torch.preserve_format)
+        for rule in table.memory_format:
+            if rule.platforms and ctx.device.type not in rule.platforms:
+                continue
+            if any(getattr(ctx.od_config, key, None) != value for key, value in rule.config):
+                continue
+            module_type = resolve_obj_by_qualname(rule.module_type) if rule.module_type else nn.Module
+            selected_modules = {
+                id(child)
+                for name, module in declaration.module.named_modules()
+                if fnmatch.fnmatchcase(name, rule.module) and isinstance(module, module_type)
+                for child in module.modules()
+            }
+            memory_format = getattr(torch, rule.format)
+
+            def convert(tensor: torch.Tensor) -> torch.Tensor:
+                """Convert parameters here; buffers are validated and converted by alias group."""
+                return (
+                    tensor.to(memory_format=memory_format)
+                    if tensor.ndim in (4, 5) and id(tensor) not in buffers
+                    else tensor
+                )
+
+            for path, module in declaration.module.named_modules():
+                if id(module) not in carved and id(module) in selected_modules:
+                    for name, tensor in module._buffers.items():
+                        if tensor is not None and tensor.ndim in (4, 5):
+                            dtype, _ = buffer_specs.get((id(module), name), (tensor.dtype, torch.preserve_format))
+                            buffer_specs[id(module), name] = (dtype, memory_format)
+                    module._apply(convert, recurse=False)
+        for component in components:
+            roots = (component.path,) if isinstance(component.path, str) else component.path
+            if any(
+                not root or not path or root == path or root.startswith(path + ".") or path.startswith(root + ".")
+                for path in roots
+            ):
+                identities.setdefault(component.name, []).append(table.identity)
+    conversions: dict[int, tuple[torch.dtype, torch.memory_format]] = {}
+    for identity, entries in buffers.items():
+        selected_specs = [
+            buffer_specs[id(module), name] for _, module, name, _ in entries if (id(module), name) in buffer_specs
+        ]
+        if not selected_specs:
+            continue
+        expected = None
+        for path, module, name, tensor in entries:
+            dtype, memory_format = buffer_specs.get((id(module), name), (tensor.dtype, torch.preserve_format))
+            layout_target = torch.empty_strided(tensor.shape, tensor.stride(), dtype=tensor.dtype, device="meta").to(
+                dtype=dtype, memory_format=memory_format
+            )
+            layout = (layout_target.dtype, layout_target.stride())
+            if expected is not None and layout != expected:
+                raise ConstructionError("aliased buffer has conflicting final dtype or layout", where=path)
+            expected = layout
+        conversions[identity] = selected_specs[0]
+    for identity, (dtype, memory_format) in conversions.items():
+        replacement = buffers[identity][0][3].to(dtype=dtype, memory_format=memory_format)
+        for _, module, name, _ in buffers[identity]:
+            module._buffers[name] = replacement
+    return StructureFacts(
+        final_dtypes=dtypes,
+        components={name: ComponentFacts(tuple(dict.fromkeys(values))) for name, values in identities.items()},
+        dtype_violations=tuple(violations),
+        no_quantization=tuple(dict.fromkeys(no_quantization)),
+    )
 
 
 def configuration(module: nn.Module) -> dict[str, object] | None:

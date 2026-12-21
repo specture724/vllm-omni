@@ -550,6 +550,257 @@ rank-local and ordinary loading. Native malformed-source rejection stays active.
 The same path tests nested source prefixes with planned Units on both components
 through a custom pipeline writer that requires complete component streams.
 
+## Startup adapter fusion
+
+`loader/adapters/` implements header-only diffusers, Kohya, released FastH3,
+and VDN converters. The registry claims specific native release identities
+before generic factor signatures. User fusion precedes declared fused fixed
+adapters; intrinsic alpha/rank is applied once, and fusion requires
+`lora_scale=1`. Ordinary PEFT and fixed overlays require their separate
+construction producers.
+
+Loader prepares immutable file references and ordered operations after catalog
+assembly, before placement. Preflight reuses those references, checks source
+stamps, target keys and shapes, assignment collisions, and native branch
+coverage before writing. Already quantized source tensors reject dense fusion;
+registered online quantization still receives dense fused preweights.
+
+Both ordinary and rule-table readers attach operations to original checkpoint
+names before renames, merges, grouped layouts or native TP slicing. Only a
+materialized target reconstructs its delta. Meta destinations read neither base
+nor adapter payload. Full delta reconstruction preserves the legacy product
+shape while the base read covers only the selected view. Temporary factors and
+deltas are released per target, without a persistent payload cache.
+
+Generic combination rounds both operands to stage dtype. FastH3 reconstructs
+and adds in fp32, then returns checkpoint dtype. VDN retains each sorted
+adapter's checkpoint-dtype addition separately, before later stage casts.
+Collapsing VDN deltas would change bf16 rounding. Native assignment and branch
+headers join the same contiguous component and Unit ordering as base weights.
+The original native TP loaders and online quantizers remain the only writers.
+
+Component identities include ordered adapter provenance, selected headers,
+format arithmetic and fused mode. They exclude resolved cache paths, payload
+bytes and runtime adapters. Adapter scratch bounds include live factor uploads,
+widening, products, layout copies, selected base/output casts and index tiles.
+Device admission adds this bound to existing quantization scratch. Host
+admission conservatively adds the same adapter bound to the largest selected
+checkpoint-input bound, preserving the existing quant-layer maximum.
+
+`loader/test_adapters.py` compares generated native fixtures with unchanged
+legacy arithmetic, including stage/checkpoint dtype differences, sequential VDN
+rounding, TP views, rule transforms, fixed order, identities and read elision.
+The CUDA packet in `loader/test_adapters_gpu.py` compares native column/row TP
+loaders and per-tensor FP8 bytes/scales at TP1 and TP2 with resident and host
+targets. Passing generated linear fixtures does not establish native H3 adapter
+inference quality or another pipeline's migration.
+
+## Native materialization
+
+`loader/writer.py` binds every canonical final tensor to the actual
+`transaction.target(name)` host view, or allocates permanent execution-device
+storage in the weights pool when the target is `None`. Parameters retain
+identity, subclass, grad flags, loader attributes, and ties through tensor
+swaps. Registered buffers and their aliases bind to the same final view.
+Buffers use detached views so later placeholder rebinding releases host storage
+without retaining the backing view's base tensor.
+Wrong target layouts, invalid host devices, and overlapping canonical storage
+ranges fail before writing. Shape/dtype/stride-correct meta host targets retain
+observed write coverage without reading lazy payloads. Fixed overlays use the
+same destination tracker. Selected finalization replacements retain their
+initial targets until whole-model work completes.
+
+Declared writers, module `load_weights`, and the native pipeline's existing
+`load_weights` consume the lazy streams. The generic path uses existing
+parameter loaders. Returned names receive no completeness credit. A dispatch
+mode observes actual destination storage/offsets and counts disjoint
+semantic element regions, including packed QKV/MLP slices and `.data` aliases.
+It supports copy, fill, zero, index-copy, index-put, masked-fill and scatter.
+Indexed operations require concrete indices and contiguous destinations;
+accumulating writes cannot initialize previously unwritten storage.
+Only complete host tensors call `storage.note_written`, once. Missing regions,
+overlapping writes, unsupported mutation operations, and caught write failures
+fail startup. Full strided destinations and contiguous packed slices are
+supported; partial noncontiguous destinations are explicitly unsupported.
+Native model loaders retain their own mappings and fused-source validation.
+Loader does not separately invoke model post-load hooks.
+Rollback clears unwound traceback locals in cause/context chains and retained
+write violations before restoring bindings, preserving diagnostics and chains.
+Exception arguments or application caches retaining destination views remain
+unsupported.
+
+`loader/finalize.py` selects registered operations during construction and
+records canonical replacement names and shape-finality before planning.
+The empty production registry is a supported no-op. Operations allocate
+permanent device replacements in `weights()` and keep temporary work outside
+sleep pools. A byte guard protects undeclared tensors. Equal-layout replacements
+copy into the original target, and aliases point to the canonical object.
+Changed-layout replacements stay live until seal rebuilds private local storage
+or the admitted full-then-trim shard layout. Unknown finality is legal on full
+paths; thin loading requires final shapes without replacements. Existing host
+sharing eligibility excludes replacement and unknown layouts.
+
+Finalization verifies actual canonical/alias bindings and creates the RFC #9875
+section 10.3 `FinalEntry`/`FinalManifest` records from live tensors. Host storage
+keys are canonical names. `live(name)` returns the actual bound objects;
+process-local live references cannot be pickled and are excluded from the
+metadata digest. Write provenance is also excluded from the final digest. CPU destinations have
+`self` provenance, local shared meta destinations have `shared` provenance, and
+Loader-declared sharded meta targets have `out_of_range` provenance.
+
+Storage seals before model evaluation. It may rebind host objects to final CPU
+views during seal. Loader verifies canonical/alias identity, shape, dtype,
+stride, and disjoint extents, then snapshots the new storage before evaluation.
+Shared targets must become CPU; thin out-of-range targets may remain meta.
+Sharded parameters use temporary execution-device placeholders during evaluation
+and restore sealed bindings even on failure. Skip-softmax calibration runs before
+every pipeline evaluation under the same guard, including shared waiters.
+A dispatch guard rejects managed
+byte writes during seal/eval, and retained read-trap violations fail finalization. Loader keeps read traps
+until close; the startup driver closes Loader before commit. Closing or failing
+before successful finalization restores original parameter/buffer bindings and
+drops new device references. Closing after success preserves final model
+tensors. Host storage remains owned by the transaction throughout.
+
+`loader/hsdp.py` reuses `PipelineModules.outermost_dits` to mark managed
+component ownership before planning. Nested DiT declarations inherit the same
+outermost owner. The existing L03 policy check excludes those components from
+offloading; no-policy placement is `hsdp` with false fully-resident facts.
+Managed weights never acquire HWM targets.
+
+Full HSDP loading uses the same Reader, native writers, fusion and immediate
+layerwise quantization. Managed meta parameters and final quantization outputs
+materialize on CPU. Initialized constructor buffers retain their values and
+aliases, including checkpoint-absent persistent buffers. After write completion,
+the existing FP8 FSDP preparation and `apply_hsdp_to_model` execute inside
+`weights()`. Loader refreshes live logical DTensor bindings after sharding and
+emits `hsdp` final residency without host storage keys. Physical range checks use
+local shard storage. No legacy post-load hooks or `to_empty` calls are added.
+
+`loader/test_hsdp_loader.py` checks actual CPU FSDP storage, native and default
+writers, retained buffers, aliases, placement exclusions, and failure rollback.
+CPU checks do not establish two-GPU forwarding or native sleep-pool behavior.
+
+Known FP8 FSDP layout replacements are recorded from the authoritative method
+types and declared quant output layouts before planning. Final shape/stride
+changes therefore reach the normal commit verifier as declared replacements.
+HSDP finality does not affect HWM shape eligibility because HSDP owns those
+weights independently.
+
+Pre-sharded HSDP passes Reader-selected canonical names, raw keys and resolved
+files into the existing checkpoint binding planner. The planner retains its
+custom-loader policy and runtime shape/dtype checks. It preserves real buffers
+absent from the selected checkpoint and includes explicitly sourced data buffers.
+File filters, prefixes, aliases and later-source winners remain Reader-owned.
+Non-safetensors DCP sources, format adapters and unsupported transformations fail
+before allocation. Legacy source planning keeps its default behavior.
+
+The Loader reuses existing HSDP preparation, meta group/root sharding, and DCP
+rank-slice reading. A child-first, meta-only `Module._apply` materializer retains
+real constructor buffers and updates FSDP's internal local storage. Permanently
+replicated ignored parameters and local shards allocate inside `weights()`.
+Swap-on-conversion is restored on success and failure. DCP reads run synchronously
+in the trusted Reader scope under the same physical write tracker; missing or
+duplicate slices fail. Loader checks source stamps before materialization and
+DCP access, skips legacy meta/post-load hooks, and excludes DCP-owned names from
+native streams. P28 still rejects pre-sharded LoRA and quantization.
+
+`test_hsdp_finality.py` runs the actual layout helper and transaction commit with
+a CPU-only registered metadata driver. `test_hsdp_presharded.py` checks real DCP
+values and FSDP internal storage, initialized/source-backed buffers, exact write
+coverage, source immutability and P28 rejection. These metadata tests do not
+establish FP8 kernel execution or two-GPU pre-sharded performance.
+
+`loader/test_writer.py` uses generated safetensors, real host views sharing a
+storage arena, and actual native-style packed loaders to verify values,
+intermediate dtype rounding, subclass/alias preservation, missing fused bytes,
+false name reports, cleanup, and post-seal mutation rejection. This is a dense
+materialization proof; actual H3 decoder/inference and service-time offload
+remain separate integration evidence.
+
+## Layerwise quantization
+
+`loader/quant.py` registers exact quantization method types and declares their
+preweights, final output layouts, stable transform identity, and native kernel.
+The catalog substitutes final `quant_output` tensors for transient preweights.
+The initial native adapter supports CUDA per-tensor online FP8 with the Cutlass
+kernel, including its transposed weight and alignment padding. Unknown methods,
+other kernels, and requantization sources fail during construction. Registering
+a method requires explicit output metadata and a stable identity that includes
+its weight-transform options; no object representation is used as a fallback.
+
+Loader unwraps vLLM's deferred online loaders and retains the original loaders.
+Its replacement hooks allocate one layer's device preweights outside sleep
+pools, preserve native TP slicing and packed writes, and process immediately
+after every preweight is complete. Writes that bypass an unallocated preweight's
+loader fail. The real method initializes runtime attributes; Loader checks its
+outputs against the declarations, copies into final storage, rebinds the original
+parameter objects, and releases preweight storage before starting another layer.
+Incomplete layers and output layout mismatches fail startup. The write tracker
+updates only the current layer’s temporary bindings. Final destinations stay
+indexed across layers.
+
+`ExpectedManifest.write_groups` declares opaque sets of final outputs that need
+one producer. Their separate control digest includes any actual TP collective
+dependency. Point-one fingerprints carry each rank's declarations and exact
+local-host tensor membership; assignments do not enter content or layout
+fingerprints. Registered transform identities, input/output layouts, native
+kernels and package/registry versions do enter component content identities.
+Host scheduling selects complete TP cohorts, and Loader independently checks
+producer flags and processing order on the actual TP CPU group before reading
+payloads. Mixed local-host/independent output groups fail preflight. Crossed
+independent elections that leave no complete producing TP cohort fail closed;
+cohort election needs further integration. Planned sharded output groups may
+mix real and meta host targets across dtype groups. Every output in a mixed
+group must be a planned host shard; partial plans and mixed local shared groups
+fail before payload reads.
+
+For thin shards, the registered native FP8/Cutlass producer captures original
+loader copies into meta preweights and processes layers in catalog order.
+Storage supplies authoritative tensor-relative physical ownership; the load
+transaction pairs it with the confirmed AllGather group. A full local interval
+and an empty interval both participate in the same partial protocol.
+Loader inverts transpose and static padding using at most two boundary rows
+and one rectangular source range, then retains only compact owned preweights.
+Shard MAX statistics precede the native conditional TP MAX, scale calculation
+and quantization operations. Only owned weight, scale, bias and padding bytes
+are written. Native preprocessed initialization preserves runtime dimensions,
+logical output width and the padded reload loader. Aliases and original
+packed/TP loaders retain their ordinary coverage and validation.
+
+Complete local, resident, HSDP and full-then-trim producers retain the complete
+method. Entirely meta outputs skip checkpoint reads. The Cutlass FP8 consumer
+uses the same preprocessed initialization as thin shards, without allocating
+zero-filled device preweights or running quantization. Methods without that
+initializer retain bounded dummy processing. Process-group timeouts and startup
+confirmation bound peer failures; local abort and close add no collectives.
+The generic AllGather runtime is described below.
+
+`TransientNeed.quant_layer_bytes` describes preweights only. The native method
+also allocates FP8 output and possible padded output while preweights are live;
+resident final storage is allocated separately in the weights pool. The
+preweight bound does not claim to bound total GPU write peak.
+
+`loader/transient.py` observes actual execution-device transient storage during
+quantized writes. `write_transient_peak` emits once per quantized component,
+including zero: `peak_bytes` counts simultaneous distinct real storage capacities;
+`quant_layer_bytes` retains the catalog's preweights-only allowance. Permanent
+targets, meta/fake tensors and storage-less wrappers do not count. Weak storage
+references preserve view lifetimes without retaining allocations. Reader lazy
+materialization resumes only this observer so short-lived fusion/scratch tensors
+are visible without reactivating semantic write coverage. This is not whole-process
+physical RAM or a global allocator peak. `loader/test_transient.py` checks actual
+lifetimes, nested reads, meta consumers and component events.
+
+`loader/test_quant.py` exercises catalog, lazy-reader and final-storage behavior.
+`loader/test_quant_multiproc.py` uses real Gloo TP groups to check statistics,
+order and read elision. `loader/test_quant_gpu.py` compares native FP8 bytes and
+runtime attributes for host/resident targets and checks native storage expiry
+across multiple layers while Loader remains alive. `loader/test_quant_partition.py`
+counts actual source, allocation and quantizer elements across thin owners and
+checks physical padding inversion without per-element index allocations. These tests do not establish
+full-model shared quantized inference or performance.
+
 ## Storage lifetime and allocation
 
 Private storage releases each temporary mapping reference after creating its
