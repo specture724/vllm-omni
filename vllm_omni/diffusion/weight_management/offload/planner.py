@@ -13,6 +13,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import replace
 from math import prod
 from types import MappingProxyType
+from typing import TYPE_CHECKING
 
 from torch import float64, nn
 
@@ -20,7 +21,9 @@ from ..components import ComponentCatalog, pipeline_of
 from ..errors import PlanningError
 from ..interfaces import (
     HostRequest,
+    HostStorage,
     HostUnitRequest,
+    OffloadRuntime,
     ShardedComponentRequest,
     StartupContext,
     Topology,
@@ -47,6 +50,9 @@ from .plan import (
     UnitKind,
     unit_layout,
 )
+
+if TYPE_CHECKING:
+    from .transaction import UnifiedLoadTransaction
 
 logger = logging.getLogger(__name__)
 _FP8_SCALAR_SCRATCH_BYTES = 8 * float64.itemsize
@@ -499,3 +505,17 @@ class UnifiedOffloader:
 
             log_event(logger, event.event, level=logging.INFO, **event.fields)
         return result
+
+    def prepare_materialization(
+        self, model: nn.Module, plan: PlacementPlan, storage: HostStorage
+    ) -> UnifiedLoadTransaction:
+        """Admit device capacity and return the owning resident/module transaction."""
+        from .transaction import prepare_resident
+
+        return prepare_resident(self.ctx, model, plan, storage)
+
+    def setup_compile(self, model: nn.Module, catalog: ComponentCatalog, runtime: OffloadRuntime) -> None:
+        """Compile committed catalog targets through the generic setup boundary."""
+        from .compile_setup import setup_compile
+
+        setup_compile(self.ctx, model, catalog, runtime)

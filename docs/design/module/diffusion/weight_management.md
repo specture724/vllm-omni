@@ -1011,6 +1011,63 @@ asynchronous staging and synchronous pageable fallback. It checks fixed backing,
 steady live allocation, error recovery, and runtime sleep/reset. It does not
 measure allocator-reserved cache or end-to-end H3 performance.
 
+## AllGather Unit runtime
+
+`UnitTransfer.gather_into()` alternates the two prepared shard inputs. It waits
+on the host for a slot's prior assembly before enqueueing another host read.
+The dedicated assembly stream gathers a fixed int64 canonical Unit identity and
+asserts equality on the device while H2D and prior compute can still run. Only
+the uint8 payload gathers wait for H2D and the destination compute-done event.
+Each flattened dtype group has its own payload. Readiness and
+slot completion record on assembly. Every operation uses `plan.group(component)`.
+Normal execution exit waits for the last assembly event to surface asynchronous
+assertions before outputs return. Compute can remain queued.
+Canonical identities distinguish components sharing a process group and do not
+change with rank-local Unit presence. Preparation rejects local ID collisions.
+
+Successor learning and prefetch stay within the AllGather component. Normal
+execution clears AllGather identities and placeholders, retaining physical
+compute-done dependencies for the next execution. The first Unit therefore
+assembles on every forward. In mixed plans, local destination reuse also waits
+on the host before H2D. These waits keep host-copy streams independent of a
+stuck assembly stream. Pure rank-local scheduling retains its existing overlap.
+
+A lifetime submission counter and each execution's starting count distinguish
+current participation from previous forwards. An escaping error after current
+participation makes the runtime unavailable and requires replica termination.
+Runtime scope preserves the original exception. Normal exit rejects a caught
+terminal assembly failure. A completed assembly event permits ordinary local
+cleanup. An incomplete event, query failure, or partial collective submission
+quarantines possible device targets until process exit.
+
+Quarantine retains device storage before aliases become placeholders. The set
+includes fixed rings, shards, order tensors, permanent manifest tensors, overlay
+slots, moved buffers, active use allocations, streams, events, bound groups, and
+pool owners. A deliberately unmatched CPython reference keeps the immutable
+owner tuple alive after module globals and native shutdown callbacks run. Native
+pool snapshots retain every current MemPool and pluggable allocator, including
+pools created after startup. The ledger still drains independent H2D, removes hooks and guards,
+releases registration and staging, and closes host storage. It skips assembly
+and device-wide waits when assembly is unsafe. Quarantine retains no host
+mapping or source view. Fatal worker shutdown preserves external device owners
+and skips graph frees, group destruction, device probes, and native pool frees.
+An external LoRA owner can retain CPU adapter caches on this terminal path.
+A later engine in the same process is rejected.
+
+`test_ring_allgather_multiproc.py` uses real Gloo groups, committed transactions,
+and actual shard storage for byte reconstruction, component groups, partial
+local presence, and order mismatch. `test_allgather_lifecycle.py` checks event
+ordering and terminal cleanup, including a pinned native free-callback control.
+`test_allgather_fatal_dispatch.py` checks the real dispatcher error paths.
+`test_ring_allgather_gpu.py` exercises real NCCL reconstruction with queued
+compute, fixed addresses, and pinned or pageable staging.
+CPU and Gloo checks do not establish CUDA ordering, native H3 encoder
+participation, H3 output parity, or performance. For H3 with encoder TP=1,
+rank zero alone encodes and publishes errors, hidden states and tags unless
+the encoder itself uses AllGather. DiT AllGather alone does not require peer
+encoding. Encoder AllGather and unified multi-rank encoder TP retain collective
+input distribution and error publication across the replica.
+
 ## Storage lifetime and allocation
 
 Private storage releases each temporary mapping reference after creating its
