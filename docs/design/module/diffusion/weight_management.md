@@ -1068,6 +1068,63 @@ the encoder itself uses AllGather. DiT AllGather alone does not require peer
 encoding. Encoder AllGather and unified multi-rank encoder TP retain collective
 input distribution and error publication across the replica.
 
+## Basic unified activation
+
+`--weight-backend unified --diffusion-offload module` selects module
+offload of DiT and text/image encoders with admitted CPU storage and rank-local
+registered copies when supported, with bounded staging fallback. Eligible colocated replicas share sealed local weights; private
+fallback remains available. VAEs stay resident. `none` or an omitted preset keeps weights
+resident. Python, CLI and stage configuration preserve the preset through the
+same engine projection as the weight backend selector. Legacy remains the default and
+keeps its existing offload options. New presets require unified. Unified parsing
+also translates legacy flags and structured policies, rejects conflicting old
+and new selections, and reports obsolete host options with migration guidance.
+Advanced policy activation is described below. Shard execution and unavailable
+quantization producers retain their explicit runtime gates. Native-extension forks that bypass Python's hooks remain
+unsupported.
+
+## Policy source boundary
+
+RFC #9878 policy configuration retains raw documents through stage and worker
+transport. `policy.merge_offload_pair` owns same-source preset/custom exclusion
+and whole-choice replacement across sources. Both stage projections reconcile
+that pair before applying runtime overrides. Registration limits and diffusion
+LoRA ranks remain separate config values and do not affect content identity.
+
+RFC 05-3 accepts `none`, `module`, `layerwise`, `distributed-layerwise`, custom
+policies, and registration limits. It folds prompt-cache environment inputs once
+at terminal construction after DP normalization, then stores an immutable policy
+cache. Startup resolves deferred legacy resident counts by model and emits
+migration hints. Execution facts consume the cached policy without environment
+reads or logs. Raw policy fields remain the worker serialization contract.
+Dynamic diffusion LoRA rank remains gated until RFC 05-4.
+
+Policy validation checks cache/AllGather topology combinations and full
+compilation before startup. Late checks run after quantization parsing and model
+enrichment. At the first point-1 collection, the driver intersects strict unmatched
+keys across ranks and reports L01 before allocation. D20 and D22 register the
+late-enrichment and projection migration checks. Legacy offloading, its default,
+and pinning precedence retain existing behavior. Accepting a policy does not
+remove explicit unsupported producer or AllGather runtime gates.
+
+## Startup diagnostics and memory records
+
+`observability.py` uses the standard library without importing Loader, Host
+Weight Manager, Offloader, or Torch. The runner binds stage and rank context
+before startup and logs a summary before `IN_SERVICE`. Producer events use the
+same escaped single-line format.
+
+Native Reader events retain component identity and actual materialization bytes.
+Header-only preparation emits zero; ordinary meta copies do not read payloads.
+Explicit materialization despite a meta destination reports the bytes actually read.
+
+Host mapping records contain address, length, and kind metadata. Tensor aliases
+share one record. Closing a storage owner forgets its mappings even when live
+tensor exporters retain the underlying pages. Offloader commit records merged
+registration bytes and fixed staging and device slots. Runtime close clears
+those counters. The worker's memory report only reads those records and PSS.
+See [memory metric semantics](../../metrics.md#path-6-diffusion-weight-memory).
+
 ## Storage lifetime and allocation
 
 Private storage releases each temporary mapping reference after creating its

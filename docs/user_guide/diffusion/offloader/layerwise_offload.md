@@ -1,5 +1,21 @@
 # Layerwise Offloading
 
+## Unified native H3
+
+`legacy` remains the default. The implementation described below is the legacy
+backend. Native MiniMax-H3 video can opt into the generic unified planner:
+
+```bash
+vllm serve /path/to/MiniMax-H3/FL2VA --omni --task-type fl2va \
+  --weight-backend unified --diffusion-offload layerwise
+```
+
+The unified layerwise preset selects primary DiT blocks. Native H3 token-refiner tensors remain resident; they are not additional primary blocks.
+See the shared [preset, custom policy, JSON schema, host controls, and legacy
+translation reference](../cpu_offload.md#unified-weight-management), and the
+[migration guide](../weight_management_migration.md). Other models on this
+page retain their existing legacy path.
+
 Layerwise, or blockwise, offloading keeps one transformer block on the
 accelerator and prefetches the next block while the current block computes.
 It is best suited to compute-heavy video DiTs whose block execution can hide

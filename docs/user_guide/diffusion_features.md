@@ -1,5 +1,21 @@
 # Diffusion Advanced Features
 
+## Weight management scope
+
+Legacy remains the default. Opt-in unified weight management currently targets
+native MiniMax-H3 video; feature/model tables on this page describe their
+existing paths and do not establish unified combinations. The [structure support matrix](diffusion/weight_management_support_matrix.md)
+separates actual metadata construction attempts, missing resources and runtime
+validation limits. See [migration and
+limits](diffusion/weight_management_migration.md) and the [offload reference](diffusion/cpu_offload.md#unified-weight-management).
+
+For unified host Units, transfer uses registered host memory when supported
+and permitted. Otherwise it uses bounded staging, including non-CUDA platforms
+without host-registration support. `--no-pin-cpu-memory` avoids registration
+and uses unpinned staging. A platform's generic staging path does not establish
+native H3 model support there; inspect `unit_transfer` and validate the model,
+backend and device combination separately.
+
 <!-- markdownlint-disable MD028 MD060 -->
 
 ## Table of Contents

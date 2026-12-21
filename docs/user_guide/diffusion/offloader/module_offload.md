@@ -1,5 +1,21 @@
 # Model-Level Offloading
 
+## Unified native H3
+
+`legacy` remains the default. The implementation described below is the legacy
+backend. Native MiniMax-H3 video can opt into the generic unified planner:
+
+```bash
+vllm serve /path/to/MiniMax-H3/FL2VA --omni --task-type fl2va \
+  --weight-backend unified --diffusion-offload module
+```
+
+The unified module preset selects DiT and encoder roles. Add `vae` explicitly when the H3 VAE memory window is required.
+See the shared [preset, custom policy, JSON schema, host controls, and legacy
+translation reference](../cpu_offload.md#unified-weight-management), and the
+[migration guide](../weight_management_migration.md). Other models on this
+page retain their existing legacy path.
+
 Model-level, or sequential, offloading keeps only the pipeline component group
 currently executing on the accelerator. It is the simplest offload strategy
 and is selected with `diffusion_offload_config.mode="module"`.

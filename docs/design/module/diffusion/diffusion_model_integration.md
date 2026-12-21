@@ -31,7 +31,7 @@ validation_paths:
   - tests/diffusion/lora/**
 upstream_refs:
   - diffusers.DiffusionPipeline
-last_reviewed: 2026-07-16
+last_reviewed: 2026-12-06
 ---
 
 # Diffusion model integration
@@ -117,6 +117,12 @@ that happens after the encoder ranks have completed their last internal
 collective reaches the peers; a failure that strands a peer inside one of
 those collectives, or between two of them, is not published.
 
+Unified Diffusers construction uses the
+[weight-management structure path](weight_management.md#diffusers-structure-construction).
+The adapter retains orchestration and nonweight setup; declared HF components use
+the shared Reader/Writer lifecycle. Legacy full-pipeline pretrained loading is
+unchanged. This path adds no model-family migration or rule-table admission.
+
 ## Safe-change guide
 
 Test registry selection, checkpoint loading, minimal inference, input and output
@@ -137,6 +143,127 @@ MiniMax-H3-Image resolves all requested release assets from the Hub, including
 the PDD configuration and fused heads, tokenizer, processor, and VAE. Finding
 `model_index.json` in a cold or partially populated cache does not establish
 that these other required assets are available.
+
+Native MiniMax-H3 unified construction uses the checkpoint's custom video and
+audio VAE classes from configuration, without calling their tensor-reading
+`from_pretrained` methods. Each retained video encoder/quant-convolution or
+decoder/post-quant-convolution subtree has an explicit source. Audio sources
+select retained codec children, including parametrized convolution originals
+and persistent anti-aliasing filters. Released audio `weight_g`/`weight_v` keys
+map to existing parametrization originals before dtype and completeness checks,
+matching the legacy state-dictionary prehook. Decode-only and encode-only pruning,
+wrapper aliases and module classes match legacy construction. Native DiT and
+the custom 50-layer Qwen encoder retain their existing streamed writers.
+Native H3 block forwards read the per-layer reference-KV index only when a
+reference-KV state is active. Ordinary regional forwards reuse graphs across
+block indices without unused integer guards. Active reference-KV keeps the
+original layer routing; compile modes and Dynamo limits remain unchanged.
+`test_minimax_h3_compile.py` checks real CPU block forwards with static and
+dynamic settings through both regional compilation paths.
+Native DiT grouped QKV weights and row scales enter the existing parameter
+loader as separate Q/K/V descriptors. The loader selects TP rows and handles
+meta destinations before reading payloads. Serialized packed quantization
+tensors retain their existing reorder path.
+The unified native encoder selects vision rotary arithmetic placement from the
+whole pipeline's legacy load policy, including global online quantization.
+BF16 CPU-offloaded initialization uses CPU; online FP8 and ordinary resident
+CUDA initialization use CUDA. Structure construction retains only a small FP32
+CPU table and device metadata. CUDA inverse frequencies and outer products are
+computed on use in call-local tensors, without a persistent GPU cache. The
+output then moves to the image-grid device. Module dtype casts preserve FP32
+arithmetic, and legacy constructor placement remains unchanged.
+For a quantized unified Qwen encoder, the existing checkpoint mapper groups
+lazy source descriptors by destination layer before loading. Separate K/Q/V and
+gate/up keys therefore complete one layer before another layer allocates
+preweights. The cache contains descriptors, not checkpoint payloads. Legacy
+encoder consumption order remains unchanged.
+
+Unified native H3 Video constructs and invokes the native encoder on every
+rank using the generic tiled text-encoder TP groups. Source declarations retain
+the actual encoder shard coordinates. Rank zero alone tokenizes and processes
+media; real token and vision tensors reach every participant before the generic
+prompt-cache wrapper. Tensor-bearing input records coherently bypass that cache
+on every rank, including repeated text-only passes. Rank zero remains the
+conditioning output producer. External conditioning skips encoder work together.
+Legacy and H3-Image retain their first-group-only construction and execution.
+AllGather still rejects singleton identity groups and inconsistent estimated
+shard layouts; this integration introduces no topology exceptions.
+
+Unified disables the platform-inferred AdaLN host-staging default. Explicit
+unified policy owns placement, while explicit legacy AdaLN staging is rejected.
+The optional upscaler constructs its resizer from immutable checkpoint metadata
+and declares a filtered source with a native dense copy writer. The Offloader
+keeps `latent_upscaler.resizer` resident with role `other`; L04 still rejects
+explicit offload selection. The legacy eager state reader remains intact.
+
+Native H3 Video and H3-Image accept the strict boolean
+`additional_config.text_encoder_cudnn_sdp`, which defaults to `true`.
+Set it to `false` to exclude cuDNN SDPA from the Qwen encoder when checking
+reproducibility across process restarts. The backend choice can change encoded
+states relative to the default. The option applies to legacy and unified
+construction; it does not change weight loading or offload policy.
+
+VAE final storage remains FP32, with the existing backend-specific video
+decoder linear FP16 rounding applied before catalog assembly. The native
+writer captures each tensor's construction dtype before those final casts:
+full/decode legacy loading rounds through the ambient stage dtype, while
+encoder-only construction explicitly uses FP32. Unified writes preserve that
+rounding rather than directly copying FP32 source bytes into final storage. DiT FP32
+exceptions retain the native writer's validation. Unified media preparation
+uses `execution_device()` and does not cast the whole VAE or install its
+private legacy stagers. For requests with multiple outputs, returned decoded
+tensors are staged to CPU before the next output's denoise pass, independently
+of legacy offloader hooks. Single-output and stepwise requests retain their
+outputs; each output entry point resets this decision for the current request.
+
+The initial native unified profile requires eager FL2VA, floating-point checkpoints and
+`cache_config.minimax_h3_adaln_cache=false`. Use the release's `FL2VA` directory
+for the single-stage public entry point:
+
+```python
+from vllm_omni.entrypoints.omni import Omni
+
+omni = Omni(
+    model="/path/to/MiniMax-H3/FL2VA",
+    model_class_name="MiniMaxH3Pipeline",
+    task_type="fl2va",
+    num_gpus=1,
+    tensor_parallel_size=1,
+    text_encoder_tp_size=1,
+    dtype="bfloat16",
+    trust_remote_code=True,
+    enforce_eager=True,
+    weight_backend="unified",
+    diffusion_offload="module",
+    cache_backend="none",
+    cache_config={"minimax_h3_adaln_cache": False},
+    pin_cpu_memory=False,
+)
+```
+
+`module` stages text encoders and DiT while VAEs remain resident; `none` keeps
+all weights resident. Legacy remains the default. The Loader accepts registered
+CUDA per-tensor online FP8 with Cutlass; other quantization methods fail during
+construction until their final layouts are registered. Released FastH3 and VDN
+fusion-only paths have header-only constructors that retain native serving
+checks and create VSA/VDN modules on meta. The unified Reader fuses their
+original checkpoint tensors and supplies branch/gate assignments; legacy keeps
+its eager fusion streams. Ordinary PEFT, PDD, regenerate adapters, modular
+releases, optional sidecars, ControlNet and learned/replacement decoders are
+rejected before their tensor reads. Generated adapter arithmetic tests establish
+the loading foundation; actual native adapter inference still requires the
+compatible release assets and model-output gates. This profile makes no performance or
+quality claim. Module-offload acceptance is separate from resident inference.
+
+The CPU fixture tests in
+`tests/diffusion/models/minimax_h3/test_minimax_h3_unified.py` accept an explicit
+metadata/source snapshot through `MINIMAX_H3_NATIVE_FIXTURE` and generate small
+native safetensors locally; they do not download model payloads or establish
+full-model GPU offload parity. The small native encoder cases in
+`test_minimax_h3_encoder_participation.py` use real Gloo groups and ordered
+AllGather transactions to check loaded bytes, outputs, repeated text/vision
+passes, cache bypass, and sleep/wake. CPU stream substitutes do not establish
+CUDA ordering, native checkpoint parity, or performance.
 
 ## Regenerate IC
 
@@ -256,3 +383,9 @@ It does not reduce weight residency or cancel layerwise prefetch. A future
 integration that skips weight transfers must coordinate with `OffloadPlan`
 before prefetch and provide a safe miss path; moving weight storage currently
 causes conservative cache invalidation.
+
+Native unified construction registers its component catalog before applying
+registry VAE settings and sequence-parallel hooks. Slicing, tiling and VAE
+parallel settings apply to every selected VAE root. Legacy initialization keeps
+its immediate setup and conventional `vae` lookup. Both modes are covered by
+`tests/diffusion/weight_management/loader/test_query_api.py`.

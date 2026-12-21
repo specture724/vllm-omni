@@ -1,5 +1,21 @@
 # Distributed Layerwise Offloading
 
+## Unified native H3
+
+`legacy` remains the default. The implementation described below is the legacy
+backend. Native MiniMax-H3 video can opt into the generic unified planner:
+
+```bash
+vllm serve /path/to/MiniMax-H3/FL2VA --omni --task-type fl2va \
+  --weight-backend unified --diffusion-offload distributed-layerwise
+```
+
+The unified distributed-layerwise preset uses AllGather. Use a custom rank-local layer policy for resident heads or replicated host weights; positive resident counts cannot be combined with AllGather.
+See the shared [preset, custom policy, JSON schema, host controls, and legacy
+translation reference](../cpu_offload.md#unified-weight-management), and the
+[migration guide](../weight_management_migration.md). Other models on this
+page retain their existing legacy path.
+
 Distributed layerwise offloading (DLO) extends block streaming to multi-device
 deployments. Each selected component chooses its transfer independently. With
 `allgather`, each rank stores roughly one shard per member of the effective DLO
@@ -46,7 +62,7 @@ for existing callers and model-specific stage lifecycles. Existing
 combinations retain their priority (`distributed layerwise` > `layerwise` >
 `module`). A compact config rejects conflicting compatibility strategies and
 non-default legacy DLO tuning.
-`distributed-layerwise` remains an internal backend name; users select
+In the legacy config, `distributed-layerwise` is an internal backend name; users select
 `mode="layer"`, and the runtime chooses the capable backend.
 
 ## Usage

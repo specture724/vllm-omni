@@ -409,6 +409,34 @@ def test_fixed_overlay_uses_real_tp_layout_and_forward(kind, monkeypatch):
         torch.testing.assert_close(wrapper(x), torch.zeros_like(expected))
 
 
+def test_startup_rank_headers_and_disabled_worker_guidance(unified, tmp_path):
+    from vllm.lora.request import LoRARequest
+
+    from vllm_omni.diffusion.weight_management.loader.overlay import dynamic_lora_spec
+    from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker
+    from vllm_omni.lora.manager import LoRAManager
+
+    path, _, _ = adapter(tmp_path, "startup", 3)
+    spec = dynamic_lora_spec(SimpleNamespace(lora_path=path, lora_backend="peft"))
+    assert spec.slot_rank == 8 and not spec.from_flag and spec.startup_adapter == path
+    pipeline = nn.Module()
+    declare_components(pipeline, [])
+    catalog = build_catalog(pipeline)
+    worker = object.__new__(DiffusionWorker)
+    worker.model_runner = SimpleNamespace(pipeline=pipeline)
+    worker.lora_manager = None
+    worker.init_lora_manager()
+    assert worker.lora_manager is None
+    request = LoRARequest("disabled", 1, path)
+    with pytest.raises(ValueError, match="--diffusion-max-lora-rank"):
+        worker.add_lora(request)
+    with pytest.raises(ValueError, match="--diffusion-max-lora-rank"):
+        worker._require_dynamic_lora(request)
+    worker._require_dynamic_lora(None)
+    with pytest.raises(ValueError, match="--diffusion-max-lora-rank"):
+        LoRAManager(pipeline, torch.device("cpu"), torch.float32, catalog=catalog)
+
+
 def test_canonical_names_remove_only_recorded_wrapper_depths():
     from vllm_omni.diffusion.weight_management.loader.overlay import canonical_name
 
@@ -451,6 +479,61 @@ def test_unified_fused_qkv_activation_uses_global_tp_rows(unified, tmp_path, mon
         torch.testing.assert_close(pipeline.transformer.proj(x), (x @ a.T) @ local_b.T)
     finally:
         manager.close()
+
+
+@pytest.mark.parametrize("backend", ["peft", "distill"])
+def test_worker_startup_adapter_uses_only_committed_slots(unified, tmp_path, backend):
+    from vllm.lora.request import LoRARequest
+
+    from vllm_omni.diffusion.weight_management.components import weight_generation
+    from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker
+    from vllm_omni.lora.manager import LoRAManager
+
+    path, a, b = adapter(tmp_path, "startup-worker", 3)
+    config = SimpleNamespace(
+        max_lora_rank=8,
+        lora_path=path if backend == "peft" else None,
+        dtype=torch.float32,
+        lora_backend=backend,
+        lora_scale=0.5,
+        max_cpu_loras=1,
+        lora_application="runtime",
+        is_moe=False,
+    )
+    pipeline = nn.Module()
+    pipeline.transformer = nn.Module()
+    with torch.device("meta"):
+        pipeline.transformer.first = ReplicatedLinear(3, 4, bias=False, disable_tp=True, return_bias=False)
+    declare_components(pipeline, [ComponentDecl("dit", "dit", "transformer")])
+    plan = OverlayPlan(pipeline, config)
+    catalog = build_catalog(pipeline, overlay=plan)
+    base = pipeline.transformer.first.base_layer
+    base.to_empty(device="cpu")
+    base.weight.data.zero_()
+    base._cpu_skip_gemm_dispatch = True
+    base.quant_method.process_weights_after_loading(base)
+    with pytest.raises(ValueError, match="committed"):
+        LoRAManager(pipeline, torch.device("cpu"), torch.float32, catalog=catalog)
+    for slot in catalog.overlay_slots:
+        catalog.bind_overlay_slot(slot.name, torch.zeros(slot.shape, dtype=slot.dtype))
+    worker = object.__new__(DiffusionWorker)
+    worker.model_runner = SimpleNamespace(pipeline=pipeline)
+    worker.lora_manager = None
+    worker.od_config = config
+    worker.device = torch.device("cpu")
+    worker.vllm_config = None
+    worker.init_lora_manager()
+    try:
+        assert worker.lora_manager is not None
+        if backend == "distill":
+            assert weight_generation(pipeline) == 0
+            worker.lora_manager.set_active_adapter(LoRARequest("runtime", 2, path), 0.5)
+        assert weight_generation(pipeline) == 1
+        x = torch.tensor([[1.0, 2.0, 3.0]])
+        torch.testing.assert_close(pipeline.transformer.first(x), (x @ a.T) @ b.T * 0.5)
+    finally:
+        if worker.lora_manager is not None:
+            worker.lora_manager.close()
 
 
 def test_overlay_only_formats_cannot_be_silently_fused():
