@@ -47,6 +47,7 @@ from vllm_omni.diffusion.kv_offload_config import REFERENCE_ISOLATION_STATE
 from vllm_omni.diffusion.layers.indexed_modulation import indexed_scale_shift_
 from vllm_omni.diffusion.models.host_weight_contract import FinalLayoutModelContract
 from vllm_omni.diffusion.offloader.config import DIT_COMPONENT, OffloadStrategy, resolve_offload
+from vllm_omni.diffusion.weight_management.components import using_unified_weights
 from vllm_omni.platforms import current_omni_platform
 
 from .adaln_cache import MiniMaxH3RuntimeAdalnCache, projection_names
@@ -62,6 +63,7 @@ from .minimax_h3_blocks import (
     MiniMaxH3DiTBlock,
     MiniMaxH3MLP,
     _norm,
+    _refiner_norm,
     _ring_sequence_parallel_is_active,
 )
 from .reference_isolation import reference_isolation_enabled
@@ -318,13 +320,14 @@ _FORWARD_SUPPORTED_KWARGS = frozenset(
 )
 
 
-def _reorder_grouped_qkv_to_qkv(
+def _split_grouped_qkv(
     weight: torch.Tensor,
     *,
     num_query_groups: int,
     heads_per_group: int,
     head_dim: int,
-) -> torch.Tensor:
+) -> tuple[torch.Tensor, ...]:
+    """Split grouped checkpoint rows into packed Q/K/V tensors; reject incompatible row counts."""
     per_group = (heads_per_group + 2) * head_dim
     expected_out = num_query_groups * per_group
     if weight.shape[0] != expected_out:
@@ -340,12 +343,25 @@ def _reorder_grouped_qkv_to_qkv(
         [heads_per_group * head_dim, head_dim, head_dim],
         dim=1,
     )
+    return (
+        q.reshape(num_query_groups * heads_per_group * head_dim, *rest_shape),
+        k.reshape(num_query_groups * head_dim, *rest_shape),
+        v.reshape(num_query_groups * head_dim, *rest_shape),
+    )
+
+
+def _reorder_grouped_qkv_to_qkv(
+    weight: torch.Tensor,
+    *,
+    num_query_groups: int,
+    heads_per_group: int,
+    head_dim: int,
+) -> torch.Tensor:
+    """Pack checkpoint group rows as Q/K/V, preserving dtype and trailing dimensions."""
     return torch.cat(
-        [
-            q.reshape(num_query_groups * heads_per_group * head_dim, *rest_shape),
-            k.reshape(num_query_groups * head_dim, *rest_shape),
-            v.reshape(num_query_groups * head_dim, *rest_shape),
-        ],
+        _split_grouped_qkv(
+            weight, num_query_groups=num_query_groups, heads_per_group=heads_per_group, head_dim=head_dim
+        ),
         dim=0,
     )
 
@@ -551,7 +567,7 @@ class MiniMaxH3TokenRefinerBlock(nn.Module):
         attention_layout: int | None = None,
     ) -> torch.Tensor:
         attn_out = self.attn(
-            self.norm1(x),
+            _refiner_norm(self.norm1, x),
             rope_table=None,
             cu_seqlens=cu_seqlens,
             max_seqlen=max_seqlen,
@@ -559,7 +575,7 @@ class MiniMaxH3TokenRefinerBlock(nn.Module):
             attention_layout=attention_layout,
         )
         x = self._add_residual(x, attn_out)
-        mlp_out = self.mlp(self.norm2(x))
+        mlp_out = self.mlp(_refiner_norm(self.norm2, x))
         return self._add_residual(x, mlp_out)
 
     @staticmethod
@@ -773,6 +789,18 @@ class MiniMaxH3FinalLayer(nn.Module):
             return video, h.new_empty((h.shape[0], 0))
         if self.fused_pdd_heads is not None:
             return video, self._fused_pdd_project(h, "audio_out", pdd_step)
+        # Sequence parallelism changes the local row count. For the narrow FP32
+        # audio head this can change the GEMM reduction order across ranks.
+        # Reuse the final full tile for the tail instead of padding the sequence.
+        if h.is_cuda and h.shape[0] and torch.version.hip is None:
+            rows = 1024
+            count = h.shape[0]
+            if count < rows:
+                return video, self.audio_out(F.pad(h, (0, 0, 0, rows - count)))[0][:count]
+            chunks = [self.audio_out(x)[0] for x in h[: count // rows * rows].split(rows)]
+            if tail := count % rows:
+                chunks.append(self.audio_out(h[-rows:])[0][-tail:])
+            return video, torch.cat(chunks)
         audio, _ = self.audio_out(h)
         return video, audio
 
@@ -819,13 +847,16 @@ class MiniMaxH3DiTModel(nn.Module):
     vdn_config: VDNConfig | None = None
 
     @property
-    def inductor_compile_options(self) -> dict[str, bool]:
-        """Keep eager BF16 rounding in compiled blocks on ROCm.
+    def _omni_compile_only_blocks(self) -> nn.ModuleList:
+        """Match legacy regional compilation without offloading the resident refiner."""
+        return self.token_refiner.blocks
 
-        Without it, the compiled ROCm output drifts from the official reference
-        that eager execution matches.
-        """
-        return {"emulate_precision_casts": True} if current_omni_platform.is_rocm() else {}
+    @property
+    def inductor_compile_options(self) -> dict[str, bool]:
+        """Preserve the BF16 cast between AdaLN SiLU and FP8 quantization even when fused."""
+        if current_omni_platform.is_rocm() or current_omni_platform.is_cuda():
+            return {"emulate_precision_casts": True}
+        return {}
 
     @staticmethod
     def _is_transformer_block(name: str, module: nn.Module) -> bool:
@@ -943,6 +974,7 @@ class MiniMaxH3DiTModel(nn.Module):
         attention_cls: type[MiniMaxH3Attention] = MiniMaxH3Attention,
         attention_component: str = "transformer",
     ) -> None:
+        """Build native DiT metadata with explicit unified AdaLN placement."""
         super().__init__()
         tf_config = od_config.tf_model_config
         config_mapping = tf_config.to_dict() if hasattr(tf_config, "to_dict") else dict(tf_config)
@@ -992,7 +1024,8 @@ class MiniMaxH3DiTModel(nn.Module):
         # Other pipelines/platforms keep resident weights unless opted in.
         # Use the worker's current device, not logical device zero.
         default_offload_adaln = (
-            cache_active
+            not using_unified_weights()
+            and cache_active
             and quant_config is None
             and not conflicting_offload
             and (
@@ -1428,13 +1461,14 @@ class MiniMaxH3DiTModel(nn.Module):
                 if name.endswith(".weight_scale") and loaded_weight.numel() == 1:
                     weight_loader(param, loaded_weight)
                 else:
-                    loaded_weight = _reorder_grouped_qkv_to_qkv(
+                    projections = _split_grouped_qkv(
                         loaded_weight,
                         num_query_groups=self.arch.num_attention_heads,
                         heads_per_group=1,
                         head_dim=self.arch.attention_head_dim,
                     )
-                    weight_loader(param, loaded_weight)
+                    for shard, projection in zip(("q", "k", "v"), projections):
+                        weight_loader(param, projection, shard)
             elif name.endswith(
                 (
                     ".attn.qkv_proj.qweight",

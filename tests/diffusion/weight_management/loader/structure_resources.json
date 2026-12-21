@@ -1,0 +1,1175 @@
+{
+  "ABotWorldCausalPipeline": {
+    "construction_resource": {
+      "metadata_file_count": 5,
+      "metadata_sha256": "47f71fe82484b4c01fb5654c96c3dbdcd31735366258c0cb482e768585bc3577",
+      "revisions": [
+        "02b9e40bb45f3d340c699cee9f7925d5c0cfe663"
+      ]
+    },
+    "model_id": "acvlab/ABot-World-0-5B-LF"
+  },
+  "Alpamayo2EdgePipeline": {
+    "construction_resource": null
+  },
+  "Alpamayo2SuperPipeline": {
+    "construction_resource": {
+      "metadata_file_count": 11,
+      "metadata_sha256": "0dea7464f4f20fdaf7b98019ede73bac8f5dac08111e17ee3ea2cfda90f4f8d4",
+      "revisions": [
+        "42485540dd2c60e0784505401b6dac3bede4a06a"
+      ]
+    },
+    "model_id": "nvidia/Alpamayo2-Super"
+  },
+  "AnimaPipeline": {
+    "construction_resource": {
+      "metadata_file_count": 1,
+      "metadata_sha256": "b29c7dc20c86b0e600379a5c064f828ef16c56c543dddd3d5d3c487093d8c7c1",
+      "revisions": [
+        "1bb9a04f43992ebb2ad28bcdb79bf14fc6ddf101"
+      ]
+    },
+    "evidence": [
+      "tests/model_tests/diffusion/anima_builder.py:29#tiny_anima_builder"
+    ],
+    "missing_input": "Extract config and tokenizer creation before save_file/model.save_pretrained. Constructor single-file identity/header dependency remains to test.",
+    "model_id": "circlestone-labs/Anima"
+  },
+  "AuKPipeline": {
+    "construction_resource": {
+      "metadata_file_count": 1,
+      "metadata_sha256": "69d574b688b70f8eac06c03b97a8368d63fd75210a5963d0c600804937d5f0de",
+      "revisions": [
+        "790742b71a4430120daf2b2099192abae449eb9f"
+      ]
+    },
+    "model_id": "tencent/AuK"
+  },
+  "BagelPipeline": {
+    "construction_resource": {
+      "metadata_file_count": 10,
+      "metadata_sha256": "ca622c2607406ed1ae6f42677d39c91dc76c1e8b80f8955ed1e6a3aa1b50f28a",
+      "revisions": [
+        "5019f57d168e5816e8f3f701b17cc816bb7cf24b"
+      ]
+    },
+    "model_id": "ByteDance-Seed/BAGEL-7B-MoT"
+  },
+  "BooguImagePipeline": {
+    "construction_resource": {
+      "metadata_file_count": 21,
+      "metadata_sha256": "7e6fbc9a1d49a0b1d5f06fb107e1c5558c3a3064fade2857d2c12a6600718be3",
+      "revisions": [
+        "334ad7e5c6343d33308b306127e047b133e86926"
+      ]
+    },
+    "model_id": "Boogu/Boogu-Image-0.1-Base"
+  },
+  "BooguImageTurboPipeline": {
+    "construction_resource": {
+      "metadata_file_count": 21,
+      "metadata_sha256": "fa487761260a5845b32d3feb4624d0263f668320cba44370983bfe2662402358",
+      "revisions": [
+        "53ad54522023f64d049f7f38e4d679359ef3fb92"
+      ]
+    },
+    "model_id": "Boogu/Boogu-Image-0.1-Turbo"
+  },
+  "CausVidWanPipeline": {
+    "construction_resource": {
+      "metadata_file_count": 11,
+      "metadata_sha256": "584c4fc70dc1d686b130099ac782b5806059b4365fb0e1607227761f800aaeff",
+      "revisions": [
+        "0fad780a534b6463e45facd96134c9f345acfa5b"
+      ]
+    },
+    "model_id": "Wan-AI/Wan2.1-T2V-1.3B-Diffusers"
+  },
+  "Cosmos3MultiviewPipeline": {
+    "construction_resource": null,
+    "missing_input": "Local Cosmos3-Nano-Transfer-Auto transformer manifest plus component configs; recipe identifies local exported artifact, not a resolved public Hub ID. multiview_contract() is a synthetic contract fixture only."
+  },
+  "Cosmos3NanoSimAutoPipeline": {
+    "construction_resource": null
+  },
+  "Cosmos3NanoSimBimanualPipeline": {
+    "construction_resource": null,
+    "missing_input": "Exported transformer config with cosmos3_nano_sim_bimanual manifest, model family metadata and auxiliary tokenizer/VAE configs. unified_action_schema.json alone is not a model bundle. Recipe gives no public repo ID."
+  },
+  "Cosmos3NanoSimTransferPipeline": {
+    "construction_resource": null,
+    "missing_input": "Cosmos3 Nano Sim Transfer requires an exported transformer manifest and the auxiliary tokenizer and VAE configurations."
+  },
+  "Cosmos3OmniDiffusersPipeline": {
+    "construction_resource": {
+      "metadata_file_count": 32,
+      "metadata_sha256": "e369104cf5b5d6ccacbe7024dc3930223d1c2756168396de1c8df6eb065ca074",
+      "revisions": [
+        "45666784803b3a7ad577e0def405f9afcc3bddb2"
+      ]
+    },
+    "model_id": "nvidia/Cosmos3-Nano"
+  },
+  "Cosmos3OmniPipeline": {
+    "construction_resource": {
+      "metadata_file_count": 32,
+      "metadata_sha256": "e369104cf5b5d6ccacbe7024dc3930223d1c2756168396de1c8df6eb065ca074",
+      "revisions": [
+        "45666784803b3a7ad577e0def405f9afcc3bddb2"
+      ]
+    },
+    "model_id": "nvidia/Cosmos3-Nano"
+  },
+  "DepthAnything3Pipeline": {
+    "construction_resource": {
+      "metadata_file_count": 1,
+      "metadata_sha256": "5f879d71cadfa2be1a3d4b01c22e5db395870ded4b075a49ff560cbf5a4d3434",
+      "revisions": [
+        "e08cab65ca0ec38e7826075418411ab90cab4da3"
+      ]
+    },
+    "model_id": "depth-anything/DA3-SMALL"
+  },
+  "DiffusersAdapterPipeline": {
+    "construction_resource": {
+      "metadata_file_count": 13,
+      "metadata_sha256": "3fbf8bb1ab2f594c507f1458865930d39ef2e1fd965de3ee4b36d61f651b2249",
+      "revisions": [
+        "e7b7dc27f91deacad38e78976d1f2b499d76a294"
+      ]
+    },
+    "missing_input": "Choose an explicit supported Diffusers model and component configs/tokenizer; adapter registry name is not itself a model ID.",
+    "model_id": "black-forest-labs/FLUX.2-klein-4B"
+  },
+  "DreamZeroPipeline": {
+    "construction_resource": {
+      "metadata_file_count": 6,
+      "metadata_sha256": "353bd9d2f6aef238c1652df5a9ff1e9ec22b90f5d00c0e10fa67e11a9a3962f5",
+      "revisions": [
+        "96ad344138c66e82536422432ad742f015784942"
+      ]
+    },
+    "model_id": "GEAR-Dreams/DreamZero-DROID"
+  },
+  "ErnieImagePipeline": {
+    "construction_resource": {
+      "metadata_file_count": 14,
+      "metadata_sha256": "1bb508a1ea7d2eae708412801e9f57cae43d9f5f50cf3151d4e44b3a2f50ceb0",
+      "revisions": [
+        "5346b31d68c9c23758ba56ef8be5e9dc174c7f99"
+      ]
+    },
+    "model_id": "baidu/ERNIE-Image"
+  },
+  "Flux2KleinPipeline": {
+    "construction_resource": {
+      "metadata_file_count": 13,
+      "metadata_sha256": "39eb52ce5ec01e694f5d1d04b4f4f1226fd10fb21af40b62a72bb9aa2e8fddc9",
+      "revisions": []
+    },
+    "evidence": [
+      "tests/model_tests/diffusion/tiny_configs/Flux2KleinPipeline/model_index.json",
+      "tests/model_tests/diffusion/tiny_configs/Flux2KleinPipeline/transformer/config.json",
+      "tests/model_tests/diffusion/tiny_configs/Flux2KleinPipeline/vae/config.json",
+      "tests/model_tests/diffusion/tiny_configs/Flux2KleinPipeline/text_encoder/config.json"
+    ],
+    "missing_input": "Tokenizer assets and scheduler config absent from vendored directory. No full local snapshot found.",
+    "model_id": "black-forest-labs/FLUX.2-klein-4B",
+    "resource_dir": "tests/model_tests/diffusion/tiny_configs/Flux2KleinPipeline"
+  },
+  "Flux2Pipeline": {
+    "construction_resource": null,
+    "model_id": "black-forest-labs/FLUX.2-dev"
+  },
+  "Flux3Pipeline": {
+    "construction_resource": null,
+    "model_id": "black-forest-labs/flux-3-image-klein"
+  },
+  "FluxDMD2Pipeline": {
+    "construction_resource": null,
+    "model_id": "black-forest-labs/FLUX.1-schnell"
+  },
+  "FluxKontextPipeline": {
+    "construction_resource": null,
+    "model_id": "black-forest-labs/FLUX.1-Kontext-dev"
+  },
+  "FluxPipeline": {
+    "construction_resource": null,
+    "model_id": "black-forest-labs/FLUX.1-schnell"
+  },
+  "GlmImagePipeline": {
+    "construction_resource": {
+      "metadata_file_count": 15,
+      "metadata_sha256": "2271e1d94ab827e337b5241f7cb4667b60f5d96adcc9068b95b023af4358f9c1",
+      "revisions": [
+        "2c433cc0cbc293bde2ac8ca9624f279b5d23fcf4"
+      ]
+    },
+    "model_id": "zai-org/GLM-Image"
+  },
+  "Gr00tN1d7Pipeline": {
+    "construction_resource": {
+      "metadata_file_count": 12,
+      "metadata_sha256": "f01d212febdad1a645afa8c601d781daa2676bcd8e859ff95fe971d16f3df8ed",
+      "revisions": [
+        "373d34e2723d928870157d07dc216a19a624b5bb"
+      ]
+    },
+    "model_id": "nvidia/GR00T-N1.7-3B"
+  },
+  "HeliosPipeline": {
+    "construction_resource": {
+      "metadata_file_count": 15,
+      "metadata_sha256": "4573f681847320e67fe1e56cb986eedf9c1dec187b2beb0e256a7d1fc37cb66f",
+      "revisions": [
+        "5c50b6bc90eae9bd815d2a50b0c9877e3fd2cf88"
+      ]
+    },
+    "model_id": "BestWishYsh/Helios-Base"
+  },
+  "HeliosPyramidPipeline": {
+    "construction_resource": {
+      "metadata_file_count": 15,
+      "metadata_sha256": "4573f681847320e67fe1e56cb986eedf9c1dec187b2beb0e256a7d1fc37cb66f",
+      "revisions": [
+        "5c50b6bc90eae9bd815d2a50b0c9877e3fd2cf88"
+      ]
+    },
+    "model_id": "BestWishYsh/Helios-Base"
+  },
+  "HiDreamO1ImagePipeline": {
+    "construction_resource": {
+      "metadata_file_count": 11,
+      "metadata_sha256": "28280e5c6bc1a93e6f045ba7f932c3f56f1d49ec0caa65f74340b4299e1a89a3",
+      "revisions": [
+        "0b0901d99f200389e138c61946af1185f5f49a13"
+      ]
+    },
+    "model_id": "HiDream-ai/HiDream-O1-Image"
+  },
+  "HunyuanImage3ForCausalMM": {
+    "construction_resource": {
+      "metadata_file_count": 5,
+      "metadata_sha256": "681c70bd69b9c912ef68a38aab693bbeba00a417cf71dfec8bef44049547105f",
+      "revisions": [
+        "36f21fe74b65614451cc50ffd8a35a5f662dac70"
+      ]
+    },
+    "model_id": "tencent/HunyuanImage-3.0"
+  },
+  "HunyuanVideo15ImageToVideoPipeline": {
+    "construction_resource": {
+      "metadata_file_count": 20,
+      "metadata_sha256": "aba786b06bb8ee012c088ded7e3d7bcb647871a4dc1481f20d4ff9d3800ed204",
+      "revisions": [
+        "5a700ee883ff4c1b3d887ec4188755a7a5e2f698"
+      ]
+    },
+    "model_id": "hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_i2v"
+  },
+  "HunyuanVideo15Pipeline": {
+    "construction_resource": {
+      "metadata_file_count": 19,
+      "metadata_sha256": "8317703f5da397e7c5f86100bc4de39c0ad3526d7310ba7704224dc49ed2d21e",
+      "revisions": [
+        "286be7ce72277246578a3e3cc2487e95ddae5bcf"
+      ]
+    },
+    "model_id": "hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v"
+  },
+  "HyNomasModularPipeline": {
+    "construction_resource": {
+      "metadata_file_count": 10,
+      "metadata_sha256": "dace08a48164b862fbcf67646819e3b168cd794161356cc1a2efda1d9301a589",
+      "revisions": [
+        "a1ae04d11ae4ea176d1f76de634c115944f9882d"
+      ]
+    },
+    "evidence": [
+      "tests/diffusion/models/hy_nomas/test_hy_nomas.py:134#checkpoint"
+    ],
+    "missing_input": "Fixture has index/transformer/decoder/scheduler metadata; verify constructor accepts fixture and any encoder assets before claiming success.",
+    "model_id": "tencent/Hy-Nomas-Diffusers"
+  },
+  "HyNomasPipeline": {
+    "construction_resource": {
+      "metadata_file_count": 10,
+      "metadata_sha256": "dace08a48164b862fbcf67646819e3b168cd794161356cc1a2efda1d9301a589",
+      "revisions": [
+        "a1ae04d11ae4ea176d1f76de634c115944f9882d"
+      ]
+    },
+    "evidence": [
+      "tests/diffusion/models/hy_nomas/test_hy_nomas.py:134#checkpoint"
+    ],
+    "missing_input": "Fixture has index/transformer/decoder/scheduler metadata; verify constructor accepts fixture and any encoder assets before claiming success.",
+    "model_id": "tencent/Hy-Nomas-Diffusers"
+  },
+  "InternVLAA1Pipeline": {
+    "construction_resource": {
+      "metadata_file_count": 3,
+      "metadata_sha256": "004f885fd468796a89bce565c3ddeeb02b24172a2409f578e86b9e60d4799170",
+      "revisions": [
+        "08cf716d413aa8208a34f346cd8824e6ff901205"
+      ]
+    },
+    "model_id": "InternRobotics/InternVLA-A1-3B"
+  },
+  "InvokerRenderPipeline": {
+    "construction_resource": {
+      "metadata_file_count": 2,
+      "metadata_sha256": "593c434e1c3653f30b368b6919fc2ba810946325ab50f566cd9bf16ca0bf9ec2",
+      "revisions": [
+        "2314c6b89c12eef07285fedd22ab6f1b519a5866"
+      ]
+    },
+    "model_id": "inclusionAI/invoker-render-1.0"
+  },
+  "Kandinsky6TI2VAPipeline": {
+    "construction_resource": null,
+    "model_id": "kandinskylab/Kandinsky-6.0-Pro-5s-Diffusers"
+  },
+  "Krea2Pipeline": {
+    "construction_resource": null,
+    "model_id": "krea/Krea-2-Turbo"
+  },
+  "KyutaiAuraPipeline": {
+    "construction_resource": null
+  },
+  "LTX2DistilledOneStagePipeline": {
+    "construction_resource": {
+      "metadata_file_count": 23,
+      "metadata_sha256": "2e4620ddccd6395e1fb174eabc610e64c6457d9fac92214680439150cea67ff8",
+      "revisions": [
+        "432e0d3c2d1769aaa4d295f9243f7062bf6b47ee"
+      ]
+    },
+    "evidence": [
+      "tests/model_tests/diffusion/tiny_configs/LTX2Pipeline/model_index.json",
+      "tests/model_tests/diffusion/tiny_configs/LTX2Pipeline/audio_vae/config.json",
+      "tests/model_tests/diffusion/tiny_configs/LTX2Pipeline/transformer/config.json",
+      "tests/model_tests/diffusion/tiny_configs/LTX2Pipeline/vae/config.json",
+      "tests/model_tests/diffusion/tiny_configs/LTX2Pipeline/text_encoder/config.json",
+      "tests/model_tests/diffusion/tiny_configs/LTX2Pipeline/connectors/config.json"
+    ],
+    "missing_input": "Tokenizer, scheduler and vocoder metadata absent from vendored directory; two-stage/distilled/DMD variants additionally need their own config/adapter manifest and upsampler config, not a success inferred from base LTX2.",
+    "model_id": "diffusers/LTX-2.3-Distilled-Diffusers"
+  },
+  "LTX2DistilledPipeline": {
+    "construction_resource": {
+      "metadata_file_count": 23,
+      "metadata_sha256": "2e4620ddccd6395e1fb174eabc610e64c6457d9fac92214680439150cea67ff8",
+      "revisions": [
+        "432e0d3c2d1769aaa4d295f9243f7062bf6b47ee"
+      ]
+    },
+    "evidence": [
+      "tests/model_tests/diffusion/tiny_configs/LTX2Pipeline/model_index.json",
+      "tests/model_tests/diffusion/tiny_configs/LTX2Pipeline/audio_vae/config.json",
+      "tests/model_tests/diffusion/tiny_configs/LTX2Pipeline/transformer/config.json",
+      "tests/model_tests/diffusion/tiny_configs/LTX2Pipeline/vae/config.json",
+      "tests/model_tests/diffusion/tiny_configs/LTX2Pipeline/text_encoder/config.json",
+      "tests/model_tests/diffusion/tiny_configs/LTX2Pipeline/connectors/config.json"
+    ],
+    "missing_input": "Tokenizer, scheduler and vocoder metadata absent from vendored directory; two-stage/distilled/DMD variants additionally need their own config/adapter manifest and upsampler config, not a success inferred from base LTX2.",
+    "model_id": "diffusers/LTX-2.3-Distilled-Diffusers"
+  },
+  "LTX2DistilledTwoStagePipeline": {
+    "construction_resource": {
+      "metadata_file_count": 23,
+      "metadata_sha256": "2e4620ddccd6395e1fb174eabc610e64c6457d9fac92214680439150cea67ff8",
+      "revisions": [
+        "432e0d3c2d1769aaa4d295f9243f7062bf6b47ee"
+      ]
+    },
+    "evidence": [
+      "tests/model_tests/diffusion/tiny_configs/LTX2Pipeline/model_index.json",
+      "tests/model_tests/diffusion/tiny_configs/LTX2Pipeline/audio_vae/config.json",
+      "tests/model_tests/diffusion/tiny_configs/LTX2Pipeline/transformer/config.json",
+      "tests/model_tests/diffusion/tiny_configs/LTX2Pipeline/vae/config.json",
+      "tests/model_tests/diffusion/tiny_configs/LTX2Pipeline/text_encoder/config.json",
+      "tests/model_tests/diffusion/tiny_configs/LTX2Pipeline/connectors/config.json"
+    ],
+    "missing_input": "Tokenizer, scheduler and vocoder metadata absent from vendored directory; two-stage/distilled/DMD variants additionally need their own config/adapter manifest and upsampler config, not a success inferred from base LTX2.",
+    "model_id": "diffusers/LTX-2.3-Distilled-Diffusers"
+  },
+  "LTX2I2VDMD2Pipeline": {
+    "construction_resource": {
+      "metadata_file_count": 20,
+      "metadata_sha256": "1182a8516ba18ee7b62a129fbcc4a19abab653a941712e74e5040ac4505ae2fc",
+      "revisions": [
+        "64f65d09e0b76c96202b5bc09997673184cf9b5d"
+      ]
+    },
+    "evidence": [
+      "tests/model_tests/diffusion/tiny_configs/LTX2Pipeline/model_index.json",
+      "tests/model_tests/diffusion/tiny_configs/LTX2Pipeline/audio_vae/config.json",
+      "tests/model_tests/diffusion/tiny_configs/LTX2Pipeline/transformer/config.json",
+      "tests/model_tests/diffusion/tiny_configs/LTX2Pipeline/vae/config.json",
+      "tests/model_tests/diffusion/tiny_configs/LTX2Pipeline/text_encoder/config.json",
+      "tests/model_tests/diffusion/tiny_configs/LTX2Pipeline/connectors/config.json"
+    ],
+    "missing_input": "Tokenizer, scheduler and vocoder metadata absent from vendored directory; two-stage/distilled/DMD variants additionally need their own config/adapter manifest and upsampler config, not a success inferred from base LTX2.",
+    "model_id": "Lightricks/LTX-2"
+  },
+  "LTX2Pipeline": {
+    "construction_resource": {
+      "metadata_file_count": 20,
+      "metadata_sha256": "1405898840967313efc4ec6a2df80ae34d81a2199865c903a3da47e2036e1e7c",
+      "revisions": []
+    },
+    "evidence": [
+      "tests/model_tests/diffusion/tiny_configs/LTX2Pipeline/model_index.json",
+      "tests/model_tests/diffusion/tiny_configs/LTX2Pipeline/audio_vae/config.json",
+      "tests/model_tests/diffusion/tiny_configs/LTX2Pipeline/transformer/config.json",
+      "tests/model_tests/diffusion/tiny_configs/LTX2Pipeline/vae/config.json",
+      "tests/model_tests/diffusion/tiny_configs/LTX2Pipeline/text_encoder/config.json",
+      "tests/model_tests/diffusion/tiny_configs/LTX2Pipeline/connectors/config.json"
+    ],
+    "missing_input": "Tokenizer, scheduler and vocoder metadata absent from vendored directory; two-stage/distilled/DMD variants additionally need their own config/adapter manifest and upsampler config, not a success inferred from base LTX2.",
+    "model_id": "Lightricks/LTX-2",
+    "resource_dir": "tests/model_tests/diffusion/tiny_configs/LTX2Pipeline"
+  },
+  "LTX2T2VDMD2Pipeline": {
+    "construction_resource": {
+      "metadata_file_count": 20,
+      "metadata_sha256": "1182a8516ba18ee7b62a129fbcc4a19abab653a941712e74e5040ac4505ae2fc",
+      "revisions": [
+        "64f65d09e0b76c96202b5bc09997673184cf9b5d"
+      ]
+    },
+    "evidence": [
+      "tests/model_tests/diffusion/tiny_configs/LTX2Pipeline/model_index.json",
+      "tests/model_tests/diffusion/tiny_configs/LTX2Pipeline/audio_vae/config.json",
+      "tests/model_tests/diffusion/tiny_configs/LTX2Pipeline/transformer/config.json",
+      "tests/model_tests/diffusion/tiny_configs/LTX2Pipeline/vae/config.json",
+      "tests/model_tests/diffusion/tiny_configs/LTX2Pipeline/text_encoder/config.json",
+      "tests/model_tests/diffusion/tiny_configs/LTX2Pipeline/connectors/config.json"
+    ],
+    "missing_input": "Tokenizer, scheduler and vocoder metadata absent from vendored directory; two-stage/distilled/DMD variants additionally need their own config/adapter manifest and upsampler config, not a success inferred from base LTX2.",
+    "model_id": "Lightricks/LTX-2"
+  },
+  "LTX2TextToAudioPipeline": {
+    "construction_resource": {
+      "metadata_file_count": 20,
+      "metadata_sha256": "1182a8516ba18ee7b62a129fbcc4a19abab653a941712e74e5040ac4505ae2fc",
+      "revisions": [
+        "64f65d09e0b76c96202b5bc09997673184cf9b5d"
+      ]
+    },
+    "evidence": [
+      "tests/model_tests/diffusion/tiny_configs/LTX2Pipeline/model_index.json",
+      "tests/model_tests/diffusion/tiny_configs/LTX2Pipeline/audio_vae/config.json",
+      "tests/model_tests/diffusion/tiny_configs/LTX2Pipeline/transformer/config.json",
+      "tests/model_tests/diffusion/tiny_configs/LTX2Pipeline/vae/config.json",
+      "tests/model_tests/diffusion/tiny_configs/LTX2Pipeline/text_encoder/config.json",
+      "tests/model_tests/diffusion/tiny_configs/LTX2Pipeline/connectors/config.json"
+    ],
+    "missing_input": "Tokenizer, scheduler and vocoder metadata absent from vendored directory; two-stage/distilled/DMD variants additionally need their own config/adapter manifest and upsampler config, not a success inferred from base LTX2.",
+    "model_id": "Lightricks/LTX-2"
+  },
+  "LTX2TwoStagePipeline": {
+    "construction_resource": {
+      "metadata_file_count": 20,
+      "metadata_sha256": "1182a8516ba18ee7b62a129fbcc4a19abab653a941712e74e5040ac4505ae2fc",
+      "revisions": [
+        "64f65d09e0b76c96202b5bc09997673184cf9b5d"
+      ]
+    },
+    "evidence": [
+      "tests/model_tests/diffusion/tiny_configs/LTX2Pipeline/model_index.json",
+      "tests/model_tests/diffusion/tiny_configs/LTX2Pipeline/audio_vae/config.json",
+      "tests/model_tests/diffusion/tiny_configs/LTX2Pipeline/transformer/config.json",
+      "tests/model_tests/diffusion/tiny_configs/LTX2Pipeline/vae/config.json",
+      "tests/model_tests/diffusion/tiny_configs/LTX2Pipeline/text_encoder/config.json",
+      "tests/model_tests/diffusion/tiny_configs/LTX2Pipeline/connectors/config.json"
+    ],
+    "missing_input": "Tokenizer, scheduler and vocoder metadata absent from vendored directory; two-stage/distilled/DMD variants additionally need their own config/adapter manifest and upsampler config, not a success inferred from base LTX2.",
+    "model_id": "Lightricks/LTX-2"
+  },
+  "LancePipeline": {
+    "construction_resource": {
+      "metadata_file_count": 11,
+      "metadata_sha256": "a46b080fb6524a0254f9101793c2133206a53e04e60509ac62ca4b8d447263cd",
+      "revisions": [
+        "7395315758865e6f56ab87ad06a88c7ac172f056"
+      ]
+    },
+    "model_id": "bytedance-research/Lance"
+  },
+  "LingBotVideoPipeline": {
+    "construction_resource": {
+      "metadata_file_count": 23,
+      "metadata_sha256": "4c5f4c9c18100603d8a0c3b06ee68f3c2d82672c47f618276e1d618dd4fa2d5d",
+      "revisions": [
+        "f9789a7d9b4772a47aba62d4eb5282ddefd1da21"
+      ]
+    },
+    "model_id": "robbyant/lingbot-video-dense-1.3b"
+  },
+  "LingBotWorldCausalDMDPipeline": {
+    "construction_resource": {
+      "metadata_file_count": 11,
+      "metadata_sha256": "23d3a7ed5bc04eb4a5e58c5e81362e7b5fc498728214fa6fe49527a1002d5f84",
+      "revisions": [
+        "59cccf49f2d2dd27418ae7a04b82b10868d455c2"
+      ]
+    },
+    "evidence": [
+      "tests/diffusion/models/lingbot_world/fixtures/lingbot_world_weight_index_names.json.fixture",
+      "tests/diffusion/models/lingbot_world/fixtures/lingbot_world_scheduler_config.json.fixture",
+      "tests/diffusion/models/lingbot_world/fixtures/lingbot_world_model_index.json.fixture",
+      "tests/diffusion/models/lingbot_world/fixtures/lingbot_world_official_shapes.json.fixture"
+    ],
+    "missing_input": "Official index/scheduler and shapes exist, but no full transformer/text_encoder/vae config or tokenizer bundle.",
+    "model_id": "robbyant/lingbot-world-v2-14b-causal-fast-diffusers"
+  },
+  "LongCatAudioDiT": {
+    "construction_resource": {
+      "constructor_options": {
+        "dtype": "float32"
+      },
+      "metadata_file_count": 12,
+      "metadata_sha256": "61545f9bcb24b930ca7ea2fa7322bffdfa9d29f473f0d5c49aca5f5be7eefa25",
+      "revisions": [
+        "c4be98d96c6761c1a21e30a5eae24d27bd3adef9"
+      ]
+    },
+    "model_id": "meituan-longcat/LongCat-AudioDiT2-AR-2.5B"
+  },
+  "LongCatImageEditPipeline": {
+    "construction_resource": {
+      "metadata_file_count": 23,
+      "metadata_sha256": "4f2719b22b85cb609d585aca9ff62bd249f09717f579f5ce8da80fd426b653b4",
+      "revisions": [
+        "7b54ef423aa7854be7861600024be5c56ab7875a"
+      ]
+    },
+    "model_id": "meituan-longcat/LongCat-Image-Edit"
+  },
+  "LongCatImagePipeline": {
+    "construction_resource": {
+      "metadata_file_count": 22,
+      "metadata_sha256": "d7bb40008fed24d6f4c7c05e8626aaa9860e35015bee284d55772c9f93478e91",
+      "revisions": [
+        "d2ea50b79a930074c37b9b97ce45e3b2ea8cf4d8"
+      ]
+    },
+    "model_id": "meituan-longcat/LongCat-Image"
+  },
+  "LongCatVideoAvatarPipeline": {
+    "construction_resource": {
+      "metadata_file_count": 22,
+      "metadata_sha256": "2e15f1cee88542a0d65a0966381c04af65186c641287ea2f9f7c9997cf4d647f",
+      "revisions": [
+        "92016c71d5d318d0f5d84e4db30015a571484ab6"
+      ]
+    },
+    "model_id": "meituan-longcat/LongCat-Video-Avatar-1.5"
+  },
+  "MOSSImagePipeline": {
+    "construction_resource": {
+      "metadata_file_count": 9,
+      "metadata_sha256": "48d5b7f0b44ae7700c9dec3207278cc9c179060fd64d7b75ea910b37db8ff288",
+      "revisions": [
+        "85975793d8b3d432f1b6e27f352abaa4c2a4c0d3"
+      ]
+    },
+    "model_id": "OpenMOSS-Team/MOSS-Image-Base"
+  },
+  "Magi2Pipeline": {
+    "construction_resource": {
+      "metadata_file_count": 12,
+      "metadata_sha256": "9a3aa016a260f4edeed7a5c20ff2bedadfd69054d6b8109db5ba99a7b384a6a8",
+      "revisions": [
+        "2dea51b64db47ee5b4402d36fd90829a0c58913b"
+      ]
+    },
+    "model_id": "sand-ai/MAGI-2-preview"
+  },
+  "MammothModa2DiTPipeline": {
+    "construction_resource": {
+      "metadata_file_count": 5,
+      "metadata_sha256": "8ef9783cabbb815742fbceac3facd696944641572f3dd1de73c4fbeaab5c1525",
+      "revisions": [
+        "ef5a5e41dbf0de1ef6275586b7580f0d4248b4c6"
+      ]
+    },
+    "model_id": "bytedance-research/MammothModa2-Preview"
+  },
+  "MingImageDiffusionPipeline": {
+    "construction_resource": {
+      "metadata_file_count": 15,
+      "metadata_sha256": "b6ae5af3dd7f80359db70cb1183f6029dcafae1c8b79005cb77ef2c2374fcd2f",
+      "revisions": [
+        "c57c49689d12ef7d4e24a170014f1dc43d3ce258"
+      ]
+    },
+    "model_id": "inclusionAI/Ming-Image-0.1-Design"
+  },
+  "MingImageLayeredDiffusionPipeline": {
+    "construction_resource": {
+      "metadata_file_count": 15,
+      "metadata_sha256": "af3831134277f79f1c07b3bc2965dd34fea0a88a289cdc3a6e131edd958d226e",
+      "revisions": [
+        "ff1b22d2bdd0ae6597c0024a42cac7923b24cf92"
+      ]
+    },
+    "model_id": "inclusionAI/Ming-Image-0.1-Design-Layer"
+  },
+  "MingImagePipeline": {
+    "construction_resource": {
+      "metadata_file_count": 31,
+      "metadata_sha256": "5f9ad787bee3c7873c1d2caa9732649889cccc069e3d20b636154d6c061b8eb3",
+      "revisions": [
+        "acdd193bcadf5fbf58b24af4e0c665c1e7d7a37c"
+      ]
+    },
+    "model_id": "Jonathan1909/Ming-flash-omni-2.0"
+  },
+  "MiniMaxH3DecoderPipeline": {
+    "construction_resource": {
+      "metadata_file_count": 31,
+      "metadata_sha256": "e382071aa5ec34ec69da7b5c6d3d780afca4ca3fb106b75dd99b970ff1c120cc",
+      "native_config_sources": [
+        {
+          "path": "tests/diffusion/models/minimax_h3/test_minimax_h3_unified.py",
+          "selection": "native_metadata_checkpoint",
+          "sha256": "cbb2e7c968dd49585714107811a56a464811784bd65f30104d80aacbdf2433d6"
+        },
+        {
+          "path": "vllm_omni/diffusion/models/minimax_h3/unified_build.py",
+          "selection": "native component declarations and profile guards",
+          "sha256": "5bce6f975ce44bd4a7bfe7db454a98947c88d8f6a06513e7647e7c261205c720"
+        },
+        {
+          "path": "tests/diffusion/weight_management/policy/test_constructed_translation.py",
+          "selection": "native_pipeline_options",
+          "sha256": "44c01bb4d163d6f6b34657533c4ea6f4fb456dee4a2bd150c1f253e5ce538a6f"
+        }
+      ],
+      "revisions": [
+        "12253298adb81e36757eabebb81d2ba1c0cc70cc"
+      ]
+    },
+    "model_id": "MiniMaxAI/MiniMax-H3",
+    "profile_checks": {
+      "LiteVAE decoder": {
+        "message": "native H3 unified does not support: lightvae_decoder_path",
+        "status": "rejected"
+      },
+      "dense baseline": {
+        "message": null,
+        "status": "accepted"
+      },
+      "external AdaLN sidecar": {
+        "message": "native H3 unified does not support: minimax_h3_adaln_cache_path",
+        "status": "rejected"
+      },
+      "external cache backend": {
+        "message": "native H3 unified does not support: cache_backend",
+        "status": "rejected"
+      },
+      "generic postcommit compile": {
+        "message": null,
+        "status": "accepted"
+      }
+    }
+  },
+  "MiniMaxH3ImagePipeline": {
+    "construction_resource": {
+      "metadata_file_count": 29,
+      "metadata_sha256": "4986afa3e593ad015d54c8b3149990139278e1b335db1c62a52dcc732c953ece",
+      "revisions": [
+        "8ced60068623def5b74b4d10558117cb61d6482d"
+      ]
+    },
+    "model_id": "MiniMaxAI/MiniMax-H3-Image"
+  },
+  "MiniMaxH3ModularPipeline": {
+    "construction_resource": {
+      "metadata_file_count": 79,
+      "metadata_sha256": "755db22917711271065cc67d8f541a6e441cbc545650811aaa7be345801ad9da",
+      "revisions": [
+        "12253298adb81e36757eabebb81d2ba1c0cc70cc"
+      ]
+    },
+    "model_id": "MiniMaxAI/MiniMax-H3"
+  },
+  "MiniMaxH3Pipeline": {
+    "construction_resource": {
+      "metadata_file_count": 31,
+      "metadata_sha256": "e382071aa5ec34ec69da7b5c6d3d780afca4ca3fb106b75dd99b970ff1c120cc",
+      "native_config_sources": [
+        {
+          "path": "tests/diffusion/models/minimax_h3/test_minimax_h3_unified.py",
+          "selection": "native_metadata_checkpoint",
+          "sha256": "cbb2e7c968dd49585714107811a56a464811784bd65f30104d80aacbdf2433d6"
+        },
+        {
+          "path": "vllm_omni/diffusion/models/minimax_h3/unified_build.py",
+          "selection": "native component declarations and profile guards",
+          "sha256": "5bce6f975ce44bd4a7bfe7db454a98947c88d8f6a06513e7647e7c261205c720"
+        },
+        {
+          "path": "tests/diffusion/weight_management/policy/test_constructed_translation.py",
+          "selection": "native_pipeline_options",
+          "sha256": "44c01bb4d163d6f6b34657533c4ea6f4fb456dee4a2bd150c1f253e5ce538a6f"
+        }
+      ],
+      "revisions": [
+        "12253298adb81e36757eabebb81d2ba1c0cc70cc"
+      ]
+    },
+    "model_id": "MiniMaxAI/MiniMax-H3",
+    "profile_checks": {
+      "LiteVAE decoder": {
+        "message": "native H3 unified does not support: lightvae_decoder_path",
+        "status": "rejected"
+      },
+      "Ref2VA task": {
+        "message": "native H3 unified does not support: task_type (select fl2va)",
+        "status": "rejected"
+      },
+      "dense baseline": {
+        "message": null,
+        "status": "accepted"
+      },
+      "external AdaLN sidecar": {
+        "message": "native H3 unified does not support: minimax_h3_adaln_cache_path",
+        "status": "rejected"
+      },
+      "external cache backend": {
+        "message": "native H3 unified does not support: cache_backend",
+        "status": "rejected"
+      },
+      "generic postcommit compile": {
+        "message": null,
+        "status": "accepted"
+      },
+      "in-memory AdaLN result cache": {
+        "message": null,
+        "status": "accepted"
+      },
+      "legacy AdaLN weight-offload setting": {
+        "message": "native H3 unified does not support: minimax_h3_adaln_offload",
+        "status": "rejected"
+      }
+    }
+  },
+  "Motubrain2Pipeline": {
+    "construction_resource": {
+      "metadata_file_count": 4,
+      "metadata_sha256": "4efdfd4cce65756c41e58c3479536bfdfae41acd2b56d679d7f44721a0e4d759",
+      "revisions": [
+        "dd1eae2d05af0962008a3da1b2cfaa7a31e23651"
+      ]
+    },
+    "missing_input": "External motubrain2 runtime plus prepared bundle config, profile.json and frozen text_encoder/wan metadata. _load_policy requires weight-file presence and calls external loading. Existing _RecordingPolicy fixture replaces actual structure and is not support evidence.",
+    "model_id": "GensPI/Motubrain2.0-Base"
+  },
+  "NextStep11Pipeline": {
+    "construction_resource": {
+      "metadata_file_count": 8,
+      "metadata_sha256": "8c356b46688732a0209967db39e1687bb01162d4adf5091c3a8025fe6011335e",
+      "revisions": [
+        "05486ff90769ad32109d219fd4659d41671a770a"
+      ]
+    },
+    "model_id": "stepfun-ai/NextStep-1.1"
+  },
+  "OmniGen2Pipeline": {
+    "construction_resource": {
+      "metadata_file_count": 22,
+      "metadata_sha256": "af0e55b53dc347aceb3a5a420e66a34ebd888cb7485c49d439ab352a89dd9e3b",
+      "revisions": [
+        "df5dca8a981d74e6c3af214c145f5c735fe72367"
+      ]
+    },
+    "model_id": "OmniGen2/OmniGen2"
+  },
+  "OmniVoice": {
+    "construction_resource": {
+      "metadata_file_count": 5,
+      "metadata_sha256": "6de1f5148814238a5471c13b88e813f4c178c1084f56e83b8ab33ab0b8d93d0e",
+      "revisions": [
+        "3fc979d1cd72492cd679c5ac2611e0d7ac047ba1"
+      ]
+    },
+    "model_id": "k2-fsa/OmniVoice"
+  },
+  "OmniVoicePipeline": {
+    "construction_resource": {
+      "metadata_file_count": 5,
+      "metadata_sha256": "6de1f5148814238a5471c13b88e813f4c178c1084f56e83b8ab33ab0b8d93d0e",
+      "revisions": [
+        "3fc979d1cd72492cd679c5ac2611e0d7ac047ba1"
+      ]
+    },
+    "model_id": "k2-fsa/OmniVoice"
+  },
+  "OvisImagePipeline": {
+    "construction_resource": null,
+    "model_id": "OvisAI/Ovis-Image"
+  },
+  "PAN2ModularPipeline": {
+    "construction_resource": {
+      "metadata_file_count": 10,
+      "metadata_sha256": "092d6281a8a50326ca0ce364dfb5ff508f15064f3a92e5793cad13b29c589723",
+      "revisions": [
+        "1f05a63ff668ba1489e94e8969fa3c9d848a5313"
+      ]
+    },
+    "model_id": "IFM/PAN2"
+  },
+  "PhysisH3Pipeline": {
+    "construction_resource": {
+      "metadata_file_count": 21,
+      "metadata_sha256": "6662be67a581d1aff5edb3be58171173fb1b4497782ee26d25095864377e63ec",
+      "revisions": [
+        "5d9c99f4f870ab4c64a1aec84c36f62ef5d721eb"
+      ]
+    },
+    "model_id": "Physis-AI/physisserve-minimaxh3_33b-same_step-ls-dev"
+  },
+  "PhysisLTXPipeline": {
+    "construction_resource": {
+      "metadata_file_count": 13,
+      "metadata_sha256": "8e32a5ac70788da151bc1aae54839995bfa96ad19e237eb06f15c3e2846a69e2",
+      "revisions": [
+        "ae632ea09995e0b8a4dc9858c1b0ba8f18fbc3a5"
+      ]
+    },
+    "model_id": "Physis-AI/physisserve-ltx2p5_22b-same_step-ls-dev"
+  },
+  "PhysisWanPipeline": {
+    "construction_resource": {
+      "metadata_file_count": 11,
+      "metadata_sha256": "7b8e8c09ee525538ed0ce9987ad9e89764a0a79a88beac806f39eb0dc3d3d306",
+      "revisions": [
+        "53e1f24f05ec8581cbb822ec042c863c07d33e34"
+      ]
+    },
+    "model_id": "Physis-AI/physisserve-wan2p1_1p3b-same_step-sdv2"
+  },
+  "Pi05Pipeline": {
+    "construction_resource": {
+      "metadata_file_count": 4,
+      "metadata_sha256": "01e40a26abf2ea7204c46441496a0fae7e2e5ddafc36629d3767eaa9c3cada95",
+      "revisions": [
+        "22c30e5b34f9e7ab738b1b34fc2fc5ecfe2d28f0"
+      ]
+    },
+    "model_id": "lerobot/pi05_base"
+  },
+  "Pi0Pipeline": {
+    "construction_resource": {
+      "metadata_file_count": 3,
+      "metadata_sha256": "30a3299fd856d57c6a6cf954f61b5cd9deab8221028ccb3740e474f01793b825",
+      "revisions": [
+        "6e245399ad403ccf02b8112b73cfdc2633068f38"
+      ]
+    },
+    "model_id": "lerobot/pi0_base"
+  },
+  "Praxis1Pipeline": {
+    "construction_resource": null,
+    "model_id": "runwayml/praxis-1-droid"
+  },
+  "QwenImage21Pipeline": {
+    "construction_resource": {
+      "metadata_file_count": 15,
+      "metadata_sha256": "02c88bb2dce97e278d38b84f68e8f077833a494def3a84c9413f05d7c32a4dc0",
+      "revisions": [
+        "d26bb61231c349cf6b7896fa83353113880e1ba3"
+      ]
+    },
+    "model_id": "Qwen/Qwen-Image-2.1"
+  },
+  "QwenImageDMD2Pipeline": {
+    "construction_resource": {
+      "metadata_file_count": 13,
+      "metadata_sha256": "f9f59cd27524afa7445e2c7bf9a2f202c365b2a0b3eed2c30a79debbc37859f2",
+      "revisions": [
+        "75e0b4be04f60ec59a75f475837eced720f823b6"
+      ]
+    },
+    "model_id": "Qwen/Qwen-Image"
+  },
+  "QwenImageEditPipeline": {
+    "construction_resource": {
+      "metadata_file_count": 20,
+      "metadata_sha256": "ee12756e04f2713642c731f13b79508a71ea0ef3cc18dc21eb8076b8cb780eaf",
+      "revisions": [
+        "ac7f9318f633fc4b5778c59367c8128225f1e3de"
+      ]
+    },
+    "model_id": "Qwen/Qwen-Image-Edit"
+  },
+  "QwenImageEditPlusPipeline": {
+    "construction_resource": {
+      "metadata_file_count": 20,
+      "metadata_sha256": "ea2ac923b40ae2de875260707417f2f9b3ea31eeb5e6569d4b138ab999f07409",
+      "revisions": [
+        "6f3ccc0b56e431dc6a0c2b2039706d7d26f22cb9"
+      ]
+    },
+    "model_id": "Qwen/Qwen-Image-Edit-2511"
+  },
+  "QwenImageLayeredPipeline": {
+    "construction_resource": {
+      "metadata_file_count": 20,
+      "metadata_sha256": "b9666d57d745005c1d69ed2aec6dbc25c2956ddf153f0ff8fef036da094547c3",
+      "revisions": [
+        "8f0ca708dfff6ba1dd5f2d85d78f8c108a040bcf"
+      ]
+    },
+    "model_id": "Qwen/Qwen-Image-Layered"
+  },
+  "QwenImagePipeline": {
+    "construction_resource": {
+      "metadata_file_count": 13,
+      "metadata_sha256": "f9f59cd27524afa7445e2c7bf9a2f202c365b2a0b3eed2c30a79debbc37859f2",
+      "revisions": [
+        "75e0b4be04f60ec59a75f475837eced720f823b6"
+      ]
+    },
+    "model_id": "Qwen/Qwen-Image"
+  },
+  "RegenerateH3Pipeline": {
+    "construction_resource": null,
+    "missing_input": "Regenerate IC requires an IC bundle and MiniMax H3 base metadata."
+  },
+  "Sam3DBodyPipeline": {
+    "construction_resource": null,
+    "model_id": "facebook/sam-3d-body-dinov3"
+  },
+  "Sam3Model": {
+    "construction_resource": null,
+    "model_id": "facebook/sam3.1"
+  },
+  "Sam3VideoModel": {
+    "construction_resource": null,
+    "model_id": "facebook/sam3.1"
+  },
+  "SanaImageToVideoPipeline": {
+    "construction_resource": {
+      "metadata_file_count": 11,
+      "metadata_sha256": "bf62e0e3ee61d520e3df2ef383d5e73023295c28729f6251f797e1df44707490",
+      "revisions": [
+        "db5f398b13ca086d09a50ce156c20527773841b1"
+      ]
+    },
+    "evidence": [
+      "tests/model_tests/diffusion/diff_model_builders.py:68#_build_tiny_sana_video"
+    ],
+    "model_id": "Efficient-Large-Model/SANA-Video_2B_480p_diffusers"
+  },
+  "SanaVideoPipeline": {
+    "construction_resource": {
+      "metadata_file_count": 11,
+      "metadata_sha256": "bf62e0e3ee61d520e3df2ef383d5e73023295c28729f6251f797e1df44707490",
+      "revisions": [
+        "db5f398b13ca086d09a50ce156c20527773841b1"
+      ]
+    },
+    "evidence": [
+      "tests/model_tests/diffusion/diff_model_builders.py:68#_build_tiny_sana_video"
+    ],
+    "model_id": "Efficient-Large-Model/SANA-Video_2B_480p_diffusers"
+  },
+  "SanaWmPipeline": {
+    "construction_resource": {
+      "metadata_file_count": 3,
+      "metadata_sha256": "3fe61f867cf8fdb92123082f8f46678e65dcf3c0aff910c88c8967d9caba45e9",
+      "revisions": [
+        "388de9b725c85d81ee3876db076b00dafe2679b9"
+      ]
+    },
+    "model_id": "BBBBruce/SANA-WM_bidirectional-stage1-diffusers"
+  },
+  "SeedVR2Pipeline": {
+    "construction_resource": {
+      "constructor_options": {
+        "dtype": "float16"
+      },
+      "metadata_file_count": 0,
+      "metadata_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "native_config_sources": [
+        {
+          "path": "vllm_omni/diffusion/models/seedvr2/nadit.py",
+          "selection": "SEEDVR2_3B_CONFIG",
+          "sha256": "90bb2d14ed0defa71935b00752e0b9e722507e62d7b4e41a74f303415ca8bc81"
+        },
+        {
+          "path": "vllm_omni/diffusion/models/seedvr2/vae.py",
+          "selection": "SeedVR2VAE",
+          "sha256": "59e6b4cbdc031edbcb6407202af17d801029c3aea157ff6ac990491e558752d3"
+        }
+      ],
+      "revisions": []
+    },
+    "missing_input": "Static SEEDVR2_3B_CONFIG and SeedVR2VAE topology exist. Constructor reads pos_emb.pt tensor and must produce ReadTrap evidence or migrate it to declared content; do not download/open it for construction.",
+    "model_id": "ByteDance-Seed/SeedVR2-3B"
+  },
+  "SenseNovaU1Pipeline": {
+    "construction_resource": {
+      "metadata_file_count": 7,
+      "metadata_sha256": "02d923072f0d9be847012961108772554319f75f2dc9076874480d968a079e3c",
+      "revisions": [
+        "bfa9b436503cb8aed4f2bc60e3236710cc77468d"
+      ]
+    },
+    "model_id": "SenseNova/SenseNova-U1-8B-MoT"
+  },
+  "StableAudio3Pipeline": {
+    "construction_resource": null,
+    "model_id": "stabilityai/stable-audio-3-medium"
+  },
+  "StableAudioPipeline": {
+    "construction_resource": null,
+    "model_id": "stabilityai/stable-audio-open-1.0"
+  },
+  "StableDiffusion3Pipeline": {
+    "construction_resource": null,
+    "model_id": "stabilityai/stable-diffusion-3.5-medium"
+  },
+  "StableDiffusionXLPipeline": {
+    "construction_resource": {
+      "metadata_file_count": 17,
+      "metadata_sha256": "90209e97f65639ddc469e9edda104809bd277debf7f2b54922e86b1287831212",
+      "revisions": [
+        "462165984030d82259a11f4367a4eed129e94a7b"
+      ]
+    },
+    "model_id": "stabilityai/stable-diffusion-xl-base-1.0"
+  },
+  "TaoMateH3Pipeline": {
+    "construction_resource": {
+      "metadata_file_count": 79,
+      "metadata_sha256": "755db22917711271065cc67d8f541a6e441cbc545650811aaa7be345801ad9da",
+      "revisions": [
+        "12253298adb81e36757eabebb81d2ba1c0cc70cc"
+      ]
+    },
+    "model_id": "MiniMaxAI/MiniMax-H3"
+  },
+  "TaoMateR1Pipeline": {
+    "construction_resource": {
+      "constructor_options": {
+        "task_type": "ref2va"
+      },
+      "metadata_file_count": 79,
+      "metadata_sha256": "755db22917711271065cc67d8f541a6e441cbc545650811aaa7be345801ad9da",
+      "revisions": [
+        "12253298adb81e36757eabebb81d2ba1c0cc70cc"
+      ]
+    },
+    "model_id": "MiniMaxAI/MiniMax-H3"
+  },
+  "VideoDepthAnythingPipeline": {
+    "construction_resource": {
+      "metadata_file_count": 0,
+      "metadata_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "native_config_sources": [
+        {
+          "path": "vllm_omni/diffusion/models/video_depth_anything/checkpoints.py",
+          "selection": "HUB_CHECKPOINTS: depth-anything/Video-Depth-Anything-Small -> video_depth_anything_vits.pth",
+          "sha256": "16bbecd0dd659ea50042e4f4f11831253b222dfac42e1ffbd1a04c64bf33efa4"
+        },
+        {
+          "path": "vllm_omni/diffusion/models/video_depth_anything/vda_model.py",
+          "selection": "VideoDepthAnythingConfig(encoder=\"vits\", metric=False)",
+          "sha256": "06dcf76a32ae28f05946fea01c3051ab33ac8cc249b5236b9919b1e670d84916"
+        }
+      ],
+      "revisions": []
+    },
+    "missing_input": "Released repository has no config. checkpoints.py maps filename to encoder/metric topology; select variant without checkpoint reads and attempt native constructor.",
+    "model_id": "depth-anything/Video-Depth-Anything-Small"
+  },
+  "ViduS3Pipeline": {
+    "construction_resource": null
+  },
+  "WanDMDPipeline": {
+    "construction_resource": {
+      "metadata_file_count": 11,
+      "metadata_sha256": "69f67374710391a1521cec44f46f060a514fea944262dcf951b2a119516c3d85",
+      "revisions": [
+        "b8fff7315c768468a5333511427288870b2e9635"
+      ]
+    },
+    "model_id": "Wan-AI/Wan2.2-TI2V-5B-Diffusers"
+  },
+  "WanI2VDMD2Pipeline": {
+    "construction_resource": {
+      "metadata_file_count": 13,
+      "metadata_sha256": "932b1d87359580c7ced80792c2fe6220b92840d76b246f08cec753fae091d5ef",
+      "revisions": [
+        "596658fd9ca6b7b71d5057529bbf319ecbc61d74"
+      ]
+    },
+    "model_id": "Wan-AI/Wan2.2-I2V-A14B-Diffusers"
+  },
+  "WanImageToVideoPipeline": {
+    "construction_resource": {
+      "metadata_file_count": 13,
+      "metadata_sha256": "932b1d87359580c7ced80792c2fe6220b92840d76b246f08cec753fae091d5ef",
+      "revisions": [
+        "596658fd9ca6b7b71d5057529bbf319ecbc61d74"
+      ]
+    },
+    "model_id": "Wan-AI/Wan2.2-I2V-A14B-Diffusers"
+  },
+  "WanPipeline": {
+    "construction_resource": {
+      "metadata_file_count": 11,
+      "metadata_sha256": "69f67374710391a1521cec44f46f060a514fea944262dcf951b2a119516c3d85",
+      "revisions": [
+        "b8fff7315c768468a5333511427288870b2e9635"
+      ]
+    },
+    "model_id": "Wan-AI/Wan2.2-TI2V-5B-Diffusers"
+  },
+  "WanS2VPipeline": {
+    "construction_resource": {
+      "metadata_file_count": 13,
+      "metadata_sha256": "b310e9a40e86d29841f7cba69e29da4092badc049159649b6257c0b9ba06bc8e",
+      "revisions": [
+        "dab4e9c55bbe4c8c4d03db1c2c98c7f0ac9c454b"
+      ]
+    },
+    "model_id": "Wan-AI/Wan2.2-S2V-14B"
+  },
+  "WanT2VDMD2Pipeline": {
+    "construction_resource": {
+      "metadata_file_count": 11,
+      "metadata_sha256": "69f67374710391a1521cec44f46f060a514fea944262dcf951b2a119516c3d85",
+      "revisions": [
+        "b8fff7315c768468a5333511427288870b2e9635"
+      ]
+    },
+    "model_id": "Wan-AI/Wan2.2-TI2V-5B-Diffusers"
+  },
+  "WanVACEPipeline": {
+    "construction_resource": {
+      "metadata_file_count": 11,
+      "metadata_sha256": "ac3ec729a0e9f0398b111655a4a1002d19149ad0a7d710bd1509c743325059ad",
+      "revisions": [
+        "ec4d2cb062b548996b179d493fdd05340de702a1"
+      ]
+    },
+    "model_id": "Wan-AI/Wan2.1-VACE-1.3B-diffusers"
+  },
+  "ZImagePipeline": {
+    "construction_resource": {
+      "metadata_file_count": 12,
+      "metadata_sha256": "31f8743e0f64f47c0a50afca1070676945c036ce471f602d6f077c6eba6ab925",
+      "revisions": [
+        "f332072aa78be7aecdf3ee76d5c247082da564a6"
+      ]
+    },
+    "model_id": "Tongyi-MAI/Z-Image-Turbo"
+  }
+}

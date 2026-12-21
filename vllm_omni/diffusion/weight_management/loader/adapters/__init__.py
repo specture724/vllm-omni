@@ -31,9 +31,11 @@ logger = init_logger(__name__)
 
 def formats() -> tuple[AdapterFormat, ...]:
     """Claim native release identities before broader factor signatures."""
+    from .fasth3 import FastH3Format
     from .fixed import LongcatDmdFormat, LtxPhaseFormat
+    from .vdn import VDNFormat
 
-    return LtxPhaseFormat(), LongcatDmdFormat(), KohyaFormat(), DiffusersFormat()
+    return VDNFormat(), FastH3Format(), LtxPhaseFormat(), LongcatDmdFormat(), KohyaFormat(), DiffusersFormat()
 
 
 def prepare_adapters(ctx: StartupContext, model: nn.Module, catalog: ComponentCatalog) -> PreparedAdapters:

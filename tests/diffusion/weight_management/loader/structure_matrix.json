@@ -1,0 +1,2233 @@
+{
+  "ABotWorldCausalPipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "construction",
+    "locations": [
+      "vllm_omni/diffusion/models/abot_world/pipeline_abot_world.py:220/_validate_local_model_files"
+    ],
+    "message": "FileNotFoundError: ABot-World checkpoint is incomplete; missing: diffusion_pytorch_model.safetensors, models_t5_umt5-xxl-enc-bf16.pth, Wan2.2_VAE.pth",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "Alpamayo2EdgePipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": null,
+    "failure": "missing_resource",
+    "locations": [
+      "Alpamayo2EdgePipeline"
+    ],
+    "message": "no checkpoint-free resource config",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "not_attempted"
+  },
+  "Alpamayo2SuperPipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "PlanningError",
+    "failure": "incomplete",
+    "locations": [],
+    "message": "incomplete component catalog:\nmissing ownership: expert.expert.layers.0.self_attn.q_proj.weight\nmissing ownership: expert.expert.layers.0.self_attn.k_proj.weight\nmissing ownership: expert.expert.layers.0.self_attn.v_proj.weight\nmissing ownership: expert.expert.layers.0.self_attn.o_proj.weight\nmissing ownership: expert.expert.layers.0.self_attn.q_norm.weight\nmissing ownership: expert.expert.layers.0.self_attn.k_norm.weight\nmissing ownership: expert.expert.layers.0.mlp.gate_proj.weight\nmissing ownership: expert.expert.layers.0.mlp.up_proj.weight\nmissing ownership: expert.expert.layers.0.mlp.down_proj.weight\nmissing ownership: expert.expert.layers.0.input_layernorm.weight\nmissing ownership: expert.expert.layers.0.post_attention_layernorm.weight\nmissing ownership: expert.expert.layers.1.self_attn.q_proj.weight\nmissing ownership: expert.expert.layers.1.self_attn.k_proj.weight\nmissing ownership: expert.expert.layers.1.self_attn.v_proj.weight\nmissing ownership: expert.expert.layers.1.self_attn.o_proj.weight\nmissing ownership: expert.expert.layers.1.self_attn.q_norm.weight\nmissing ownership: expert.expert.layers.1.self_attn.k_norm.weight\nmissing ownership: expert.expert.layers.1.mlp.gate_proj.weight\nmissing ownership: expert.expert.layers.1.mlp.up_proj.weight\nmissing ownership: expert.expert.layers.1.mlp.down_proj.weight\nmissing ownership: expert.expert.layers.1.input_layernorm.weight\nmissing ownership: expert.expert.layers.1.post_attention_layernorm.weight\nmissing ownership: expert.expert.layers.2.self_attn.q_proj.weight\nmissing ownership: expert.expert.layers.2.self_attn.k_proj.weight\nmissing ownership: expert.expert.layers.2.self_attn.v_proj.weight\nmissing ownership: expert.expert.layers.2.self_attn.o_proj.weight\nmissing ownership: expert.expert.layers.2.self_attn.q_norm.weight\nmissing ownership: expert.expert.layers.2.self_attn.k_norm.weight\nmissing ownership: expert.expert.layers.2.mlp.gate_proj.weight\nmissing ownership: expert.expert.layers.2.mlp.up_proj.weight\nmissing ownership: expert.expert.layers.2.mlp.down_proj.weight\nmissing ownership: expert.expert.layers.2.input_layernorm.weight\nmissing ownership: expert.expert.layers.2.post_attention_layernorm.weight\nmissing ownership: expert.expert.layers.3.self_attn.q_proj.weight\nmissing ownership: expert.expert.layers.3.self_attn.k_proj.weight\nmissing ownership: expert.expert.layers.3.self_attn.v_proj.weight\nmissing ownership: expert.expert.layers.3.self_attn.o_proj.weight\nmissing ownership: expert.expert.layers.3.self_attn.q_norm.weight\nmissing ownership: expert.expert.layers.3.self_attn.k_norm.weight\nmissing ownership: expert.expert.layers.3.mlp.gate_proj.weight\nmissing ownership: expert.expert.layers.3.mlp.up_proj.weight\nmissing ownership: expert.expert.layers.3.mlp.down_proj.weight\nmissing ownership: expert.expert.layers.3.input_layernorm.weight\nmissing ownership: expert.expert.layers.3.post_attention_layernorm.weight\nmissing ownership: expert.expert.layers.4.self_attn.q_proj.weight\nmissing ownership: expert.expert.layers.4.self_attn.k_proj.weight\nmissing ownership: expert.expert.layers.4.self_attn.v_proj.weight\nmissing ownership: expert.expert.layers.4.self_attn.o_proj.weight\nmissing ownership: expert.expert.layers.4.self_attn.q_norm.weight\nmissing ownership: expert.expert.layers.4.self_attn.k_norm.weight\nmissing ownership: expert.expert.layers.4.mlp.gate_proj.weight\nmissing ownership: expert.expert.layers.4.mlp.up_proj.weight\nmissing ownership: expert.expert.layers.4.mlp.down_proj.weight\nmissing ownership: expert.expert.layers.4.input_layernorm.weight\nmissing ownership: expert.expert.layers.4.post_attention_layernorm.weight\nmissing ownership: expert.expert.layers.5.self_attn.q_proj.weight\nmissing ownership: expert.expert.layers.5.self_attn.k_proj.weight\nmissing ownership: expert.expert.layers.5.self_attn.v_proj.weight\nmissing ownership: expert.expert.layers.5.self_attn.o_proj.weight\nmissing ownership: expert.expert.layers.5.self_attn.q_norm.weight\nmissing ownership: expert.expert.layers.5.self_attn.k_norm.weight\nmissing ownership: expert.expert.layers.5.mlp.gate_proj.weight\nmissing ownership: expert.expert.layers.5.mlp.up_proj.weight\nmissing ownership: expert.expert.layers.5.mlp.down_proj.weight\nmissing ownership: expert.expert.layers.5.input_layernorm.weight\nmissing ownership: expert.expert.layers.5.post_attention_layernorm.weight\nmissing ownership: expert.expert.layers.6.self_attn.q_proj.weight\nmissing ownership: expert.expert.layers.6.self_attn.k_proj.weight\nmissing ownership: expert.expert.layers.6.self_attn.v_proj.weight\nmissing ownership: expert.expert.layers.6.self_attn.o_proj.weight\nmissing ownership: expert.expert.layers.6.self_attn.q_norm.weight\nmissing ownership: expert.expert.layers.6.self_attn.k_norm.weight\nmissing ownership: expert.expert.layers.6.mlp.gate_proj.weight\nmissing ownership: expert.expert.layers.6.mlp.up_proj.weight\nmissing ownership: expert.expert.layers.6.mlp.down_proj.weight\nmissing ownership: expert.expert.layers.6.input_layernorm.weight\nmissing ownership: expert.expert.layers.6.post_attention_layernorm.weight\nmissing ownership: expert.expert.layers.7.self_attn.q_proj.weight\nmissing ownership: expert.expert.layers.7.self_attn.k_proj.weight\nmissing ownership: expert.expert.layers.7.self_attn.v_proj.weight\nmissing ownership: expert.expert.layers.7.self_attn.o_proj.weight\nmissing ownership: expert.expert.layers.7.self_attn.q_norm.weight\nmissing ownership: expert.expert.layers.7.self_attn.k_norm.weight\nmissing ownership: expert.expert.layers.7.mlp.gate_proj.weight\nmissing ownership: expert.expert.layers.7.mlp.up_proj.weight\nmissing ownership: expert.expert.layers.7.mlp.down_proj.weight\nmissing ownership: expert.expert.layers.7.input_layernorm.weight\nmissing ownership: expert.expert.layers.7.post_attention_layernorm.weight\nmissing ownership: expert.expert.layers.8.self_attn.q_proj.weight\nmissing ownership: expert.expert.layers.8.self_attn.k_proj.weight\nmissing ownership: expert.expert.layers.8.self_attn.v_proj.weight\nmissing ownership: expert.expert.layers.8.self_attn.o_proj.weight\nmissing ownership: expert.expert.layers.8.self_attn.q_norm.weight\nmissing ownership: expert.expert.layers.8.self_attn.k_norm.weight\nmissing ownership: expert.expert.layers.8.mlp.gate_proj.weight\nmissing ownership: expert.expert.layers.8.mlp.up_proj.weight\nmissing ownership: expert.expert.layers.8.mlp.down_proj.weight\nmissing ownership: expert.expert.layers.8.input_layernorm.weight\nmissing ownership: expert.expert.layers.8.post_attention_layernorm.weight\nmissing ownership: expert.expert.layers.9.self_attn.q_proj.weight\nmissing ownership: expert.expert.layers.9.self_attn.k_proj.weight\nmissing ownership: expert.expert.layers.9.self_attn.v_proj.weight\nmissing ownership: expert.expert.layers.9.self_attn.o_proj.weight\nmissing ownership: expert.expert.layers.9.self_attn.q_norm.weight\nmissing ownership: expert.expert.layers.9.self_attn.k_norm.weight\nmissing ownership: expert.expert.layers.9.mlp.gate_proj.weight\nmissing ownership: expert.expert.layers.9.mlp.up_proj.weight\nmissing ownership: expert.expert.layers.9.mlp.down_proj.weight\nmissing ownership: expert.expert.layers.9.input_layernorm.weight\nmissing ownership: expert.expert.layers.9.post_attention_layernorm.weight\nmissing ownership: expert.expert.layers.10.self_attn.q_proj.weight\nmissing ownership: expert.expert.layers.10.self_attn.k_proj.weight\nmissing ownership: expert.expert.layers.10.self_attn.v_proj.weight\nmissing ownership: expert.expert.layers.10.self_attn.o_proj.weight\nmissing ownership: expert.expert.layers.10.self_attn.q_norm.weight\nmissing ownership: expert.expert.layers.10.self_attn.k_norm.weight\nmissing ownership: expert.expert.layers.10.mlp.gate_proj.weight\nmissing ownership: expert.expert.layers.10.mlp.up_proj.weight\nmissing ownership: expert.expert.layers.10.mlp.down_proj.weight\nmissing ownership: expert.expert.layers.10.input_layernorm.weight\nmissing ownership: expert.expert.layers.10.post_attention_layernorm.weight\nmissing ownership: expert.expert.layers.11.self_attn.q_proj.weight\nmissing ownership: expert.expert.layers.11.self_attn.k_proj.weight\nmissing ownership: expert.expert.layers.11.self_attn.v_proj.weight\nmissing ownership: expert.expert.layers.11.self_attn.o_proj.weight\nmissing ownership: expert.expert.layers.11.self_attn.q_norm.weight\nmissing ownership: expert.expert.layers.11.self_attn.k_norm.weight\nmissing ownership: expert.expert.layers.11.mlp.gate_proj.weight\nmissing ownership: expert.expert.layers.11.mlp.up_proj.weight\nmissing ownership: expert.expert.layers.11.mlp.down_proj.weight\nmissing ownership: expert.expert.layers.11.input_layernorm.weight\nmissing ownership: expert.expert.layers.11.post_attention_layernorm.weight\nmissing ownership: expert.expert.layers.12.self_attn.q_proj.weight\nmissing ownership: expert.expert.layers.12.self_attn.k_proj.weight\nmissing ownership: expert.expert.layers.12.self_attn.v_proj.weight\nmissing ownership: expert.expert.layers.12.self_attn.o_proj.weight\nmissing ownership: expert.expert.layers.12.self_attn.q_norm.weight\nmissing ownership: expert.expert.layers.12.self_attn.k_norm.weight\nmissing ownership: expert.expert.layers.12.mlp.gate_proj.weight\nmissing ownership: expert.expert.layers.12.mlp.up_proj.weight\nmissing ownership: expert.expert.layers.12.mlp.down_proj.weight\nmissing ownership: expert.expert.layers.12.input_layernorm.weight\nmissing ownership: expert.expert.layers.12.post_attention_layernorm.weight\nmissing ownership: expert.expert.layers.13.self_attn.q_proj.weight\nmissing ownership: expert.expert.layers.13.self_attn.k_proj.weight\nmissing ownership: expert.expert.layers.13.self_attn.v_proj.weight\nmissing ownership: expert.expert.layers.13.self_attn.o_proj.weight\nmissing ownership: expert.expert.layers.13.self_attn.q_norm.weight\nmissing ownership: expert.expert.layers.13.self_attn.k_norm.weight\nmissing ownership: expert.expert.layers.13.mlp.gate_proj.weight\nmissing ownership: expert.expert.layers.13.mlp.up_proj.weight\nmissing ownership: expert.expert.layers.13.mlp.down_proj.weight\nmissing ownership: expert.expert.layers.13.input_layernorm.weight\nmissing ownership: expert.expert.layers.13.post_attention_layernorm.weight\nmissing ownership: expert.expert.layers.14.self_attn.q_proj.weight\nmissing ownership: expert.expert.layers.14.self_attn.k_proj.weight\nmissing ownership: expert.expert.layers.14.self_attn.v_proj.weight\nmissing ownership: expert.expert.layers.14.self_attn.o_proj.weight\nmissing ownership: expert.expert.layers.14.self_attn.q_norm.weight\nmissing ownership: expert.expert.layers.14.self_attn.k_norm.weight\nmissing ownership: expert.expert.layers.14.mlp.gate_proj.weight\nmissing ownership: expert.expert.layers.14.mlp.up_proj.weight\nmissing ownership: expert.expert.layers.14.mlp.down_proj.weight\nmissing ownership: expert.expert.layers.14.input_layernorm.weight\nmissing ownership: expert.expert.layers.14.post_attention_layernorm.weight\nmissing ownership: expert.expert.layers.15.self_attn.q_proj.weight\nmissing ownership: expert.expert.layers.15.self_attn.k_proj.weight\nmissing ownership: expert.expert.layers.15.self_attn.v_proj.weight\nmissing ownership: expert.expert.layers.15.self_attn.o_proj.weight\nmissing ownership: expert.expert.layers.15.self_attn.q_norm.weight\nmissing ownership: expert.expert.layers.15.self_attn.k_norm.weight\nmissing ownership: expert.expert.layers.15.mlp.gate_proj.weight\nmissing ownership: expert.expert.layers.15.mlp.up_proj.weight\nmissing ownership: expert.expert.layers.15.mlp.down_proj.weight\nmissing ownership: expert.expert.layers.15.input_layernorm.weight\nmissing ownership: expert.expert.layers.15.post_attention_layernorm.weight\nmissing ownership: expert.expert.layers.16.self_attn.q_proj.weight\nmissing ownership: expert.expert.layers.16.self_attn.k_proj.weight\nmissing ownership: expert.expert.layers.16.self_attn.v_proj.weight\nmissing ownership: expert.expert.layers.16.self_attn.o_proj.weight\nmissing ownership: expert.expert.layers.16.self_attn.q_norm.weight\nmissing ownership: expert.expert.layers.16.self_attn.k_norm.weight\nmissing ownership: expert.expert.layers.16.mlp.gate_proj.weight\nmissing ownership: expert.expert.layers.16.mlp.up_proj.weight\nmissing ownership: expert.expert.layers.16.mlp.down_proj.weight\nmissing ownership: expert.expert.layers.16.input_layernorm.weight\nmissing ownership: expert.expert.layers.16.post_attention_layernorm.weight\nmissing ownership: expert.expert.layers.17.self_attn.q_proj.weight\nmissing ownership: expert.expert.layers.17.self_attn.k_proj.weight\nmissing ownership: expert.expert.layers.17.self_attn.v_proj.weight\nmissing ownership: expert.expert.layers.17.self_attn.o_proj.weight\nmissing ownership: expert.expert.layers.17.self_attn.q_norm.weight\nmissing ownership: expert.expert.layers.17.self_attn.k_norm.weight\nmissing ownership: expert.expert.layers.17.mlp.gate_proj.weight\nmissing ownership: expert.expert.layers.17.mlp.up_proj.weight\nmissing ownership: expert.expert.layers.17.mlp.down_proj.weight\nmissing ownership: expert.expert.layers.17.input_layernorm.weight\nmissing ownership: expert.expert.layers.17.post_attention_layernorm.weight\nmissing ownership: expert.expert.layers.18.self_attn.q_proj.weight\nmissing ownership: expert.expert.layers.18.self_attn.k_proj.weight\nmissing ownership: expert.expert.layers.18.self_attn.v_proj.weight\nmissing ownership: expert.expert.layers.18.self_attn.o_proj.weight\nmissing ownership: expert.expert.layers.18.self_attn.q_norm.weight\nmissing ownership: expert.expert.layers.18.self_attn.k_norm.weight\nmissing ownership: expert.expert.layers.18.mlp.gate_proj.weight\nmissing ownership: expert.expert.layers.18.mlp.up_proj.weight\nmissing ownership: expert.expert.layers.18.mlp.down_proj.weight\nmissing ownership: expert.expert.layers.18.input_layernorm.weight\nmissing ownership: expert.expert.layers.18.post_attention_layernorm.weight\nmissing ownership: expert.expert.layers.19.self_attn.q_proj.weight\nmissing ownership: expert.expert.layers.19.self_attn.k_proj.weight\nmissing ownership: expert.expert.layers.19.self_attn.v_proj.weight\nmissing ownership: expert.expert.layers.19.self_attn.o_proj.weight\nmissing ownership: expert.expert.layers.19.self_attn.q_norm.weight\nmissing ownership: expert.expert.layers.19.self_attn.k_norm.weight\nmissing ownership: expert.expert.layers.19.mlp.gate_proj.weight\nmissing ownership: expert.expert.layers.19.mlp.up_proj.weight\nmissing ownership: expert.expert.layers.19.mlp.down_proj.weight\nmissing ownership: expert.expert.layers.19.input_layernorm.weight\nmissing ownership: expert.expert.layers.19.post_attention_layernorm.weight\nmissing ownership: expert.expert.layers.20.self_attn.q_proj.weight\nmissing ownership: expert.expert.layers.20.self_attn.k_proj.weight\nmissing ownership: expert.expert.layers.20.self_attn.v_proj.weight\nmissing ownership: expert.expert.layers.20.self_attn.o_proj.weight\nmissing ownership: expert.expert.layers.20.self_attn.q_norm.weight\nmissing ownership: expert.expert.layers.20.self_attn.k_norm.weight\nmissing ownership: expert.expert.layers.20.mlp.gate_proj.weight\nmissing ownership: expert.expert.layers.20.mlp.up_proj.weight\nmissing ownership: expert.expert.layers.20.mlp.down_proj.weight\nmissing ownership: expert.expert.layers.20.input_layernorm.weight\nmissing ownership: expert.expert.layers.20.post_attention_layernorm.weight\nmissing ownership: expert.expert.layers.21.self_attn.q_proj.weight\nmissing ownership: expert.expert.layers.21.self_attn.k_proj.weight\nmissing ownership: expert.expert.layers.21.self_attn.v_proj.weight\nmissing ownership: expert.expert.layers.21.self_attn.o_proj.weight\nmissing ownership: expert.expert.layers.21.self_attn.q_norm.weight\nmissing ownership: expert.expert.layers.21.self_attn.k_norm.weight\nmissing ownership: expert.expert.layers.21.mlp.gate_proj.weight\nmissing ownership: expert.expert.layers.21.mlp.up_proj.weight\nmissing ownership: expert.expert.layers.21.mlp.down_proj.weight\nmissing ownership: expert.expert.layers.21.input_layernorm.weight\nmissing ownership: expert.expert.layers.21.post_attention_layernorm.weight\nmissing ownership: expert.expert.layers.22.self_attn.q_proj.weight\nmissing ownership: expert.expert.layers.22.self_attn.k_proj.weight\nmissing ownership: expert.expert.layers.22.self_attn.v_proj.weight\nmissing ownership: expert.expert.layers.22.self_attn.o_proj.weight\nmissing ownership: expert.expert.layers.22.self_attn.q_norm.weight\nmissing ownership: expert.expert.layers.22.self_attn.k_norm.weight\nmissing ownership: expert.expert.layers.22.mlp.gate_proj.weight\nmissing ownership: expert.expert.layers.22.mlp.up_proj.weight\nmissing ownership: expert.expert.layers.22.mlp.down_proj.weight\nmissing ownership: expert.expert.layers.22.input_layernorm.weight\nmissing ownership: expert.expert.layers.22.post_attention_layernorm.weight\nmissing ownership: expert.expert.layers.23.self_attn.q_proj.weight\nmissing ownership: expert.expert.layers.23.self_attn.k_proj.weight\nmissing ownership: expert.expert.layers.23.self_attn.v_proj.weight\nmissing ownership: expert.expert.layers.23.self_attn.o_proj.weight\nmissing ownership: expert.expert.layers.23.self_attn.q_norm.weight\nmissing ownership: expert.expert.layers.23.self_attn.k_norm.weight\nmissing ownership: expert.expert.layers.23.mlp.gate_proj.weight\nmissing ownership: expert.expert.layers.23.mlp.up_proj.weight\nmissing ownership: expert.expert.layers.23.mlp.down_proj.weight\nmissing ownership: expert.expert.layers.23.input_layernorm.weight\nmissing ownership: expert.expert.layers.23.post_attention_layernorm.weight\nmissing ownership: expert.expert.layers.24.self_attn.q_proj.weight\nmissing ownership: expert.expert.layers.24.self_attn.k_proj.weight\nmissing ownership: expert.expert.layers.24.self_attn.v_proj.weight\nmissing ownership: expert.expert.layers.24.self_attn.o_proj.weight\nmissing ownership: expert.expert.layers.24.self_attn.q_norm.weight\nmissing ownership: expert.expert.layers.24.self_attn.k_norm.weight\nmissing ownership: expert.expert.layers.24.mlp.gate_proj.weight\nmissing ownership: expert.expert.layers.24.mlp.up_proj.weight\nmissing ownership: expert.expert.layers.24.mlp.down_proj.weight\nmissing ownership: expert.expert.layers.24.input_layernorm.weight\nmissing ownership: expert.expert.layers.24.post_attention_layernorm.weight\nmissing ownership: expert.expert.layers.25.self_attn.q_proj.weight\nmissing ownership: expert.expert.layers.25.self_attn.k_proj.weight\nmissing ownership: expert.expert.layers.25.self_attn.v_proj.weight\nmissing ownership: expert.expert.layers.25.self_attn.o_proj.weight\nmissing ownership: expert.expert.layers.25.self_attn.q_norm.weight\nmissing ownership: expert.expert.layers.25.self_attn.k_norm.weight\nmissing ownership: expert.expert.layers.25.mlp.gate_proj.weight\nmissing ownership: expert.expert.layers.25.mlp.up_proj.weight\nmissing ownership: expert.expert.layers.25.mlp.down_proj.weight\nmissing ownership: expert.expert.layers.25.input_layernorm.weight\nmissing ownership: expert.expert.layers.25.post_attention_layernorm.weight\nmissing ownership: expert.expert.layers.26.self_attn.q_proj.weight\nmissing ownership: expert.expert.layers.26.self_attn.k_proj.weight\nmissing ownership: expert.expert.layers.26.self_attn.v_proj.weight\nmissing ownership: expert.expert.layers.26.self_attn.o_proj.weight\nmissing ownership: expert.expert.layers.26.self_attn.q_norm.weight\nmissing ownership: expert.expert.layers.26.self_attn.k_norm.weight\nmissing ownership: expert.expert.layers.26.mlp.gate_proj.weight\nmissing ownership: expert.expert.layers.26.mlp.up_proj.weight\nmissing ownership: expert.expert.layers.26.mlp.down_proj.weight\nmissing ownership: expert.expert.layers.26.input_layernorm.weight\nmissing ownership: expert.expert.layers.26.post_attention_layernorm.weight\nmissing ownership: expert.expert.layers.27.self_attn.q_proj.weight\nmissing ownership: expert.expert.layers.27.self_attn.k_proj.weight\nmissing ownership: expert.expert.layers.27.self_attn.v_proj.weight\nmissing ownership: expert.expert.layers.27.self_attn.o_proj.weight\nmissing ownership: expert.expert.layers.27.self_attn.q_norm.weight\nmissing ownership: expert.expert.layers.27.self_attn.k_norm.weight\nmissing ownership: expert.expert.layers.27.mlp.gate_proj.weight\nmissing ownership: expert.expert.layers.27.mlp.up_proj.weight\nmissing ownership: expert.expert.layers.27.mlp.down_proj.weight\nmissing ownership: expert.expert.layers.27.input_layernorm.weight\nmissing ownership: expert.expert.layers.27.post_attention_layernorm.weight\nmissing ownership: expert.expert.layers.28.self_attn.q_proj.weight\nmissing ownership: expert.expert.layers.28.self_attn.k_proj.weight\nmissing ownership: expert.expert.layers.28.self_attn.v_proj.weight\nmissing ownership: expert.expert.layers.28.self_attn.o_proj.weight\nmissing ownership: expert.expert.layers.28.self_attn.q_norm.weight\nmissing ownership: expert.expert.layers.28.self_attn.k_norm.weight\nmissing ownership: expert.expert.layers.28.mlp.gate_proj.weight\nmissing ownership: expert.expert.layers.28.mlp.up_proj.weight\nmissing ownership: expert.expert.layers.28.mlp.down_proj.weight\nmissing ownership: expert.expert.layers.28.input_layernorm.weight\nmissing ownership: expert.expert.layers.28.post_attention_layernorm.weight\nmissing ownership: expert.expert.layers.29.self_attn.q_proj.weight\nmissing ownership: expert.expert.layers.29.self_attn.k_proj.weight\nmissing ownership: expert.expert.layers.29.self_attn.v_proj.weight\nmissing ownership: expert.expert.layers.29.self_attn.o_proj.weight\nmissing ownership: expert.expert.layers.29.self_attn.q_norm.weight\nmissing ownership: expert.expert.layers.29.self_attn.k_norm.weight\nmissing ownership: expert.expert.layers.29.mlp.gate_proj.weight\nmissing ownership: expert.expert.layers.29.mlp.up_proj.weight\nmissing ownership: expert.expert.layers.29.mlp.down_proj.weight\nmissing ownership: expert.expert.layers.29.input_layernorm.weight\nmissing ownership: expert.expert.layers.29.post_attention_layernorm.weight\nmissing ownership: expert.expert.layers.30.self_attn.q_proj.weight\nmissing ownership: expert.expert.layers.30.self_attn.k_proj.weight\nmissing ownership: expert.expert.layers.30.self_attn.v_proj.weight\nmissing ownership: expert.expert.layers.30.self_attn.o_proj.weight\nmissing ownership: expert.expert.layers.30.self_attn.q_norm.weight\nmissing ownership: expert.expert.layers.30.self_attn.k_norm.weight\nmissing ownership: expert.expert.layers.30.mlp.gate_proj.weight\nmissing ownership: expert.expert.layers.30.mlp.up_proj.weight\nmissing ownership: expert.expert.layers.30.mlp.down_proj.weight\nmissing ownership: expert.expert.layers.30.input_layernorm.weight\nmissing ownership: expert.expert.layers.30.post_attention_layernorm.weight\nmissing ownership: expert.expert.layers.31.self_attn.q_proj.weight\nmissing ownership: expert.expert.layers.31.self_attn.k_proj.weight\nmissing ownership: expert.expert.layers.31.self_attn.v_proj.weight\nmissing ownership: expert.expert.layers.31.self_attn.o_proj.weight\nmissing ownership: expert.expert.layers.31.self_attn.q_norm.weight\nmissing ownership: expert.expert.layers.31.self_attn.k_norm.weight\nmissing ownership: expert.expert.layers.31.mlp.gate_proj.weight\nmissing ownership: expert.expert.layers.31.mlp.up_proj.weight\nmissing ownership: expert.expert.layers.31.mlp.down_proj.weight\nmissing ownership: expert.expert.layers.31.input_layernorm.weight\nmissing ownership: expert.expert.layers.31.post_attention_layernorm.weight\nmissing ownership: expert.expert.layers.32.self_attn.q_proj.weight\nmissing ownership: expert.expert.layers.32.self_attn.k_proj.weight\nmissing ownership: expert.expert.layers.32.self_attn.v_proj.weight\nmissing ownership: expert.expert.layers.32.self_attn.o_proj.weight\nmissing ownership: expert.expert.layers.32.self_attn.q_norm.weight\nmissing ownership: expert.expert.layers.32.self_attn.k_norm.weight\nmissing ownership: expert.expert.layers.32.mlp.gate_proj.weight\nmissing ownership: expert.expert.layers.32.mlp.up_proj.weight\nmissing ownership: expert.expert.layers.32.mlp.down_proj.weight\nmissing ownership: expert.expert.layers.32.input_layernorm.weight\nmissing ownership: expert.expert.layers.32.post_attention_layernorm.weight\nmissing ownership: expert.expert.layers.33.self_attn.q_proj.weight\nmissing ownership: expert.expert.layers.33.self_attn.k_proj.weight\nmissing ownership: expert.expert.layers.33.self_attn.v_proj.weight\nmissing ownership: expert.expert.layers.33.self_attn.o_proj.weight\nmissing ownership: expert.expert.layers.33.self_attn.q_norm.weight\nmissing ownership: expert.expert.layers.33.self_attn.k_norm.weight\nmissing ownership: expert.expert.layers.33.mlp.gate_proj.weight\nmissing ownership: expert.expert.layers.33.mlp.up_proj.weight\nmissing ownership: expert.expert.layers.33.mlp.down_proj.weight\nmissing ownership: expert.expert.layers.33.input_layernorm.weight\nmissing ownership: expert.expert.layers.33.post_attention_layernorm.weight\nmissing ownership: expert.expert.layers.34.self_attn.q_proj.weight\nmissing ownership: expert.expert.layers.34.self_attn.k_proj.weight\nmissing ownership: expert.expert.layers.34.self_attn.v_proj.weight\nmissing ownership: expert.expert.layers.34.self_attn.o_proj.weight\nmissing ownership: expert.expert.layers.34.self_attn.q_norm.weight\nmissing ownership: expert.expert.layers.34.self_attn.k_norm.weight\nmissing ownership: expert.expert.layers.34.mlp.gate_proj.weight\nmissing ownership: expert.expert.layers.34.mlp.up_proj.weight\nmissing ownership: expert.expert.layers.34.mlp.down_proj.weight\nmissing ownership: expert.expert.layers.34.input_layernorm.weight\nmissing ownership: expert.expert.layers.34.post_attention_layernorm.weight\nmissing ownership: expert.expert.layers.35.self_attn.q_proj.weight\nmissing ownership: expert.expert.layers.35.self_attn.k_proj.weight\nmissing ownership: expert.expert.layers.35.self_attn.v_proj.weight\nmissing ownership: expert.expert.layers.35.self_attn.o_proj.weight\nmissing ownership: expert.expert.layers.35.self_attn.q_norm.weight\nmissing ownership: expert.expert.layers.35.self_attn.k_norm.weight\nmissing ownership: expert.expert.layers.35.mlp.gate_proj.weight\nmissing ownership: expert.expert.layers.35.mlp.up_proj.weight\nmissing ownership: expert.expert.layers.35.mlp.down_proj.weight\nmissing ownership: expert.expert.layers.35.input_layernorm.weight\nmissing ownership: expert.expert.layers.35.post_attention_layernorm.weight\nmissing ownership: expert.expert.layers.36.self_attn.q_proj.weight\nmissing ownership: expert.expert.layers.36.self_attn.k_proj.weight\nmissing ownership: expert.expert.layers.36.self_attn.v_proj.weight\nmissing ownership: expert.expert.layers.36.self_attn.o_proj.weight\nmissing ownership: expert.expert.layers.36.self_attn.q_norm.weight\nmissing ownership: expert.expert.layers.36.self_attn.k_norm.weight\nmissing ownership: expert.expert.layers.36.mlp.gate_proj.weight\nmissing ownership: expert.expert.layers.36.mlp.up_proj.weight\nmissing ownership: expert.expert.layers.36.mlp.down_proj.weight\nmissing ownership: expert.expert.layers.36.input_layernorm.weight\nmissing ownership: expert.expert.layers.36.post_attention_layernorm.weight\nmissing ownership: expert.expert.layers.37.self_attn.q_proj.weight\nmissing ownership: expert.expert.layers.37.self_attn.k_proj.weight\nmissing ownership: expert.expert.layers.37.self_attn.v_proj.weight\nmissing ownership: expert.expert.layers.37.self_attn.o_proj.weight\nmissing ownership: expert.expert.layers.37.self_attn.q_norm.weight\nmissing ownership: expert.expert.layers.37.self_attn.k_norm.weight\nmissing ownership: expert.expert.layers.37.mlp.gate_proj.weight\nmissing ownership: expert.expert.layers.37.mlp.up_proj.weight\nmissing ownership: expert.expert.layers.37.mlp.down_proj.weight\nmissing ownership: expert.expert.layers.37.input_layernorm.weight\nmissing ownership: expert.expert.layers.37.post_attention_layernorm.weight\nmissing ownership: expert.expert.layers.38.self_attn.q_proj.weight\nmissing ownership: expert.expert.layers.38.self_attn.k_proj.weight\nmissing ownership: expert.expert.layers.38.self_attn.v_proj.weight\nmissing ownership: expert.expert.layers.38.self_attn.o_proj.weight\nmissing ownership: expert.expert.layers.38.self_attn.q_norm.weight\nmissing ownership: expert.expert.layers.38.self_attn.k_norm.weight\nmissing ownership: expert.expert.layers.38.mlp.gate_proj.weight\nmissing ownership: expert.expert.layers.38.mlp.up_proj.weight\nmissing ownership: expert.expert.layers.38.mlp.down_proj.weight\nmissing ownership: expert.expert.layers.38.input_layernorm.weight\nmissing ownership: expert.expert.layers.38.post_attention_layernorm.weight\nmissing ownership: expert.expert.layers.39.self_attn.q_proj.weight\nmissing ownership: expert.expert.layers.39.self_attn.k_proj.weight\nmissing ownership: expert.expert.layers.39.self_attn.v_proj.weight\nmissing ownership: expert.expert.layers.39.self_attn.o_proj.weight\nmissing ownership: expert.expert.layers.39.self_attn.q_norm.weight\nmissing ownership: expert.expert.layers.39.self_attn.k_norm.weight\nmissing ownership: expert.expert.layers.39.mlp.gate_proj.weight\nmissing ownership: expert.expert.layers.39.mlp.up_proj.weight\nmissing ownership: expert.expert.layers.39.mlp.down_proj.weight\nmissing ownership: expert.expert.layers.39.input_layernorm.weight\nmissing ownership: expert.expert.layers.39.post_attention_layernorm.weight\nmissing ownership: expert.expert.layers.40.self_attn.q_proj.weight\nmissing ownership: expert.expert.layers.40.self_attn.k_proj.weight\nmissing ownership: expert.expert.layers.40.self_attn.v_proj.weight\nmissing ownership: expert.expert.layers.40.self_attn.o_proj.weight\nmissing ownership: expert.expert.layers.40.self_attn.q_norm.weight\nmissing ownership: expert.expert.layers.40.self_attn.k_norm.weight\nmissing ownership: expert.expert.layers.40.mlp.gate_proj.weight\nmissing ownership: expert.expert.layers.40.mlp.up_proj.weight\nmissing ownership: expert.expert.layers.40.mlp.down_proj.weight\nmissing ownership: expert.expert.layers.40.input_layernorm.weight\nmissing ownership: expert.expert.layers.40.post_attention_layernorm.weight\nmissing ownership: expert.expert.layers.41.self_attn.q_proj.weight\nmissing ownership: expert.expert.layers.41.self_attn.k_proj.weight\nmissing ownership: expert.expert.layers.41.self_attn.v_proj.weight\nmissing ownership: expert.expert.layers.41.self_attn.o_proj.weight\nmissing ownership: expert.expert.layers.41.self_attn.q_norm.weight\nmissing ownership: expert.expert.layers.41.self_attn.k_norm.weight\nmissing ownership: expert.expert.layers.41.mlp.gate_proj.weight\nmissing ownership: expert.expert.layers.41.mlp.up_proj.weight\nmissing ownership: expert.expert.layers.41.mlp.down_proj.weight\nmissing ownership: expert.expert.layers.41.input_layernorm.weight\nmissing ownership: expert.expert.layers.41.post_attention_layernorm.weight\nmissing ownership: expert.expert.layers.42.self_attn.q_proj.weight\nmissing ownership: expert.expert.layers.42.self_attn.k_proj.weight\nmissing ownership: expert.expert.layers.42.self_attn.v_proj.weight\nmissing ownership: expert.expert.layers.42.self_attn.o_proj.weight\nmissing ownership: expert.expert.layers.42.self_attn.q_norm.weight\nmissing ownership: expert.expert.layers.42.self_attn.k_norm.weight\nmissing ownership: expert.expert.layers.42.mlp.gate_proj.weight\nmissing ownership: expert.expert.layers.42.mlp.up_proj.weight\nmissing ownership: expert.expert.layers.42.mlp.down_proj.weight\nmissing ownership: expert.expert.layers.42.input_layernorm.weight\nmissing ownership: expert.expert.layers.42.post_attention_layernorm.weight\nmissing ownership: expert.expert.layers.43.self_attn.q_proj.weight\nmissing ownership: expert.expert.layers.43.self_attn.k_proj.weight\nmissing ownership: expert.expert.layers.43.self_attn.v_proj.weight\nmissing ownership: expert.expert.layers.43.self_attn.o_proj.weight\nmissing ownership: expert.expert.layers.43.self_attn.q_norm.weight\nmissing ownership: expert.expert.layers.43.self_attn.k_norm.weight\nmissing ownership: expert.expert.layers.43.mlp.gate_proj.weight\nmissing ownership: expert.expert.layers.43.mlp.up_proj.weight\nmissing ownership: expert.expert.layers.43.mlp.down_proj.weight\nmissing ownership: expert.expert.layers.43.input_layernorm.weight\nmissing ownership: expert.expert.layers.43.post_attention_layernorm.weight\nmissing ownership: expert.expert.layers.44.self_attn.q_proj.weight\nmissing ownership: expert.expert.layers.44.self_attn.k_proj.weight\nmissing ownership: expert.expert.layers.44.self_attn.v_proj.weight\nmissing ownership: expert.expert.layers.44.self_attn.o_proj.weight\nmissing ownership: expert.expert.layers.44.self_attn.q_norm.weight\nmissing ownership: expert.expert.layers.44.self_attn.k_norm.weight\nmissing ownership: expert.expert.layers.44.mlp.gate_proj.weight\nmissing ownership: expert.expert.layers.44.mlp.up_proj.weight\nmissing ownership: expert.expert.layers.44.mlp.down_proj.weight\nmissing ownership: expert.expert.layers.44.input_layernorm.weight\nmissing ownership: expert.expert.layers.44.post_attention_layernorm.weight\nmissing ownership: expert.expert.layers.45.self_attn.q_proj.weight\nmissing ownership: expert.expert.layers.45.self_attn.k_proj.weight\nmissing ownership: expert.expert.layers.45.self_attn.v_proj.weight\nmissing ownership: expert.expert.layers.45.self_attn.o_proj.weight\nmissing ownership: expert.expert.layers.45.self_attn.q_norm.weight\nmissing ownership: expert.expert.layers.45.self_attn.k_norm.weight\nmissing ownership: expert.expert.layers.45.mlp.gate_proj.weight\nmissing ownership: expert.expert.layers.45.mlp.up_proj.weight\nmissing ownership: expert.expert.layers.45.mlp.down_proj.weight\nmissing ownership: expert.expert.layers.45.input_layernorm.weight\nmissing ownership: expert.expert.layers.45.post_attention_layernorm.weight\nmissing ownership: expert.expert.layers.46.self_attn.q_proj.weight\nmissing ownership: expert.expert.layers.46.self_attn.k_proj.weight\nmissing ownership: expert.expert.layers.46.self_attn.v_proj.weight\nmissing ownership: expert.expert.layers.46.self_attn.o_proj.weight\nmissing ownership: expert.expert.layers.46.self_attn.q_norm.weight\nmissing ownership: expert.expert.layers.46.self_attn.k_norm.weight\nmissing ownership: expert.expert.layers.46.mlp.gate_proj.weight\nmissing ownership: expert.expert.layers.46.mlp.up_proj.weight\nmissing ownership: expert.expert.layers.46.mlp.down_proj.weight\nmissing ownership: expert.expert.layers.46.input_layernorm.weight\nmissing ownership: expert.expert.layers.46.post_attention_layernorm.weight\nmissing ownership: expert.expert.layers.47.self_attn.q_proj.weight\nmissing ownership: expert.expert.layers.47.self_attn.k_proj.weight\nmissing ownership: expert.expert.layers.47.self_attn.v_proj.weight\nmissing ownership: expert.expert.layers.47.self_attn.o_proj.weight\nmissing ownership: expert.expert.layers.47.self_attn.q_norm.weight\nmissing ownership: expert.expert.layers.47.self_attn.k_norm.weight\nmissing ownership: expert.expert.layers.47.mlp.gate_proj.weight\nmissing ownership: expert.expert.layers.47.mlp.up_proj.weight\nmissing ownership: expert.expert.layers.47.mlp.down_proj.weight\nmissing ownership: expert.expert.layers.47.input_layernorm.weight\nmissing ownership: expert.expert.layers.47.post_attention_layernorm.weight\nmissing ownership: expert.expert.layers.48.self_attn.q_proj.weight\nmissing ownership: expert.expert.layers.48.self_attn.k_proj.weight\nmissing ownership: expert.expert.layers.48.self_attn.v_proj.weight\nmissing ownership: expert.expert.layers.48.self_attn.o_proj.weight\nmissing ownership: expert.expert.layers.48.self_attn.q_norm.weight\nmissing ownership: expert.expert.layers.48.self_attn.k_norm.weight\nmissing ownership: expert.expert.layers.48.mlp.gate_proj.weight\nmissing ownership: expert.expert.layers.48.mlp.up_proj.weight\nmissing ownership: expert.expert.layers.48.mlp.down_proj.weight\nmissing ownership: expert.expert.layers.48.input_layernorm.weight\nmissing ownership: expert.expert.layers.48.post_attention_layernorm.weight\nmissing ownership: expert.expert.layers.49.self_attn.q_proj.weight\nmissing ownership: expert.expert.layers.49.self_attn.k_proj.weight\nmissing ownership: expert.expert.layers.49.self_attn.v_proj.weight\nmissing ownership: expert.expert.layers.49.self_attn.o_proj.weight\nmissing ownership: expert.expert.layers.49.self_attn.q_norm.weight\nmissing ownership: expert.expert.layers.49.self_attn.k_norm.weight\nmissing ownership: expert.expert.layers.49.mlp.gate_proj.weight\nmissing ownership: expert.expert.layers.49.mlp.up_proj.weight\nmissing ownership: expert.expert.layers.49.mlp.down_proj.weight\nmissing ownership: expert.expert.layers.49.input_layernorm.weight\nmissing ownership: expert.expert.layers.49.post_attention_layernorm.weight\nmissing ownership: expert.expert.layers.50.self_attn.q_proj.weight\nmissing ownership: expert.expert.layers.50.self_attn.k_proj.weight\nmissing ownership: expert.expert.layers.50.self_attn.v_proj.weight\nmissing ownership: expert.expert.layers.50.self_attn.o_proj.weight\nmissing ownership: expert.expert.layers.50.self_attn.q_norm.weight\nmissing ownership: expert.expert.layers.50.self_attn.k_norm.weight\nmissing ownership: expert.expert.layers.50.mlp.gate_proj.weight\nmissing ownership: expert.expert.layers.50.mlp.up_proj.weight\nmissing ownership: expert.expert.layers.50.mlp.down_proj.weight\nmissing ownership: expert.expert.layers.50.input_layernorm.weight\nmissing ownership: expert.expert.layers.50.post_attention_layernorm.weight\nmissing ownership: expert.expert.layers.51.self_attn.q_proj.weight\nmissing ownership: expert.expert.layers.51.self_attn.k_proj.weight\nmissing ownership: expert.expert.layers.51.self_attn.v_proj.weight\nmissing ownership: expert.expert.layers.51.self_attn.o_proj.weight\nmissing ownership: expert.expert.layers.51.self_attn.q_norm.weight\nmissing ownership: expert.expert.layers.51.self_attn.k_norm.weight\nmissing ownership: expert.expert.layers.51.mlp.gate_proj.weight\nmissing ownership: expert.expert.layers.51.mlp.up_proj.weight\nmissing ownership: expert.expert.layers.51.mlp.down_proj.weight\nmissing ownership: expert.expert.layers.51.input_layernorm.weight\nmissing ownership: expert.expert.layers.51.post_attention_layernorm.weight\nmissing ownership: expert.expert.layers.52.self_attn.q_proj.weight\nmissing ownership: expert.expert.layers.52.self_attn.k_proj.weight\nmissing ownership: expert.expert.layers.52.self_attn.v_proj.weight\nmissing ownership: expert.expert.layers.52.self_attn.o_proj.weight\nmissing ownership: expert.expert.layers.52.self_attn.q_norm.weight\nmissing ownership: expert.expert.layers.52.self_attn.k_norm.weight\nmissing ownership: expert.expert.layers.52.mlp.gate_proj.weight\nmissing ownership: expert.expert.layers.52.mlp.up_proj.weight\nmissing ownership: expert.expert.layers.52.mlp.down_proj.weight\nmissing ownership: expert.expert.layers.52.input_layernorm.weight\nmissing ownership: expert.expert.layers.52.post_attention_layernorm.weight\nmissing ownership: expert.expert.layers.53.self_attn.q_proj.weight\nmissing ownership: expert.expert.layers.53.self_attn.k_proj.weight\nmissing ownership: expert.expert.layers.53.self_attn.v_proj.weight\nmissing ownership: expert.expert.layers.53.self_attn.o_proj.weight\nmissing ownership: expert.expert.layers.53.self_attn.q_norm.weight\nmissing ownership: expert.expert.layers.53.self_attn.k_norm.weight\nmissing ownership: expert.expert.layers.53.mlp.gate_proj.weight\nmissing ownership: expert.expert.layers.53.mlp.up_proj.weight\nmissing ownership: expert.expert.layers.53.mlp.down_proj.weight\nmissing ownership: expert.expert.layers.53.input_layernorm.weight\nmissing ownership: expert.expert.layers.53.post_attention_layernorm.weight\nmissing ownership: expert.expert.layers.54.self_attn.q_proj.weight\nmissing ownership: expert.expert.layers.54.self_attn.k_proj.weight\nmissing ownership: expert.expert.layers.54.self_attn.v_proj.weight\nmissing ownership: expert.expert.layers.54.self_attn.o_proj.weight\nmissing ownership: expert.expert.layers.54.self_attn.q_norm.weight\nmissing ownership: expert.expert.layers.54.self_attn.k_norm.weight\nmissing ownership: expert.expert.layers.54.mlp.gate_proj.weight\nmissing ownership: expert.expert.layers.54.mlp.up_proj.weight\nmissing ownership: expert.expert.layers.54.mlp.down_proj.weight\nmissing ownership: expert.expert.layers.54.input_layernorm.weight\nmissing ownership: expert.expert.layers.54.post_attention_layernorm.weight\nmissing ownership: expert.expert.layers.55.self_attn.q_proj.weight\nmissing ownership: expert.expert.layers.55.self_attn.k_proj.weight\nmissing ownership: expert.expert.layers.55.self_attn.v_proj.weight\nmissing ownership: expert.expert.layers.55.self_attn.o_proj.weight\nmissing ownership: expert.expert.layers.55.self_attn.q_norm.weight\nmissing ownership: expert.expert.layers.55.self_attn.k_norm.weight\nmissing ownership: expert.expert.layers.55.mlp.gate_proj.weight\nmissing ownership: expert.expert.layers.55.mlp.up_proj.weight\nmissing ownership: expert.expert.layers.55.mlp.down_proj.weight\nmissing ownership: expert.expert.layers.55.input_layernorm.weight\nmissing ownership: expert.expert.layers.55.post_attention_layernorm.weight\nmissing ownership: expert.expert.layers.56.self_attn.q_proj.weight\nmissing ownership: expert.expert.layers.56.self_attn.k_proj.weight\nmissing ownership: expert.expert.layers.56.self_attn.v_proj.weight\nmissing ownership: expert.expert.layers.56.self_attn.o_proj.weight\nmissing ownership: expert.expert.layers.56.self_attn.q_norm.weight\nmissing ownership: expert.expert.layers.56.self_attn.k_norm.weight\nmissing ownership: expert.expert.layers.56.mlp.gate_proj.weight\nmissing ownership: expert.expert.layers.56.mlp.up_proj.weight\nmissing ownership: expert.expert.layers.56.mlp.down_proj.weight\nmissing ownership: expert.expert.layers.56.input_layernorm.weight\nmissing ownership: expert.expert.layers.56.post_attention_layernorm.weight\nmissing ownership: expert.expert.layers.57.self_attn.q_proj.weight\nmissing ownership: expert.expert.layers.57.self_attn.k_proj.weight\nmissing ownership: expert.expert.layers.57.self_attn.v_proj.weight\nmissing ownership: expert.expert.layers.57.self_attn.o_proj.weight\nmissing ownership: expert.expert.layers.57.self_attn.q_norm.weight\nmissing ownership: expert.expert.layers.57.self_attn.k_norm.weight\nmissing ownership: expert.expert.layers.57.mlp.gate_proj.weight\nmissing ownership: expert.expert.layers.57.mlp.up_proj.weight\nmissing ownership: expert.expert.layers.57.mlp.down_proj.weight\nmissing ownership: expert.expert.layers.57.input_layernorm.weight\nmissing ownership: expert.expert.layers.57.post_attention_layernorm.weight\nmissing ownership: expert.expert.layers.58.self_attn.q_proj.weight\nmissing ownership: expert.expert.layers.58.self_attn.k_proj.weight\nmissing ownership: expert.expert.layers.58.self_attn.v_proj.weight\nmissing ownership: expert.expert.layers.58.self_attn.o_proj.weight\nmissing ownership: expert.expert.layers.58.self_attn.q_norm.weight\nmissing ownership: expert.expert.layers.58.self_attn.k_norm.weight\nmissing ownership: expert.expert.layers.58.mlp.gate_proj.weight\nmissing ownership: expert.expert.layers.58.mlp.up_proj.weight\nmissing ownership: expert.expert.layers.58.mlp.down_proj.weight\nmissing ownership: expert.expert.layers.58.input_layernorm.weight\nmissing ownership: expert.expert.layers.58.post_attention_layernorm.weight\nmissing ownership: expert.expert.layers.59.self_attn.q_proj.weight\nmissing ownership: expert.expert.layers.59.self_attn.k_proj.weight\nmissing ownership: expert.expert.layers.59.self_attn.v_proj.weight\nmissing ownership: expert.expert.layers.59.self_attn.o_proj.weight\nmissing ownership: expert.expert.layers.59.self_attn.q_norm.weight\nmissing ownership: expert.expert.layers.59.self_attn.k_norm.weight\nmissing ownership: expert.expert.layers.59.mlp.gate_proj.weight\nmissing ownership: expert.expert.layers.59.mlp.up_proj.weight\nmissing ownership: expert.expert.layers.59.mlp.down_proj.weight\nmissing ownership: expert.expert.layers.59.input_layernorm.weight\nmissing ownership: expert.expert.layers.59.post_attention_layernorm.weight\nmissing ownership: expert.expert.layers.60.self_attn.q_proj.weight\nmissing ownership: expert.expert.layers.60.self_attn.k_proj.weight\nmissing ownership: expert.expert.layers.60.self_attn.v_proj.weight\nmissing ownership: expert.expert.layers.60.self_attn.o_proj.weight\nmissing ownership: expert.expert.layers.60.self_attn.q_norm.weight\nmissing ownership: expert.expert.layers.60.self_attn.k_norm.weight\nmissing ownership: expert.expert.layers.60.mlp.gate_proj.weight\nmissing ownership: expert.expert.layers.60.mlp.up_proj.weight\nmissing ownership: expert.expert.layers.60.mlp.down_proj.weight\nmissing ownership: expert.expert.layers.60.input_layernorm.weight\nmissing ownership: expert.expert.layers.60.post_attention_layernorm.weight\nmissing ownership: expert.expert.layers.61.self_attn.q_proj.weight\nmissing ownership: expert.expert.layers.61.self_attn.k_proj.weight\nmissing ownership: expert.expert.layers.61.self_attn.v_proj.weight\nmissing ownership: expert.expert.layers.61.self_attn.o_proj.weight\nmissing ownership: expert.expert.layers.61.self_attn.q_norm.weight\nmissing ownership: expert.expert.layers.61.self_attn.k_norm.weight\nmissing ownership: expert.expert.layers.61.mlp.gate_proj.weight\nmissing ownership: expert.expert.layers.61.mlp.up_proj.weight\nmissing ownership: expert.expert.layers.61.mlp.down_proj.weight\nmissing ownership: expert.expert.layers.61.input_layernorm.weight\nmissing ownership: expert.expert.layers.61.post_attention_layernorm.weight\nmissing ownership: expert.expert.layers.62.self_attn.q_proj.weight\nmissing ownership: expert.expert.layers.62.self_attn.k_proj.weight\nmissing ownership: expert.expert.layers.62.self_attn.v_proj.weight\nmissing ownership: expert.expert.layers.62.self_attn.o_proj.weight\nmissing ownership: expert.expert.layers.62.self_attn.q_norm.weight\nmissing ownership: expert.expert.layers.62.self_attn.k_norm.weight\nmissing ownership: expert.expert.layers.62.mlp.gate_proj.weight\nmissing ownership: expert.expert.layers.62.mlp.up_proj.weight\nmissing ownership: expert.expert.layers.62.mlp.down_proj.weight\nmissing ownership: expert.expert.layers.62.input_layernorm.weight\nmissing ownership: expert.expert.layers.62.post_attention_layernorm.weight\nmissing ownership: expert.expert.layers.63.self_attn.q_proj.weight\nmissing ownership: expert.expert.layers.63.self_attn.k_proj.weight\nmissing ownership: expert.expert.layers.63.self_attn.v_proj.weight\nmissing ownership: expert.expert.layers.63.self_attn.o_proj.weight\nmissing ownership: expert.expert.layers.63.self_attn.q_norm.weight\nmissing ownership: expert.expert.layers.63.self_attn.k_norm.weight\nmissing ownership: expert.expert.layers.63.mlp.gate_proj.weight\nmissing ownership: expert.expert.layers.63.mlp.up_proj.weight\nmissing ownership: expert.expert.layers.63.mlp.down_proj.weight\nmissing ownership: expert.expert.layers.63.input_layernorm.weight\nmissing ownership: expert.expert.layers.63.post_attention_layernorm.weight\nmissing ownership: expert.expert.norm.weight\nmissing ownership: expert.action_space.accel_mean\nmissing ownership: expert.action_space.accel_std\nmissing ownership: expert.action_space.curvature_mean\nmissing ownership: expert.action_space.curvature_std\nmissing ownership: expert.action_in_proj.sinus.0.freqs\nmissing ownership: expert.action_in_proj.sinus.1.freqs\nmissing ownership: expert.action_in_proj.timestep_fourier_encoder.freqs\nmissing ownership: expert.action_in_proj.encoder.trunk.0.weight\nmissing ownership: expert.action_in_proj.encoder.trunk.0.bias\nmissing ownership: expert.action_in_proj.encoder.trunk.2.weight\nmissing ownership: expert.action_in_proj.encoder.trunk.3.weight\nmissing ownership: expert.action_in_proj.encoder.trunk.3.bias\nmissing ownership: expert.action_in_proj.encoder.trunk.5.weight\nmissing ownership: expert.action_in_proj.encoder.trunk.6.weight\nmissing ownership: expert.action_in_proj.encoder.trunk.6.bias\nmissing ownership: expert.action_in_proj.norm.weight\nmissing ownership: expert.action_in_proj.norm.bias\nmissing ownership: expert.action_out_proj.weight\nmissing ownership: expert.action_out_proj.bias",
+    "missing_rules": [],
+    "ownership_violations": [
+      "missing ownership: expert.expert.layers.0.self_attn.q_proj.weight",
+      "missing ownership: expert.expert.layers.0.self_attn.k_proj.weight",
+      "missing ownership: expert.expert.layers.0.self_attn.v_proj.weight",
+      "missing ownership: expert.expert.layers.0.self_attn.o_proj.weight",
+      "missing ownership: expert.expert.layers.0.self_attn.q_norm.weight",
+      "missing ownership: expert.expert.layers.0.self_attn.k_norm.weight",
+      "missing ownership: expert.expert.layers.0.mlp.gate_proj.weight",
+      "missing ownership: expert.expert.layers.0.mlp.up_proj.weight",
+      "missing ownership: expert.expert.layers.0.mlp.down_proj.weight",
+      "missing ownership: expert.expert.layers.0.input_layernorm.weight",
+      "missing ownership: expert.expert.layers.0.post_attention_layernorm.weight",
+      "missing ownership: expert.expert.layers.1.self_attn.q_proj.weight",
+      "missing ownership: expert.expert.layers.1.self_attn.k_proj.weight",
+      "missing ownership: expert.expert.layers.1.self_attn.v_proj.weight",
+      "missing ownership: expert.expert.layers.1.self_attn.o_proj.weight",
+      "missing ownership: expert.expert.layers.1.self_attn.q_norm.weight",
+      "missing ownership: expert.expert.layers.1.self_attn.k_norm.weight",
+      "missing ownership: expert.expert.layers.1.mlp.gate_proj.weight",
+      "missing ownership: expert.expert.layers.1.mlp.up_proj.weight",
+      "missing ownership: expert.expert.layers.1.mlp.down_proj.weight",
+      "missing ownership: expert.expert.layers.1.input_layernorm.weight",
+      "missing ownership: expert.expert.layers.1.post_attention_layernorm.weight",
+      "missing ownership: expert.expert.layers.2.self_attn.q_proj.weight",
+      "missing ownership: expert.expert.layers.2.self_attn.k_proj.weight",
+      "missing ownership: expert.expert.layers.2.self_attn.v_proj.weight",
+      "missing ownership: expert.expert.layers.2.self_attn.o_proj.weight",
+      "missing ownership: expert.expert.layers.2.self_attn.q_norm.weight",
+      "missing ownership: expert.expert.layers.2.self_attn.k_norm.weight",
+      "missing ownership: expert.expert.layers.2.mlp.gate_proj.weight",
+      "missing ownership: expert.expert.layers.2.mlp.up_proj.weight",
+      "missing ownership: expert.expert.layers.2.mlp.down_proj.weight",
+      "missing ownership: expert.expert.layers.2.input_layernorm.weight",
+      "missing ownership: expert.expert.layers.2.post_attention_layernorm.weight",
+      "missing ownership: expert.expert.layers.3.self_attn.q_proj.weight",
+      "missing ownership: expert.expert.layers.3.self_attn.k_proj.weight",
+      "missing ownership: expert.expert.layers.3.self_attn.v_proj.weight",
+      "missing ownership: expert.expert.layers.3.self_attn.o_proj.weight",
+      "missing ownership: expert.expert.layers.3.self_attn.q_norm.weight",
+      "missing ownership: expert.expert.layers.3.self_attn.k_norm.weight",
+      "missing ownership: expert.expert.layers.3.mlp.gate_proj.weight",
+      "missing ownership: expert.expert.layers.3.mlp.up_proj.weight",
+      "missing ownership: expert.expert.layers.3.mlp.down_proj.weight",
+      "missing ownership: expert.expert.layers.3.input_layernorm.weight",
+      "missing ownership: expert.expert.layers.3.post_attention_layernorm.weight",
+      "missing ownership: expert.expert.layers.4.self_attn.q_proj.weight",
+      "missing ownership: expert.expert.layers.4.self_attn.k_proj.weight",
+      "missing ownership: expert.expert.layers.4.self_attn.v_proj.weight",
+      "missing ownership: expert.expert.layers.4.self_attn.o_proj.weight",
+      "missing ownership: expert.expert.layers.4.self_attn.q_norm.weight",
+      "missing ownership: expert.expert.layers.4.self_attn.k_norm.weight",
+      "missing ownership: expert.expert.layers.4.mlp.gate_proj.weight",
+      "missing ownership: expert.expert.layers.4.mlp.up_proj.weight",
+      "missing ownership: expert.expert.layers.4.mlp.down_proj.weight",
+      "missing ownership: expert.expert.layers.4.input_layernorm.weight",
+      "missing ownership: expert.expert.layers.4.post_attention_layernorm.weight",
+      "missing ownership: expert.expert.layers.5.self_attn.q_proj.weight",
+      "missing ownership: expert.expert.layers.5.self_attn.k_proj.weight",
+      "missing ownership: expert.expert.layers.5.self_attn.v_proj.weight",
+      "missing ownership: expert.expert.layers.5.self_attn.o_proj.weight",
+      "missing ownership: expert.expert.layers.5.self_attn.q_norm.weight",
+      "missing ownership: expert.expert.layers.5.self_attn.k_norm.weight",
+      "missing ownership: expert.expert.layers.5.mlp.gate_proj.weight",
+      "missing ownership: expert.expert.layers.5.mlp.up_proj.weight",
+      "missing ownership: expert.expert.layers.5.mlp.down_proj.weight",
+      "missing ownership: expert.expert.layers.5.input_layernorm.weight",
+      "missing ownership: expert.expert.layers.5.post_attention_layernorm.weight",
+      "missing ownership: expert.expert.layers.6.self_attn.q_proj.weight",
+      "missing ownership: expert.expert.layers.6.self_attn.k_proj.weight",
+      "missing ownership: expert.expert.layers.6.self_attn.v_proj.weight",
+      "missing ownership: expert.expert.layers.6.self_attn.o_proj.weight",
+      "missing ownership: expert.expert.layers.6.self_attn.q_norm.weight",
+      "missing ownership: expert.expert.layers.6.self_attn.k_norm.weight",
+      "missing ownership: expert.expert.layers.6.mlp.gate_proj.weight",
+      "missing ownership: expert.expert.layers.6.mlp.up_proj.weight",
+      "missing ownership: expert.expert.layers.6.mlp.down_proj.weight",
+      "missing ownership: expert.expert.layers.6.input_layernorm.weight",
+      "missing ownership: expert.expert.layers.6.post_attention_layernorm.weight",
+      "missing ownership: expert.expert.layers.7.self_attn.q_proj.weight",
+      "missing ownership: expert.expert.layers.7.self_attn.k_proj.weight",
+      "missing ownership: expert.expert.layers.7.self_attn.v_proj.weight",
+      "missing ownership: expert.expert.layers.7.self_attn.o_proj.weight",
+      "missing ownership: expert.expert.layers.7.self_attn.q_norm.weight",
+      "missing ownership: expert.expert.layers.7.self_attn.k_norm.weight",
+      "missing ownership: expert.expert.layers.7.mlp.gate_proj.weight",
+      "missing ownership: expert.expert.layers.7.mlp.up_proj.weight",
+      "missing ownership: expert.expert.layers.7.mlp.down_proj.weight",
+      "missing ownership: expert.expert.layers.7.input_layernorm.weight",
+      "missing ownership: expert.expert.layers.7.post_attention_layernorm.weight",
+      "missing ownership: expert.expert.layers.8.self_attn.q_proj.weight",
+      "missing ownership: expert.expert.layers.8.self_attn.k_proj.weight",
+      "missing ownership: expert.expert.layers.8.self_attn.v_proj.weight",
+      "missing ownership: expert.expert.layers.8.self_attn.o_proj.weight",
+      "missing ownership: expert.expert.layers.8.self_attn.q_norm.weight",
+      "missing ownership: expert.expert.layers.8.self_attn.k_norm.weight",
+      "missing ownership: expert.expert.layers.8.mlp.gate_proj.weight",
+      "missing ownership: expert.expert.layers.8.mlp.up_proj.weight",
+      "missing ownership: expert.expert.layers.8.mlp.down_proj.weight",
+      "missing ownership: expert.expert.layers.8.input_layernorm.weight",
+      "missing ownership: expert.expert.layers.8.post_attention_layernorm.weight",
+      "missing ownership: expert.expert.layers.9.self_attn.q_proj.weight",
+      "missing ownership: expert.expert.layers.9.self_attn.k_proj.weight",
+      "missing ownership: expert.expert.layers.9.self_attn.v_proj.weight",
+      "missing ownership: expert.expert.layers.9.self_attn.o_proj.weight",
+      "missing ownership: expert.expert.layers.9.self_attn.q_norm.weight",
+      "missing ownership: expert.expert.layers.9.self_attn.k_norm.weight",
+      "missing ownership: expert.expert.layers.9.mlp.gate_proj.weight",
+      "missing ownership: expert.expert.layers.9.mlp.up_proj.weight",
+      "missing ownership: expert.expert.layers.9.mlp.down_proj.weight",
+      "missing ownership: expert.expert.layers.9.input_layernorm.weight",
+      "missing ownership: expert.expert.layers.9.post_attention_layernorm.weight",
+      "missing ownership: expert.expert.layers.10.self_attn.q_proj.weight",
+      "missing ownership: expert.expert.layers.10.self_attn.k_proj.weight",
+      "missing ownership: expert.expert.layers.10.self_attn.v_proj.weight",
+      "missing ownership: expert.expert.layers.10.self_attn.o_proj.weight",
+      "missing ownership: expert.expert.layers.10.self_attn.q_norm.weight",
+      "missing ownership: expert.expert.layers.10.self_attn.k_norm.weight",
+      "missing ownership: expert.expert.layers.10.mlp.gate_proj.weight",
+      "missing ownership: expert.expert.layers.10.mlp.up_proj.weight",
+      "missing ownership: expert.expert.layers.10.mlp.down_proj.weight",
+      "missing ownership: expert.expert.layers.10.input_layernorm.weight",
+      "missing ownership: expert.expert.layers.10.post_attention_layernorm.weight",
+      "missing ownership: expert.expert.layers.11.self_attn.q_proj.weight",
+      "missing ownership: expert.expert.layers.11.self_attn.k_proj.weight",
+      "missing ownership: expert.expert.layers.11.self_attn.v_proj.weight",
+      "missing ownership: expert.expert.layers.11.self_attn.o_proj.weight",
+      "missing ownership: expert.expert.layers.11.self_attn.q_norm.weight",
+      "missing ownership: expert.expert.layers.11.self_attn.k_norm.weight",
+      "missing ownership: expert.expert.layers.11.mlp.gate_proj.weight",
+      "missing ownership: expert.expert.layers.11.mlp.up_proj.weight",
+      "missing ownership: expert.expert.layers.11.mlp.down_proj.weight",
+      "missing ownership: expert.expert.layers.11.input_layernorm.weight",
+      "missing ownership: expert.expert.layers.11.post_attention_layernorm.weight",
+      "missing ownership: expert.expert.layers.12.self_attn.q_proj.weight",
+      "missing ownership: expert.expert.layers.12.self_attn.k_proj.weight",
+      "missing ownership: expert.expert.layers.12.self_attn.v_proj.weight",
+      "missing ownership: expert.expert.layers.12.self_attn.o_proj.weight",
+      "missing ownership: expert.expert.layers.12.self_attn.q_norm.weight",
+      "missing ownership: expert.expert.layers.12.self_attn.k_norm.weight",
+      "missing ownership: expert.expert.layers.12.mlp.gate_proj.weight",
+      "missing ownership: expert.expert.layers.12.mlp.up_proj.weight",
+      "missing ownership: expert.expert.layers.12.mlp.down_proj.weight",
+      "missing ownership: expert.expert.layers.12.input_layernorm.weight",
+      "missing ownership: expert.expert.layers.12.post_attention_layernorm.weight",
+      "missing ownership: expert.expert.layers.13.self_attn.q_proj.weight",
+      "missing ownership: expert.expert.layers.13.self_attn.k_proj.weight",
+      "missing ownership: expert.expert.layers.13.self_attn.v_proj.weight",
+      "missing ownership: expert.expert.layers.13.self_attn.o_proj.weight",
+      "missing ownership: expert.expert.layers.13.self_attn.q_norm.weight",
+      "missing ownership: expert.expert.layers.13.self_attn.k_norm.weight",
+      "missing ownership: expert.expert.layers.13.mlp.gate_proj.weight",
+      "missing ownership: expert.expert.layers.13.mlp.up_proj.weight",
+      "missing ownership: expert.expert.layers.13.mlp.down_proj.weight",
+      "missing ownership: expert.expert.layers.13.input_layernorm.weight",
+      "missing ownership: expert.expert.layers.13.post_attention_layernorm.weight",
+      "missing ownership: expert.expert.layers.14.self_attn.q_proj.weight",
+      "missing ownership: expert.expert.layers.14.self_attn.k_proj.weight",
+      "missing ownership: expert.expert.layers.14.self_attn.v_proj.weight",
+      "missing ownership: expert.expert.layers.14.self_attn.o_proj.weight",
+      "missing ownership: expert.expert.layers.14.self_attn.q_norm.weight",
+      "missing ownership: expert.expert.layers.14.self_attn.k_norm.weight",
+      "missing ownership: expert.expert.layers.14.mlp.gate_proj.weight",
+      "missing ownership: expert.expert.layers.14.mlp.up_proj.weight",
+      "missing ownership: expert.expert.layers.14.mlp.down_proj.weight",
+      "missing ownership: expert.expert.layers.14.input_layernorm.weight",
+      "missing ownership: expert.expert.layers.14.post_attention_layernorm.weight",
+      "missing ownership: expert.expert.layers.15.self_attn.q_proj.weight",
+      "missing ownership: expert.expert.layers.15.self_attn.k_proj.weight",
+      "missing ownership: expert.expert.layers.15.self_attn.v_proj.weight",
+      "missing ownership: expert.expert.layers.15.self_attn.o_proj.weight",
+      "missing ownership: expert.expert.layers.15.self_attn.q_norm.weight",
+      "missing ownership: expert.expert.layers.15.self_attn.k_norm.weight",
+      "missing ownership: expert.expert.layers.15.mlp.gate_proj.weight",
+      "missing ownership: expert.expert.layers.15.mlp.up_proj.weight",
+      "missing ownership: expert.expert.layers.15.mlp.down_proj.weight",
+      "missing ownership: expert.expert.layers.15.input_layernorm.weight",
+      "missing ownership: expert.expert.layers.15.post_attention_layernorm.weight",
+      "missing ownership: expert.expert.layers.16.self_attn.q_proj.weight",
+      "missing ownership: expert.expert.layers.16.self_attn.k_proj.weight",
+      "missing ownership: expert.expert.layers.16.self_attn.v_proj.weight",
+      "missing ownership: expert.expert.layers.16.self_attn.o_proj.weight",
+      "missing ownership: expert.expert.layers.16.self_attn.q_norm.weight",
+      "missing ownership: expert.expert.layers.16.self_attn.k_norm.weight",
+      "missing ownership: expert.expert.layers.16.mlp.gate_proj.weight",
+      "missing ownership: expert.expert.layers.16.mlp.up_proj.weight",
+      "missing ownership: expert.expert.layers.16.mlp.down_proj.weight",
+      "missing ownership: expert.expert.layers.16.input_layernorm.weight",
+      "missing ownership: expert.expert.layers.16.post_attention_layernorm.weight",
+      "missing ownership: expert.expert.layers.17.self_attn.q_proj.weight",
+      "missing ownership: expert.expert.layers.17.self_attn.k_proj.weight",
+      "missing ownership: expert.expert.layers.17.self_attn.v_proj.weight",
+      "missing ownership: expert.expert.layers.17.self_attn.o_proj.weight",
+      "missing ownership: expert.expert.layers.17.self_attn.q_norm.weight",
+      "missing ownership: expert.expert.layers.17.self_attn.k_norm.weight",
+      "missing ownership: expert.expert.layers.17.mlp.gate_proj.weight",
+      "missing ownership: expert.expert.layers.17.mlp.up_proj.weight",
+      "missing ownership: expert.expert.layers.17.mlp.down_proj.weight",
+      "missing ownership: expert.expert.layers.17.input_layernorm.weight",
+      "missing ownership: expert.expert.layers.17.post_attention_layernorm.weight",
+      "missing ownership: expert.expert.layers.18.self_attn.q_proj.weight",
+      "missing ownership: expert.expert.layers.18.self_attn.k_proj.weight",
+      "missing ownership: expert.expert.layers.18.self_attn.v_proj.weight",
+      "missing ownership: expert.expert.layers.18.self_attn.o_proj.weight",
+      "missing ownership: expert.expert.layers.18.self_attn.q_norm.weight",
+      "missing ownership: expert.expert.layers.18.self_attn.k_norm.weight",
+      "missing ownership: expert.expert.layers.18.mlp.gate_proj.weight",
+      "missing ownership: expert.expert.layers.18.mlp.up_proj.weight",
+      "missing ownership: expert.expert.layers.18.mlp.down_proj.weight",
+      "missing ownership: expert.expert.layers.18.input_layernorm.weight",
+      "missing ownership: expert.expert.layers.18.post_attention_layernorm.weight",
+      "missing ownership: expert.expert.layers.19.self_attn.q_proj.weight",
+      "missing ownership: expert.expert.layers.19.self_attn.k_proj.weight",
+      "missing ownership: expert.expert.layers.19.self_attn.v_proj.weight",
+      "missing ownership: expert.expert.layers.19.self_attn.o_proj.weight",
+      "missing ownership: expert.expert.layers.19.self_attn.q_norm.weight",
+      "missing ownership: expert.expert.layers.19.self_attn.k_norm.weight",
+      "missing ownership: expert.expert.layers.19.mlp.gate_proj.weight",
+      "missing ownership: expert.expert.layers.19.mlp.up_proj.weight",
+      "missing ownership: expert.expert.layers.19.mlp.down_proj.weight",
+      "missing ownership: expert.expert.layers.19.input_layernorm.weight",
+      "missing ownership: expert.expert.layers.19.post_attention_layernorm.weight",
+      "missing ownership: expert.expert.layers.20.self_attn.q_proj.weight",
+      "missing ownership: expert.expert.layers.20.self_attn.k_proj.weight",
+      "missing ownership: expert.expert.layers.20.self_attn.v_proj.weight",
+      "missing ownership: expert.expert.layers.20.self_attn.o_proj.weight",
+      "missing ownership: expert.expert.layers.20.self_attn.q_norm.weight",
+      "missing ownership: expert.expert.layers.20.self_attn.k_norm.weight",
+      "missing ownership: expert.expert.layers.20.mlp.gate_proj.weight",
+      "missing ownership: expert.expert.layers.20.mlp.up_proj.weight",
+      "missing ownership: expert.expert.layers.20.mlp.down_proj.weight",
+      "missing ownership: expert.expert.layers.20.input_layernorm.weight",
+      "missing ownership: expert.expert.layers.20.post_attention_layernorm.weight",
+      "missing ownership: expert.expert.layers.21.self_attn.q_proj.weight",
+      "missing ownership: expert.expert.layers.21.self_attn.k_proj.weight",
+      "missing ownership: expert.expert.layers.21.self_attn.v_proj.weight",
+      "missing ownership: expert.expert.layers.21.self_attn.o_proj.weight",
+      "missing ownership: expert.expert.layers.21.self_attn.q_norm.weight",
+      "missing ownership: expert.expert.layers.21.self_attn.k_norm.weight",
+      "missing ownership: expert.expert.layers.21.mlp.gate_proj.weight",
+      "missing ownership: expert.expert.layers.21.mlp.up_proj.weight",
+      "missing ownership: expert.expert.layers.21.mlp.down_proj.weight",
+      "missing ownership: expert.expert.layers.21.input_layernorm.weight",
+      "missing ownership: expert.expert.layers.21.post_attention_layernorm.weight",
+      "missing ownership: expert.expert.layers.22.self_attn.q_proj.weight",
+      "missing ownership: expert.expert.layers.22.self_attn.k_proj.weight",
+      "missing ownership: expert.expert.layers.22.self_attn.v_proj.weight",
+      "missing ownership: expert.expert.layers.22.self_attn.o_proj.weight",
+      "missing ownership: expert.expert.layers.22.self_attn.q_norm.weight",
+      "missing ownership: expert.expert.layers.22.self_attn.k_norm.weight",
+      "missing ownership: expert.expert.layers.22.mlp.gate_proj.weight",
+      "missing ownership: expert.expert.layers.22.mlp.up_proj.weight",
+      "missing ownership: expert.expert.layers.22.mlp.down_proj.weight",
+      "missing ownership: expert.expert.layers.22.input_layernorm.weight",
+      "missing ownership: expert.expert.layers.22.post_attention_layernorm.weight",
+      "missing ownership: expert.expert.layers.23.self_attn.q_proj.weight",
+      "missing ownership: expert.expert.layers.23.self_attn.k_proj.weight",
+      "missing ownership: expert.expert.layers.23.self_attn.v_proj.weight",
+      "missing ownership: expert.expert.layers.23.self_attn.o_proj.weight",
+      "missing ownership: expert.expert.layers.23.self_attn.q_norm.weight",
+      "missing ownership: expert.expert.layers.23.self_attn.k_norm.weight",
+      "missing ownership: expert.expert.layers.23.mlp.gate_proj.weight",
+      "missing ownership: expert.expert.layers.23.mlp.up_proj.weight",
+      "missing ownership: expert.expert.layers.23.mlp.down_proj.weight",
+      "missing ownership: expert.expert.layers.23.input_layernorm.weight",
+      "missing ownership: expert.expert.layers.23.post_attention_layernorm.weight",
+      "missing ownership: expert.expert.layers.24.self_attn.q_proj.weight",
+      "missing ownership: expert.expert.layers.24.self_attn.k_proj.weight",
+      "missing ownership: expert.expert.layers.24.self_attn.v_proj.weight",
+      "missing ownership: expert.expert.layers.24.self_attn.o_proj.weight",
+      "missing ownership: expert.expert.layers.24.self_attn.q_norm.weight",
+      "missing ownership: expert.expert.layers.24.self_attn.k_norm.weight",
+      "missing ownership: expert.expert.layers.24.mlp.gate_proj.weight",
+      "missing ownership: expert.expert.layers.24.mlp.up_proj.weight",
+      "missing ownership: expert.expert.layers.24.mlp.down_proj.weight",
+      "missing ownership: expert.expert.layers.24.input_layernorm.weight",
+      "missing ownership: expert.expert.layers.24.post_attention_layernorm.weight",
+      "missing ownership: expert.expert.layers.25.self_attn.q_proj.weight",
+      "missing ownership: expert.expert.layers.25.self_attn.k_proj.weight",
+      "missing ownership: expert.expert.layers.25.self_attn.v_proj.weight",
+      "missing ownership: expert.expert.layers.25.self_attn.o_proj.weight",
+      "missing ownership: expert.expert.layers.25.self_attn.q_norm.weight",
+      "missing ownership: expert.expert.layers.25.self_attn.k_norm.weight",
+      "missing ownership: expert.expert.layers.25.mlp.gate_proj.weight",
+      "missing ownership: expert.expert.layers.25.mlp.up_proj.weight",
+      "missing ownership: expert.expert.layers.25.mlp.down_proj.weight",
+      "missing ownership: expert.expert.layers.25.input_layernorm.weight",
+      "missing ownership: expert.expert.layers.25.post_attention_layernorm.weight",
+      "missing ownership: expert.expert.layers.26.self_attn.q_proj.weight",
+      "missing ownership: expert.expert.layers.26.self_attn.k_proj.weight",
+      "missing ownership: expert.expert.layers.26.self_attn.v_proj.weight",
+      "missing ownership: expert.expert.layers.26.self_attn.o_proj.weight",
+      "missing ownership: expert.expert.layers.26.self_attn.q_norm.weight",
+      "missing ownership: expert.expert.layers.26.self_attn.k_norm.weight",
+      "missing ownership: expert.expert.layers.26.mlp.gate_proj.weight",
+      "missing ownership: expert.expert.layers.26.mlp.up_proj.weight",
+      "missing ownership: expert.expert.layers.26.mlp.down_proj.weight",
+      "missing ownership: expert.expert.layers.26.input_layernorm.weight",
+      "missing ownership: expert.expert.layers.26.post_attention_layernorm.weight",
+      "missing ownership: expert.expert.layers.27.self_attn.q_proj.weight",
+      "missing ownership: expert.expert.layers.27.self_attn.k_proj.weight",
+      "missing ownership: expert.expert.layers.27.self_attn.v_proj.weight",
+      "missing ownership: expert.expert.layers.27.self_attn.o_proj.weight",
+      "missing ownership: expert.expert.layers.27.self_attn.q_norm.weight",
+      "missing ownership: expert.expert.layers.27.self_attn.k_norm.weight",
+      "missing ownership: expert.expert.layers.27.mlp.gate_proj.weight",
+      "missing ownership: expert.expert.layers.27.mlp.up_proj.weight",
+      "missing ownership: expert.expert.layers.27.mlp.down_proj.weight",
+      "missing ownership: expert.expert.layers.27.input_layernorm.weight",
+      "missing ownership: expert.expert.layers.27.post_attention_layernorm.weight",
+      "missing ownership: expert.expert.layers.28.self_attn.q_proj.weight",
+      "missing ownership: expert.expert.layers.28.self_attn.k_proj.weight",
+      "missing ownership: expert.expert.layers.28.self_attn.v_proj.weight",
+      "missing ownership: expert.expert.layers.28.self_attn.o_proj.weight",
+      "missing ownership: expert.expert.layers.28.self_attn.q_norm.weight",
+      "missing ownership: expert.expert.layers.28.self_attn.k_norm.weight",
+      "missing ownership: expert.expert.layers.28.mlp.gate_proj.weight",
+      "missing ownership: expert.expert.layers.28.mlp.up_proj.weight",
+      "missing ownership: expert.expert.layers.28.mlp.down_proj.weight",
+      "missing ownership: expert.expert.layers.28.input_layernorm.weight",
+      "missing ownership: expert.expert.layers.28.post_attention_layernorm.weight",
+      "missing ownership: expert.expert.layers.29.self_attn.q_proj.weight",
+      "missing ownership: expert.expert.layers.29.self_attn.k_proj.weight",
+      "missing ownership: expert.expert.layers.29.self_attn.v_proj.weight",
+      "missing ownership: expert.expert.layers.29.self_attn.o_proj.weight",
+      "missing ownership: expert.expert.layers.29.self_attn.q_norm.weight",
+      "missing ownership: expert.expert.layers.29.self_attn.k_norm.weight",
+      "missing ownership: expert.expert.layers.29.mlp.gate_proj.weight",
+      "missing ownership: expert.expert.layers.29.mlp.up_proj.weight",
+      "missing ownership: expert.expert.layers.29.mlp.down_proj.weight",
+      "missing ownership: expert.expert.layers.29.input_layernorm.weight",
+      "missing ownership: expert.expert.layers.29.post_attention_layernorm.weight",
+      "missing ownership: expert.expert.layers.30.self_attn.q_proj.weight",
+      "missing ownership: expert.expert.layers.30.self_attn.k_proj.weight",
+      "missing ownership: expert.expert.layers.30.self_attn.v_proj.weight",
+      "missing ownership: expert.expert.layers.30.self_attn.o_proj.weight",
+      "missing ownership: expert.expert.layers.30.self_attn.q_norm.weight",
+      "missing ownership: expert.expert.layers.30.self_attn.k_norm.weight",
+      "missing ownership: expert.expert.layers.30.mlp.gate_proj.weight",
+      "missing ownership: expert.expert.layers.30.mlp.up_proj.weight",
+      "missing ownership: expert.expert.layers.30.mlp.down_proj.weight",
+      "missing ownership: expert.expert.layers.30.input_layernorm.weight",
+      "missing ownership: expert.expert.layers.30.post_attention_layernorm.weight",
+      "missing ownership: expert.expert.layers.31.self_attn.q_proj.weight",
+      "missing ownership: expert.expert.layers.31.self_attn.k_proj.weight",
+      "missing ownership: expert.expert.layers.31.self_attn.v_proj.weight",
+      "missing ownership: expert.expert.layers.31.self_attn.o_proj.weight",
+      "missing ownership: expert.expert.layers.31.self_attn.q_norm.weight",
+      "missing ownership: expert.expert.layers.31.self_attn.k_norm.weight",
+      "missing ownership: expert.expert.layers.31.mlp.gate_proj.weight",
+      "missing ownership: expert.expert.layers.31.mlp.up_proj.weight",
+      "missing ownership: expert.expert.layers.31.mlp.down_proj.weight",
+      "missing ownership: expert.expert.layers.31.input_layernorm.weight",
+      "missing ownership: expert.expert.layers.31.post_attention_layernorm.weight",
+      "missing ownership: expert.expert.layers.32.self_attn.q_proj.weight",
+      "missing ownership: expert.expert.layers.32.self_attn.k_proj.weight",
+      "missing ownership: expert.expert.layers.32.self_attn.v_proj.weight",
+      "missing ownership: expert.expert.layers.32.self_attn.o_proj.weight",
+      "missing ownership: expert.expert.layers.32.self_attn.q_norm.weight",
+      "missing ownership: expert.expert.layers.32.self_attn.k_norm.weight",
+      "missing ownership: expert.expert.layers.32.mlp.gate_proj.weight",
+      "missing ownership: expert.expert.layers.32.mlp.up_proj.weight",
+      "missing ownership: expert.expert.layers.32.mlp.down_proj.weight",
+      "missing ownership: expert.expert.layers.32.input_layernorm.weight",
+      "missing ownership: expert.expert.layers.32.post_attention_layernorm.weight",
+      "missing ownership: expert.expert.layers.33.self_attn.q_proj.weight",
+      "missing ownership: expert.expert.layers.33.self_attn.k_proj.weight",
+      "missing ownership: expert.expert.layers.33.self_attn.v_proj.weight",
+      "missing ownership: expert.expert.layers.33.self_attn.o_proj.weight",
+      "missing ownership: expert.expert.layers.33.self_attn.q_norm.weight",
+      "missing ownership: expert.expert.layers.33.self_attn.k_norm.weight",
+      "missing ownership: expert.expert.layers.33.mlp.gate_proj.weight",
+      "missing ownership: expert.expert.layers.33.mlp.up_proj.weight",
+      "missing ownership: expert.expert.layers.33.mlp.down_proj.weight",
+      "missing ownership: expert.expert.layers.33.input_layernorm.weight",
+      "missing ownership: expert.expert.layers.33.post_attention_layernorm.weight",
+      "missing ownership: expert.expert.layers.34.self_attn.q_proj.weight",
+      "missing ownership: expert.expert.layers.34.self_attn.k_proj.weight",
+      "missing ownership: expert.expert.layers.34.self_attn.v_proj.weight",
+      "missing ownership: expert.expert.layers.34.self_attn.o_proj.weight",
+      "missing ownership: expert.expert.layers.34.self_attn.q_norm.weight",
+      "missing ownership: expert.expert.layers.34.self_attn.k_norm.weight",
+      "missing ownership: expert.expert.layers.34.mlp.gate_proj.weight",
+      "missing ownership: expert.expert.layers.34.mlp.up_proj.weight",
+      "missing ownership: expert.expert.layers.34.mlp.down_proj.weight",
+      "missing ownership: expert.expert.layers.34.input_layernorm.weight",
+      "missing ownership: expert.expert.layers.34.post_attention_layernorm.weight",
+      "missing ownership: expert.expert.layers.35.self_attn.q_proj.weight",
+      "missing ownership: expert.expert.layers.35.self_attn.k_proj.weight",
+      "missing ownership: expert.expert.layers.35.self_attn.v_proj.weight",
+      "missing ownership: expert.expert.layers.35.self_attn.o_proj.weight",
+      "missing ownership: expert.expert.layers.35.self_attn.q_norm.weight",
+      "missing ownership: expert.expert.layers.35.self_attn.k_norm.weight",
+      "missing ownership: expert.expert.layers.35.mlp.gate_proj.weight",
+      "missing ownership: expert.expert.layers.35.mlp.up_proj.weight",
+      "missing ownership: expert.expert.layers.35.mlp.down_proj.weight",
+      "missing ownership: expert.expert.layers.35.input_layernorm.weight",
+      "missing ownership: expert.expert.layers.35.post_attention_layernorm.weight",
+      "missing ownership: expert.expert.layers.36.self_attn.q_proj.weight",
+      "missing ownership: expert.expert.layers.36.self_attn.k_proj.weight",
+      "missing ownership: expert.expert.layers.36.self_attn.v_proj.weight",
+      "missing ownership: expert.expert.layers.36.self_attn.o_proj.weight",
+      "missing ownership: expert.expert.layers.36.self_attn.q_norm.weight",
+      "missing ownership: expert.expert.layers.36.self_attn.k_norm.weight",
+      "missing ownership: expert.expert.layers.36.mlp.gate_proj.weight",
+      "missing ownership: expert.expert.layers.36.mlp.up_proj.weight",
+      "missing ownership: expert.expert.layers.36.mlp.down_proj.weight",
+      "missing ownership: expert.expert.layers.36.input_layernorm.weight",
+      "missing ownership: expert.expert.layers.36.post_attention_layernorm.weight",
+      "missing ownership: expert.expert.layers.37.self_attn.q_proj.weight",
+      "missing ownership: expert.expert.layers.37.self_attn.k_proj.weight",
+      "missing ownership: expert.expert.layers.37.self_attn.v_proj.weight",
+      "missing ownership: expert.expert.layers.37.self_attn.o_proj.weight",
+      "missing ownership: expert.expert.layers.37.self_attn.q_norm.weight",
+      "missing ownership: expert.expert.layers.37.self_attn.k_norm.weight",
+      "missing ownership: expert.expert.layers.37.mlp.gate_proj.weight",
+      "missing ownership: expert.expert.layers.37.mlp.up_proj.weight",
+      "missing ownership: expert.expert.layers.37.mlp.down_proj.weight",
+      "missing ownership: expert.expert.layers.37.input_layernorm.weight",
+      "missing ownership: expert.expert.layers.37.post_attention_layernorm.weight",
+      "missing ownership: expert.expert.layers.38.self_attn.q_proj.weight",
+      "missing ownership: expert.expert.layers.38.self_attn.k_proj.weight",
+      "missing ownership: expert.expert.layers.38.self_attn.v_proj.weight",
+      "missing ownership: expert.expert.layers.38.self_attn.o_proj.weight",
+      "missing ownership: expert.expert.layers.38.self_attn.q_norm.weight",
+      "missing ownership: expert.expert.layers.38.self_attn.k_norm.weight",
+      "missing ownership: expert.expert.layers.38.mlp.gate_proj.weight",
+      "missing ownership: expert.expert.layers.38.mlp.up_proj.weight",
+      "missing ownership: expert.expert.layers.38.mlp.down_proj.weight",
+      "missing ownership: expert.expert.layers.38.input_layernorm.weight",
+      "missing ownership: expert.expert.layers.38.post_attention_layernorm.weight",
+      "missing ownership: expert.expert.layers.39.self_attn.q_proj.weight",
+      "missing ownership: expert.expert.layers.39.self_attn.k_proj.weight",
+      "missing ownership: expert.expert.layers.39.self_attn.v_proj.weight",
+      "missing ownership: expert.expert.layers.39.self_attn.o_proj.weight",
+      "missing ownership: expert.expert.layers.39.self_attn.q_norm.weight",
+      "missing ownership: expert.expert.layers.39.self_attn.k_norm.weight",
+      "missing ownership: expert.expert.layers.39.mlp.gate_proj.weight",
+      "missing ownership: expert.expert.layers.39.mlp.up_proj.weight",
+      "missing ownership: expert.expert.layers.39.mlp.down_proj.weight",
+      "missing ownership: expert.expert.layers.39.input_layernorm.weight",
+      "missing ownership: expert.expert.layers.39.post_attention_layernorm.weight",
+      "missing ownership: expert.expert.layers.40.self_attn.q_proj.weight",
+      "missing ownership: expert.expert.layers.40.self_attn.k_proj.weight",
+      "missing ownership: expert.expert.layers.40.self_attn.v_proj.weight",
+      "missing ownership: expert.expert.layers.40.self_attn.o_proj.weight",
+      "missing ownership: expert.expert.layers.40.self_attn.q_norm.weight",
+      "missing ownership: expert.expert.layers.40.self_attn.k_norm.weight",
+      "missing ownership: expert.expert.layers.40.mlp.gate_proj.weight",
+      "missing ownership: expert.expert.layers.40.mlp.up_proj.weight",
+      "missing ownership: expert.expert.layers.40.mlp.down_proj.weight",
+      "missing ownership: expert.expert.layers.40.input_layernorm.weight",
+      "missing ownership: expert.expert.layers.40.post_attention_layernorm.weight",
+      "missing ownership: expert.expert.layers.41.self_attn.q_proj.weight",
+      "missing ownership: expert.expert.layers.41.self_attn.k_proj.weight",
+      "missing ownership: expert.expert.layers.41.self_attn.v_proj.weight",
+      "missing ownership: expert.expert.layers.41.self_attn.o_proj.weight",
+      "missing ownership: expert.expert.layers.41.self_attn.q_norm.weight",
+      "missing ownership: expert.expert.layers.41.self_attn.k_norm.weight",
+      "missing ownership: expert.expert.layers.41.mlp.gate_proj.weight",
+      "missing ownership: expert.expert.layers.41.mlp.up_proj.weight",
+      "missing ownership: expert.expert.layers.41.mlp.down_proj.weight",
+      "missing ownership: expert.expert.layers.41.input_layernorm.weight",
+      "missing ownership: expert.expert.layers.41.post_attention_layernorm.weight",
+      "missing ownership: expert.expert.layers.42.self_attn.q_proj.weight",
+      "missing ownership: expert.expert.layers.42.self_attn.k_proj.weight",
+      "missing ownership: expert.expert.layers.42.self_attn.v_proj.weight",
+      "missing ownership: expert.expert.layers.42.self_attn.o_proj.weight",
+      "missing ownership: expert.expert.layers.42.self_attn.q_norm.weight",
+      "missing ownership: expert.expert.layers.42.self_attn.k_norm.weight",
+      "missing ownership: expert.expert.layers.42.mlp.gate_proj.weight",
+      "missing ownership: expert.expert.layers.42.mlp.up_proj.weight",
+      "missing ownership: expert.expert.layers.42.mlp.down_proj.weight",
+      "missing ownership: expert.expert.layers.42.input_layernorm.weight",
+      "missing ownership: expert.expert.layers.42.post_attention_layernorm.weight",
+      "missing ownership: expert.expert.layers.43.self_attn.q_proj.weight",
+      "missing ownership: expert.expert.layers.43.self_attn.k_proj.weight",
+      "missing ownership: expert.expert.layers.43.self_attn.v_proj.weight",
+      "missing ownership: expert.expert.layers.43.self_attn.o_proj.weight",
+      "missing ownership: expert.expert.layers.43.self_attn.q_norm.weight",
+      "missing ownership: expert.expert.layers.43.self_attn.k_norm.weight",
+      "missing ownership: expert.expert.layers.43.mlp.gate_proj.weight",
+      "missing ownership: expert.expert.layers.43.mlp.up_proj.weight",
+      "missing ownership: expert.expert.layers.43.mlp.down_proj.weight",
+      "missing ownership: expert.expert.layers.43.input_layernorm.weight",
+      "missing ownership: expert.expert.layers.43.post_attention_layernorm.weight",
+      "missing ownership: expert.expert.layers.44.self_attn.q_proj.weight",
+      "missing ownership: expert.expert.layers.44.self_attn.k_proj.weight",
+      "missing ownership: expert.expert.layers.44.self_attn.v_proj.weight",
+      "missing ownership: expert.expert.layers.44.self_attn.o_proj.weight",
+      "missing ownership: expert.expert.layers.44.self_attn.q_norm.weight",
+      "missing ownership: expert.expert.layers.44.self_attn.k_norm.weight",
+      "missing ownership: expert.expert.layers.44.mlp.gate_proj.weight",
+      "missing ownership: expert.expert.layers.44.mlp.up_proj.weight",
+      "missing ownership: expert.expert.layers.44.mlp.down_proj.weight",
+      "missing ownership: expert.expert.layers.44.input_layernorm.weight",
+      "missing ownership: expert.expert.layers.44.post_attention_layernorm.weight",
+      "missing ownership: expert.expert.layers.45.self_attn.q_proj.weight",
+      "missing ownership: expert.expert.layers.45.self_attn.k_proj.weight",
+      "missing ownership: expert.expert.layers.45.self_attn.v_proj.weight",
+      "missing ownership: expert.expert.layers.45.self_attn.o_proj.weight",
+      "missing ownership: expert.expert.layers.45.self_attn.q_norm.weight",
+      "missing ownership: expert.expert.layers.45.self_attn.k_norm.weight",
+      "missing ownership: expert.expert.layers.45.mlp.gate_proj.weight",
+      "missing ownership: expert.expert.layers.45.mlp.up_proj.weight",
+      "missing ownership: expert.expert.layers.45.mlp.down_proj.weight",
+      "missing ownership: expert.expert.layers.45.input_layernorm.weight",
+      "missing ownership: expert.expert.layers.45.post_attention_layernorm.weight",
+      "missing ownership: expert.expert.layers.46.self_attn.q_proj.weight",
+      "missing ownership: expert.expert.layers.46.self_attn.k_proj.weight",
+      "missing ownership: expert.expert.layers.46.self_attn.v_proj.weight",
+      "missing ownership: expert.expert.layers.46.self_attn.o_proj.weight",
+      "missing ownership: expert.expert.layers.46.self_attn.q_norm.weight",
+      "missing ownership: expert.expert.layers.46.self_attn.k_norm.weight",
+      "missing ownership: expert.expert.layers.46.mlp.gate_proj.weight",
+      "missing ownership: expert.expert.layers.46.mlp.up_proj.weight",
+      "missing ownership: expert.expert.layers.46.mlp.down_proj.weight",
+      "missing ownership: expert.expert.layers.46.input_layernorm.weight",
+      "missing ownership: expert.expert.layers.46.post_attention_layernorm.weight",
+      "missing ownership: expert.expert.layers.47.self_attn.q_proj.weight",
+      "missing ownership: expert.expert.layers.47.self_attn.k_proj.weight",
+      "missing ownership: expert.expert.layers.47.self_attn.v_proj.weight",
+      "missing ownership: expert.expert.layers.47.self_attn.o_proj.weight",
+      "missing ownership: expert.expert.layers.47.self_attn.q_norm.weight",
+      "missing ownership: expert.expert.layers.47.self_attn.k_norm.weight",
+      "missing ownership: expert.expert.layers.47.mlp.gate_proj.weight",
+      "missing ownership: expert.expert.layers.47.mlp.up_proj.weight",
+      "missing ownership: expert.expert.layers.47.mlp.down_proj.weight",
+      "missing ownership: expert.expert.layers.47.input_layernorm.weight",
+      "missing ownership: expert.expert.layers.47.post_attention_layernorm.weight",
+      "missing ownership: expert.expert.layers.48.self_attn.q_proj.weight",
+      "missing ownership: expert.expert.layers.48.self_attn.k_proj.weight",
+      "missing ownership: expert.expert.layers.48.self_attn.v_proj.weight",
+      "missing ownership: expert.expert.layers.48.self_attn.o_proj.weight",
+      "missing ownership: expert.expert.layers.48.self_attn.q_norm.weight",
+      "missing ownership: expert.expert.layers.48.self_attn.k_norm.weight",
+      "missing ownership: expert.expert.layers.48.mlp.gate_proj.weight",
+      "missing ownership: expert.expert.layers.48.mlp.up_proj.weight",
+      "missing ownership: expert.expert.layers.48.mlp.down_proj.weight",
+      "missing ownership: expert.expert.layers.48.input_layernorm.weight",
+      "missing ownership: expert.expert.layers.48.post_attention_layernorm.weight",
+      "missing ownership: expert.expert.layers.49.self_attn.q_proj.weight",
+      "missing ownership: expert.expert.layers.49.self_attn.k_proj.weight",
+      "missing ownership: expert.expert.layers.49.self_attn.v_proj.weight",
+      "missing ownership: expert.expert.layers.49.self_attn.o_proj.weight",
+      "missing ownership: expert.expert.layers.49.self_attn.q_norm.weight",
+      "missing ownership: expert.expert.layers.49.self_attn.k_norm.weight",
+      "missing ownership: expert.expert.layers.49.mlp.gate_proj.weight",
+      "missing ownership: expert.expert.layers.49.mlp.up_proj.weight",
+      "missing ownership: expert.expert.layers.49.mlp.down_proj.weight",
+      "missing ownership: expert.expert.layers.49.input_layernorm.weight",
+      "missing ownership: expert.expert.layers.49.post_attention_layernorm.weight",
+      "missing ownership: expert.expert.layers.50.self_attn.q_proj.weight",
+      "missing ownership: expert.expert.layers.50.self_attn.k_proj.weight",
+      "missing ownership: expert.expert.layers.50.self_attn.v_proj.weight",
+      "missing ownership: expert.expert.layers.50.self_attn.o_proj.weight",
+      "missing ownership: expert.expert.layers.50.self_attn.q_norm.weight",
+      "missing ownership: expert.expert.layers.50.self_attn.k_norm.weight",
+      "missing ownership: expert.expert.layers.50.mlp.gate_proj.weight",
+      "missing ownership: expert.expert.layers.50.mlp.up_proj.weight",
+      "missing ownership: expert.expert.layers.50.mlp.down_proj.weight",
+      "missing ownership: expert.expert.layers.50.input_layernorm.weight",
+      "missing ownership: expert.expert.layers.50.post_attention_layernorm.weight",
+      "missing ownership: expert.expert.layers.51.self_attn.q_proj.weight",
+      "missing ownership: expert.expert.layers.51.self_attn.k_proj.weight",
+      "missing ownership: expert.expert.layers.51.self_attn.v_proj.weight",
+      "missing ownership: expert.expert.layers.51.self_attn.o_proj.weight",
+      "missing ownership: expert.expert.layers.51.self_attn.q_norm.weight",
+      "missing ownership: expert.expert.layers.51.self_attn.k_norm.weight",
+      "missing ownership: expert.expert.layers.51.mlp.gate_proj.weight",
+      "missing ownership: expert.expert.layers.51.mlp.up_proj.weight",
+      "missing ownership: expert.expert.layers.51.mlp.down_proj.weight",
+      "missing ownership: expert.expert.layers.51.input_layernorm.weight",
+      "missing ownership: expert.expert.layers.51.post_attention_layernorm.weight",
+      "missing ownership: expert.expert.layers.52.self_attn.q_proj.weight",
+      "missing ownership: expert.expert.layers.52.self_attn.k_proj.weight",
+      "missing ownership: expert.expert.layers.52.self_attn.v_proj.weight",
+      "missing ownership: expert.expert.layers.52.self_attn.o_proj.weight",
+      "missing ownership: expert.expert.layers.52.self_attn.q_norm.weight",
+      "missing ownership: expert.expert.layers.52.self_attn.k_norm.weight",
+      "missing ownership: expert.expert.layers.52.mlp.gate_proj.weight",
+      "missing ownership: expert.expert.layers.52.mlp.up_proj.weight",
+      "missing ownership: expert.expert.layers.52.mlp.down_proj.weight",
+      "missing ownership: expert.expert.layers.52.input_layernorm.weight",
+      "missing ownership: expert.expert.layers.52.post_attention_layernorm.weight",
+      "missing ownership: expert.expert.layers.53.self_attn.q_proj.weight",
+      "missing ownership: expert.expert.layers.53.self_attn.k_proj.weight",
+      "missing ownership: expert.expert.layers.53.self_attn.v_proj.weight",
+      "missing ownership: expert.expert.layers.53.self_attn.o_proj.weight",
+      "missing ownership: expert.expert.layers.53.self_attn.q_norm.weight",
+      "missing ownership: expert.expert.layers.53.self_attn.k_norm.weight",
+      "missing ownership: expert.expert.layers.53.mlp.gate_proj.weight",
+      "missing ownership: expert.expert.layers.53.mlp.up_proj.weight",
+      "missing ownership: expert.expert.layers.53.mlp.down_proj.weight",
+      "missing ownership: expert.expert.layers.53.input_layernorm.weight",
+      "missing ownership: expert.expert.layers.53.post_attention_layernorm.weight",
+      "missing ownership: expert.expert.layers.54.self_attn.q_proj.weight",
+      "missing ownership: expert.expert.layers.54.self_attn.k_proj.weight",
+      "missing ownership: expert.expert.layers.54.self_attn.v_proj.weight",
+      "missing ownership: expert.expert.layers.54.self_attn.o_proj.weight",
+      "missing ownership: expert.expert.layers.54.self_attn.q_norm.weight",
+      "missing ownership: expert.expert.layers.54.self_attn.k_norm.weight",
+      "missing ownership: expert.expert.layers.54.mlp.gate_proj.weight",
+      "missing ownership: expert.expert.layers.54.mlp.up_proj.weight",
+      "missing ownership: expert.expert.layers.54.mlp.down_proj.weight",
+      "missing ownership: expert.expert.layers.54.input_layernorm.weight",
+      "missing ownership: expert.expert.layers.54.post_attention_layernorm.weight",
+      "missing ownership: expert.expert.layers.55.self_attn.q_proj.weight",
+      "missing ownership: expert.expert.layers.55.self_attn.k_proj.weight",
+      "missing ownership: expert.expert.layers.55.self_attn.v_proj.weight",
+      "missing ownership: expert.expert.layers.55.self_attn.o_proj.weight",
+      "missing ownership: expert.expert.layers.55.self_attn.q_norm.weight",
+      "missing ownership: expert.expert.layers.55.self_attn.k_norm.weight",
+      "missing ownership: expert.expert.layers.55.mlp.gate_proj.weight",
+      "missing ownership: expert.expert.layers.55.mlp.up_proj.weight",
+      "missing ownership: expert.expert.layers.55.mlp.down_proj.weight",
+      "missing ownership: expert.expert.layers.55.input_layernorm.weight",
+      "missing ownership: expert.expert.layers.55.post_attention_layernorm.weight",
+      "missing ownership: expert.expert.layers.56.self_attn.q_proj.weight",
+      "missing ownership: expert.expert.layers.56.self_attn.k_proj.weight",
+      "missing ownership: expert.expert.layers.56.self_attn.v_proj.weight",
+      "missing ownership: expert.expert.layers.56.self_attn.o_proj.weight",
+      "missing ownership: expert.expert.layers.56.self_attn.q_norm.weight",
+      "missing ownership: expert.expert.layers.56.self_attn.k_norm.weight",
+      "missing ownership: expert.expert.layers.56.mlp.gate_proj.weight",
+      "missing ownership: expert.expert.layers.56.mlp.up_proj.weight",
+      "missing ownership: expert.expert.layers.56.mlp.down_proj.weight",
+      "missing ownership: expert.expert.layers.56.input_layernorm.weight",
+      "missing ownership: expert.expert.layers.56.post_attention_layernorm.weight",
+      "missing ownership: expert.expert.layers.57.self_attn.q_proj.weight",
+      "missing ownership: expert.expert.layers.57.self_attn.k_proj.weight",
+      "missing ownership: expert.expert.layers.57.self_attn.v_proj.weight",
+      "missing ownership: expert.expert.layers.57.self_attn.o_proj.weight",
+      "missing ownership: expert.expert.layers.57.self_attn.q_norm.weight",
+      "missing ownership: expert.expert.layers.57.self_attn.k_norm.weight",
+      "missing ownership: expert.expert.layers.57.mlp.gate_proj.weight",
+      "missing ownership: expert.expert.layers.57.mlp.up_proj.weight",
+      "missing ownership: expert.expert.layers.57.mlp.down_proj.weight",
+      "missing ownership: expert.expert.layers.57.input_layernorm.weight",
+      "missing ownership: expert.expert.layers.57.post_attention_layernorm.weight",
+      "missing ownership: expert.expert.layers.58.self_attn.q_proj.weight",
+      "missing ownership: expert.expert.layers.58.self_attn.k_proj.weight",
+      "missing ownership: expert.expert.layers.58.self_attn.v_proj.weight",
+      "missing ownership: expert.expert.layers.58.self_attn.o_proj.weight",
+      "missing ownership: expert.expert.layers.58.self_attn.q_norm.weight",
+      "missing ownership: expert.expert.layers.58.self_attn.k_norm.weight",
+      "missing ownership: expert.expert.layers.58.mlp.gate_proj.weight",
+      "missing ownership: expert.expert.layers.58.mlp.up_proj.weight",
+      "missing ownership: expert.expert.layers.58.mlp.down_proj.weight",
+      "missing ownership: expert.expert.layers.58.input_layernorm.weight",
+      "missing ownership: expert.expert.layers.58.post_attention_layernorm.weight",
+      "missing ownership: expert.expert.layers.59.self_attn.q_proj.weight",
+      "missing ownership: expert.expert.layers.59.self_attn.k_proj.weight",
+      "missing ownership: expert.expert.layers.59.self_attn.v_proj.weight",
+      "missing ownership: expert.expert.layers.59.self_attn.o_proj.weight",
+      "missing ownership: expert.expert.layers.59.self_attn.q_norm.weight",
+      "missing ownership: expert.expert.layers.59.self_attn.k_norm.weight",
+      "missing ownership: expert.expert.layers.59.mlp.gate_proj.weight",
+      "missing ownership: expert.expert.layers.59.mlp.up_proj.weight",
+      "missing ownership: expert.expert.layers.59.mlp.down_proj.weight",
+      "missing ownership: expert.expert.layers.59.input_layernorm.weight",
+      "missing ownership: expert.expert.layers.59.post_attention_layernorm.weight",
+      "missing ownership: expert.expert.layers.60.self_attn.q_proj.weight",
+      "missing ownership: expert.expert.layers.60.self_attn.k_proj.weight",
+      "missing ownership: expert.expert.layers.60.self_attn.v_proj.weight",
+      "missing ownership: expert.expert.layers.60.self_attn.o_proj.weight",
+      "missing ownership: expert.expert.layers.60.self_attn.q_norm.weight",
+      "missing ownership: expert.expert.layers.60.self_attn.k_norm.weight",
+      "missing ownership: expert.expert.layers.60.mlp.gate_proj.weight",
+      "missing ownership: expert.expert.layers.60.mlp.up_proj.weight",
+      "missing ownership: expert.expert.layers.60.mlp.down_proj.weight",
+      "missing ownership: expert.expert.layers.60.input_layernorm.weight",
+      "missing ownership: expert.expert.layers.60.post_attention_layernorm.weight",
+      "missing ownership: expert.expert.layers.61.self_attn.q_proj.weight",
+      "missing ownership: expert.expert.layers.61.self_attn.k_proj.weight",
+      "missing ownership: expert.expert.layers.61.self_attn.v_proj.weight",
+      "missing ownership: expert.expert.layers.61.self_attn.o_proj.weight",
+      "missing ownership: expert.expert.layers.61.self_attn.q_norm.weight",
+      "missing ownership: expert.expert.layers.61.self_attn.k_norm.weight",
+      "missing ownership: expert.expert.layers.61.mlp.gate_proj.weight",
+      "missing ownership: expert.expert.layers.61.mlp.up_proj.weight",
+      "missing ownership: expert.expert.layers.61.mlp.down_proj.weight",
+      "missing ownership: expert.expert.layers.61.input_layernorm.weight",
+      "missing ownership: expert.expert.layers.61.post_attention_layernorm.weight",
+      "missing ownership: expert.expert.layers.62.self_attn.q_proj.weight",
+      "missing ownership: expert.expert.layers.62.self_attn.k_proj.weight",
+      "missing ownership: expert.expert.layers.62.self_attn.v_proj.weight",
+      "missing ownership: expert.expert.layers.62.self_attn.o_proj.weight",
+      "missing ownership: expert.expert.layers.62.self_attn.q_norm.weight",
+      "missing ownership: expert.expert.layers.62.self_attn.k_norm.weight",
+      "missing ownership: expert.expert.layers.62.mlp.gate_proj.weight",
+      "missing ownership: expert.expert.layers.62.mlp.up_proj.weight",
+      "missing ownership: expert.expert.layers.62.mlp.down_proj.weight",
+      "missing ownership: expert.expert.layers.62.input_layernorm.weight",
+      "missing ownership: expert.expert.layers.62.post_attention_layernorm.weight",
+      "missing ownership: expert.expert.layers.63.self_attn.q_proj.weight",
+      "missing ownership: expert.expert.layers.63.self_attn.k_proj.weight",
+      "missing ownership: expert.expert.layers.63.self_attn.v_proj.weight",
+      "missing ownership: expert.expert.layers.63.self_attn.o_proj.weight",
+      "missing ownership: expert.expert.layers.63.self_attn.q_norm.weight",
+      "missing ownership: expert.expert.layers.63.self_attn.k_norm.weight",
+      "missing ownership: expert.expert.layers.63.mlp.gate_proj.weight",
+      "missing ownership: expert.expert.layers.63.mlp.up_proj.weight",
+      "missing ownership: expert.expert.layers.63.mlp.down_proj.weight",
+      "missing ownership: expert.expert.layers.63.input_layernorm.weight",
+      "missing ownership: expert.expert.layers.63.post_attention_layernorm.weight",
+      "missing ownership: expert.expert.norm.weight",
+      "missing ownership: expert.action_space.accel_mean",
+      "missing ownership: expert.action_space.accel_std",
+      "missing ownership: expert.action_space.curvature_mean",
+      "missing ownership: expert.action_space.curvature_std",
+      "missing ownership: expert.action_in_proj.sinus.0.freqs",
+      "missing ownership: expert.action_in_proj.sinus.1.freqs",
+      "missing ownership: expert.action_in_proj.timestep_fourier_encoder.freqs",
+      "missing ownership: expert.action_in_proj.encoder.trunk.0.weight",
+      "missing ownership: expert.action_in_proj.encoder.trunk.0.bias",
+      "missing ownership: expert.action_in_proj.encoder.trunk.2.weight",
+      "missing ownership: expert.action_in_proj.encoder.trunk.3.weight",
+      "missing ownership: expert.action_in_proj.encoder.trunk.3.bias",
+      "missing ownership: expert.action_in_proj.encoder.trunk.5.weight",
+      "missing ownership: expert.action_in_proj.encoder.trunk.6.weight",
+      "missing ownership: expert.action_in_proj.encoder.trunk.6.bias",
+      "missing ownership: expert.action_in_proj.norm.weight",
+      "missing ownership: expert.action_in_proj.norm.bias",
+      "missing ownership: expert.action_out_proj.weight",
+      "missing ownership: expert.action_out_proj.bias"
+    ],
+    "status": "failed"
+  },
+  "AnimaPipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "empty_structure",
+    "locations": [
+      "AnimaPipeline"
+    ],
+    "message": "resource expected weight-bearing structure, but constructor built none",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "AuKPipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "construction",
+    "locations": [
+      "vllm_omni/diffusion/models/auk/pipeline_auk.py:657/_read_config"
+    ],
+    "message": "ValueError: AuK checkpoint is missing config.json: <resource>/config.json",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "BagelPipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "construction",
+    "locations": [
+      "vllm_omni/platforms/interface.py:238/get_diffusion_attn_backend_cls"
+    ],
+    "message": "NotImplementedError: ",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "BooguImagePipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "missing_rule",
+    "locations": [
+      "vllm_omni/diffusion/models/boogu_image/pipeline_boogu_image.py:337/_load_mllm"
+    ],
+    "message": "missing checked-in rule table for transformers.Qwen3VLForConditionalGeneration",
+    "missing_rules": [
+      "transformers.Qwen3VLForConditionalGeneration"
+    ],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "BooguImageTurboPipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "missing_rule",
+    "locations": [
+      "vllm_omni/diffusion/models/boogu_image/pipeline_boogu_image.py:337/_load_mllm"
+    ],
+    "message": "missing checked-in rule table for transformers.Qwen3VLForConditionalGeneration",
+    "missing_rules": [
+      "transformers.Qwen3VLForConditionalGeneration"
+    ],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "CausVidWanPipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "construction",
+    "locations": [
+      "vllm_omni/platforms/interface.py:238/get_diffusion_attn_backend_cls"
+    ],
+    "message": "NotImplementedError: ",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "Cosmos3MultiviewPipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": null,
+    "failure": "missing_resource",
+    "locations": [
+      "Cosmos3MultiviewPipeline"
+    ],
+    "message": "no checkpoint-free resource config",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "not_attempted"
+  },
+  "Cosmos3NanoSimAutoPipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": null,
+    "failure": "missing_resource",
+    "locations": [
+      "Cosmos3NanoSimAutoPipeline"
+    ],
+    "message": "no checkpoint-free resource config",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "not_attempted"
+  },
+  "Cosmos3NanoSimBimanualPipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": null,
+    "failure": "missing_resource",
+    "locations": [
+      "Cosmos3NanoSimBimanualPipeline"
+    ],
+    "message": "no checkpoint-free resource config",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "not_attempted"
+  },
+  "Cosmos3NanoSimTransferPipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": null,
+    "failure": "missing_resource",
+    "locations": [
+      "Cosmos3NanoSimTransferPipeline"
+    ],
+    "message": "no checkpoint-free resource config",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "not_attempted"
+  },
+  "Cosmos3OmniDiffusersPipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "read_trap",
+    "locations": [
+      "vllm_omni/diffusion/models/cosmos3/pipeline_cosmos3.py:1394/__init__"
+    ],
+    "message": "checkpoint read rejected: DistributedAutoencoderKLWan.from_pretrained",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "Cosmos3OmniPipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "read_trap",
+    "locations": [
+      "vllm_omni/diffusion/models/cosmos3/pipeline_cosmos3.py:1394/__init__"
+    ],
+    "message": "checkpoint read rejected: DistributedAutoencoderKLWan.from_pretrained",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "DepthAnything3Pipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "construction",
+    "locations": [
+      "vllm_omni/diffusion/models/depth_anything_3/pipeline_depth_anything_3.py:383/__init__"
+    ],
+    "message": "ValueError: '<resource>' is not a Depth Anything 3 any-view checkpoint",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "DiffusersAdapterPipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "construction",
+    "locations": [
+      "vllm_omni/diffusion/models/diffusers_adapter/pipeline_diffusers_adapter.py:321/_raise_unsupported_features"
+    ],
+    "message": "NotImplementedError: Eager execution is not supported with the diffusers backend. Use a native pipeline for continuous batching mode.",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "DreamZeroPipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "construction",
+    "locations": [
+      "vllm_omni/diffusion/models/dreamzero/pipeline_dreamzero.py:390/__init__"
+    ],
+    "message": "ValueError: DreamZeroPipeline requires ARDiffusionModelRunner. Set diffusion_model_runner_cls: vllm_omni.experimental.ar_diffusion.runner.ARDiffusionModelRunner in the deploy config (resolved runner: DiffusionModelRunner).",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "ErnieImagePipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "read_trap",
+    "locations": [
+      "vllm_omni/diffusion/models/ernie_image/pipeline_ernie_image.py:106/__init__"
+    ],
+    "message": "checkpoint read rejected: AutoModel.from_pretrained",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "Flux2KleinPipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "missing_rule",
+    "locations": [
+      "vllm_omni/diffusion/models/flux2_klein/pipeline_flux2_klein.py:244/__init__"
+    ],
+    "message": "missing checked-in rule table for transformers.Qwen3ForCausalLM",
+    "missing_rules": [
+      "transformers.Qwen3ForCausalLM"
+    ],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "Flux2Pipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": null,
+    "failure": "missing_resource",
+    "locations": [
+      "Flux2Pipeline"
+    ],
+    "message": "no checkpoint-free resource config",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "not_attempted"
+  },
+  "Flux3Pipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": null,
+    "failure": "missing_resource",
+    "locations": [
+      "Flux3Pipeline"
+    ],
+    "message": "no checkpoint-free resource config",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "not_attempted"
+  },
+  "FluxDMD2Pipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": null,
+    "failure": "missing_resource",
+    "locations": [
+      "FluxDMD2Pipeline"
+    ],
+    "message": "no checkpoint-free resource config",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "not_attempted"
+  },
+  "FluxKontextPipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": null,
+    "failure": "missing_resource",
+    "locations": [
+      "FluxKontextPipeline"
+    ],
+    "message": "no checkpoint-free resource config",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "not_attempted"
+  },
+  "FluxPipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": null,
+    "failure": "missing_resource",
+    "locations": [
+      "FluxPipeline"
+    ],
+    "message": "no checkpoint-free resource config",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "not_attempted"
+  },
+  "GlmImagePipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "read_trap",
+    "locations": [
+      "vllm_omni/diffusion/models/glm_image/pipeline_glm_image.py:286/__init__"
+    ],
+    "message": "checkpoint read rejected: PreTrainedModel.from_pretrained",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "Gr00tN1d7Pipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "read_trap",
+    "locations": [
+      "vllm_omni/diffusion/models/gr00t/policy.py:64/__init__"
+    ],
+    "message": "checkpoint read rejected: AutoModel.from_pretrained",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "HeliosPipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "read_trap",
+    "locations": [
+      "vllm_omni/diffusion/models/helios/pipeline_helios.py:365/__init__"
+    ],
+    "message": "checkpoint read rejected: PreTrainedModel.from_pretrained",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "HeliosPyramidPipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "read_trap",
+    "locations": [
+      "vllm_omni/diffusion/models/helios/pipeline_helios.py:365/__init__"
+    ],
+    "message": "checkpoint read rejected: PreTrainedModel.from_pretrained",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "HiDreamO1ImagePipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "construction",
+    "locations": [
+      "vllm_omni/platforms/interface.py:238/get_diffusion_attn_backend_cls"
+    ],
+    "message": "NotImplementedError: ",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "HunyuanImage3ForCausalMM": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "construction",
+    "locations": [
+      "vllm/transformers_utils/config.py:534/parse"
+    ],
+    "message": "OSError: <resource> does not appear to have a file named configuration_hunyuan.py. Checkout 'https://huggingface.co/<resource>/tree/main' for available files.",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "HunyuanVideo15ImageToVideoPipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "missing_rule",
+    "locations": [
+      "vllm_omni/diffusion/models/hunyuan_video/pipeline_hunyuan_video_1_5_i2v.py:153/__init__"
+    ],
+    "message": "missing checked-in rule table for transformers.Qwen2_5_VLTextModel",
+    "missing_rules": [
+      "transformers.Qwen2_5_VLTextModel"
+    ],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "HunyuanVideo15Pipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "missing_rule",
+    "locations": [
+      "vllm_omni/diffusion/models/hunyuan_video/pipeline_hunyuan_video_1_5.py:119/__init__"
+    ],
+    "message": "missing checked-in rule table for transformers.Qwen2_5_VLTextModel",
+    "missing_rules": [
+      "transformers.Qwen2_5_VLTextModel"
+    ],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "HyNomasModularPipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "construction",
+    "locations": [
+      "vllm_omni/diffusion/models/hy_nomas/pipeline_hy_nomas.py:151/validate_config"
+    ],
+    "message": "ValueError: Hy-Nomas requires process isolation; set distributed_executor_backend='mp' or 'ray'.",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "HyNomasPipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "construction",
+    "locations": [
+      "vllm_omni/diffusion/models/hy_nomas/pipeline_hy_nomas.py:151/validate_config"
+    ],
+    "message": "ValueError: Hy-Nomas requires process isolation; set distributed_executor_backend='mp' or 'ray'.",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "InternVLAA1Pipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "construction",
+    "locations": [
+      "vllm_omni/diffusion/registry.py:704/initialize_model"
+    ],
+    "message": "ValueError: Model class InternVLAA1Pipeline not found in diffusion model registry.",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "InvokerRenderPipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "construction",
+    "locations": [
+      "<stdlib>/pathlib.py:1013/open"
+    ],
+    "message": "FileNotFoundError: [Errno 2] No such file or directory: '<resource>/native-runtime.json'",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "Kandinsky6TI2VAPipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": null,
+    "failure": "missing_resource",
+    "locations": [
+      "Kandinsky6TI2VAPipeline"
+    ],
+    "message": "no checkpoint-free resource config",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "not_attempted"
+  },
+  "Krea2Pipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": null,
+    "failure": "missing_resource",
+    "locations": [
+      "Krea2Pipeline"
+    ],
+    "message": "no checkpoint-free resource config",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "not_attempted"
+  },
+  "KyutaiAuraPipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": null,
+    "failure": "missing_resource",
+    "locations": [
+      "KyutaiAuraPipeline"
+    ],
+    "message": "no checkpoint-free resource config",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "not_attempted"
+  },
+  "LTX2DistilledOneStagePipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "missing_rule",
+    "locations": [
+      "vllm_omni/diffusion/models/ltx2/ltx2_components.py:640/_load_component"
+    ],
+    "message": "missing checked-in rule table for transformers.Gemma3ForConditionalGeneration",
+    "missing_rules": [
+      "transformers.Gemma3ForConditionalGeneration"
+    ],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "LTX2DistilledPipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "missing_rule",
+    "locations": [
+      "vllm_omni/diffusion/models/ltx2/ltx2_components.py:640/_load_component"
+    ],
+    "message": "missing checked-in rule table for transformers.Gemma3ForConditionalGeneration",
+    "missing_rules": [
+      "transformers.Gemma3ForConditionalGeneration"
+    ],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "LTX2DistilledTwoStagePipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "missing_rule",
+    "locations": [
+      "vllm_omni/diffusion/models/ltx2/ltx2_components.py:640/_load_component"
+    ],
+    "message": "missing checked-in rule table for transformers.Gemma3ForConditionalGeneration",
+    "missing_rules": [
+      "transformers.Gemma3ForConditionalGeneration"
+    ],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "LTX2I2VDMD2Pipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "missing_rule",
+    "locations": [
+      "vllm_omni/diffusion/models/ltx2/ltx2_components.py:640/_load_component"
+    ],
+    "message": "missing checked-in rule table for transformers.Gemma3ForConditionalGeneration",
+    "missing_rules": [
+      "transformers.Gemma3ForConditionalGeneration"
+    ],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "LTX2Pipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "missing_rule",
+    "locations": [
+      "vllm_omni/diffusion/models/ltx2/ltx2_components.py:640/_load_component"
+    ],
+    "message": "missing checked-in rule table for transformers.Gemma3ForConditionalGeneration",
+    "missing_rules": [
+      "transformers.Gemma3ForConditionalGeneration"
+    ],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "LTX2T2VDMD2Pipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "missing_rule",
+    "locations": [
+      "vllm_omni/diffusion/models/ltx2/ltx2_components.py:640/_load_component"
+    ],
+    "message": "missing checked-in rule table for transformers.Gemma3ForConditionalGeneration",
+    "missing_rules": [
+      "transformers.Gemma3ForConditionalGeneration"
+    ],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "LTX2TextToAudioPipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "missing_rule",
+    "locations": [
+      "vllm_omni/diffusion/models/ltx2/ltx2_components.py:640/_load_component"
+    ],
+    "message": "missing checked-in rule table for transformers.Gemma3ForConditionalGeneration",
+    "missing_rules": [
+      "transformers.Gemma3ForConditionalGeneration"
+    ],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "LTX2TwoStagePipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "missing_rule",
+    "locations": [
+      "vllm_omni/diffusion/models/ltx2/ltx2_components.py:640/_load_component"
+    ],
+    "message": "missing checked-in rule table for transformers.Gemma3ForConditionalGeneration",
+    "missing_rules": [
+      "transformers.Gemma3ForConditionalGeneration"
+    ],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "LancePipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "construction",
+    "locations": [
+      "vllm_omni/platforms/interface.py:238/get_diffusion_attn_backend_cls"
+    ],
+    "message": "NotImplementedError: ",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "LingBotVideoPipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "read_trap",
+    "locations": [
+      "vllm_omni/diffusion/models/lingbot_video/pipeline_lingbot_video.py:441/__init__"
+    ],
+    "message": "checkpoint read rejected: ModelMixin.from_pretrained",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "LingBotWorldCausalDMDPipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "missing_rule",
+    "locations": [
+      "vllm_omni/diffusion/models/lingbot_world/pipeline.py:730/__init__"
+    ],
+    "message": "missing checked-in rule table for vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan.DistributedAutoencoderKLWan",
+    "missing_rules": [
+      "vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan.DistributedAutoencoderKLWan"
+    ],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "LongCatAudioDiT": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "empty_structure",
+    "locations": [
+      "LongCatAudioDiT"
+    ],
+    "message": "resource expected weight-bearing structure, but constructor built none",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "LongCatImageEditPipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "missing_rule",
+    "locations": [
+      "vllm_omni/diffusion/models/longcat_image/pipeline_longcat_image_edit.py:261/__init__"
+    ],
+    "message": "missing checked-in rule table for transformers.Qwen2_5_VLForConditionalGeneration",
+    "missing_rules": [
+      "transformers.Qwen2_5_VLForConditionalGeneration"
+    ],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "LongCatImagePipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "missing_rule",
+    "locations": [
+      "vllm_omni/diffusion/models/longcat_image/pipeline_longcat_image.py:232/__init__"
+    ],
+    "message": "missing checked-in rule table for transformers.Qwen2_5_VLForConditionalGeneration",
+    "missing_rules": [
+      "transformers.Qwen2_5_VLForConditionalGeneration"
+    ],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "LongCatVideoAvatarPipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "construction",
+    "locations": [
+      "vllm_omni/diffusion/models/longcat_video/pipeline_longcat_video_avatar.py:573/_load_components"
+    ],
+    "message": "ImportError: LongCat-Video-Avatar requires audio-separator. Install the optional extra with `pip install 'vllm-omni[longcat-video-avatar]'`.",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "MOSSImagePipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "missing_rule",
+    "locations": [
+      "vllm_omni/diffusion/models/mossimage/pipeline_mossimage.py:220/__init__"
+    ],
+    "message": "missing checked-in rule table for transformers.Qwen3_5Model",
+    "missing_rules": [
+      "transformers.Qwen3_5Model"
+    ],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "Magi2Pipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "construction",
+    "locations": [
+      "vllm_omni/diffusion/models/magi2/pipeline_magi2.py:364/_validate_native_topology"
+    ],
+    "message": "ValueError: MAGI-2 Preview is qualified for one worker with ordinary layerwise offload, or four/eight workers; got DP=1, CFG=1, TP=1, SP=1 (world_size=1). Set MAGI2_ALLOW_UNSUPPORTED_TOPOLOGY=1 only for controlled bring-up.",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "MammothModa2DiTPipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "construction",
+    "locations": [
+      "vllm_omni/diffusion/models/mammoth_moda2/pipeline_mammothmoda2_dit.py:67/_build_mammoth_config"
+    ],
+    "message": "ValueError: MammothModa2 diffusion stage requires the root checkpoint config",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "MingImageDiffusionPipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "construction",
+    "locations": [
+      "vllm_omni/diffusion/models/ming_image/pipeline.py:64/_validate_variant_config"
+    ],
+    "message": "ValueError: Ming-Image transformer/config.json must preserve the vendor _class_name='DiffusionTransformer', got None. vLLM-Omni loads those weights through MingImageTransformer2DModel.",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "MingImageLayeredDiffusionPipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "construction",
+    "locations": [
+      "vllm_omni/diffusion/models/ming_image/pipeline.py:64/_validate_variant_config"
+    ],
+    "message": "ValueError: Ming-Image transformer/config.json must preserve the vendor _class_name='DiffusionTransformer', got None. vLLM-Omni loads those weights through MingImageTransformer2DModel.",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "MingImagePipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "construction",
+    "locations": [
+      "vllm_omni/platforms/interface.py:238/get_diffusion_attn_backend_cls"
+    ],
+    "message": "NotImplementedError: ",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "MiniMaxH3DecoderPipeline": {
+    "components": [
+      [
+        "video_vae_decoder",
+        "vae"
+      ],
+      [
+        "audio_vae",
+        "vae"
+      ]
+    ],
+    "dtype_violations": [],
+    "error_type": null,
+    "failure": null,
+    "locations": [],
+    "message": null,
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "success"
+  },
+  "MiniMaxH3ImagePipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "construction",
+    "locations": [
+      "vllm_omni/platforms/interface.py:238/get_diffusion_attn_backend_cls"
+    ],
+    "message": "NotImplementedError: ",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "MiniMaxH3ModularPipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "construction",
+    "locations": [],
+    "message": "native H3 unified does not support: task_type (select fl2va)",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "MiniMaxH3Pipeline": {
+    "components": [
+      [
+        "transformer",
+        "dit"
+      ],
+      [
+        "text_encoder",
+        "text_encoder"
+      ],
+      [
+        "video_vae_encoder",
+        "vae"
+      ],
+      [
+        "video_vae_decoder",
+        "vae"
+      ],
+      [
+        "audio_vae",
+        "vae"
+      ]
+    ],
+    "dtype_violations": [],
+    "error_type": null,
+    "failure": null,
+    "locations": [],
+    "message": null,
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "success"
+  },
+  "Motubrain2Pipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "construction",
+    "locations": [
+      "vllm_omni/diffusion/models/motubrain2/pipeline_motubrain2.py:87/_load_policy"
+    ],
+    "message": "ImportError: Install the Motubrain 2.0 inference package to serve Motubrain2Pipeline.",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "NextStep11Pipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "construction",
+    "locations": [
+      "vllm_omni/diffusion/models/nextstep_1_1/modeling_flux_vae.py:448/from_pretrained"
+    ],
+    "message": "ValueError: Checkpoint file not found: <resource>/vae/checkpoint.pt",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "OmniGen2Pipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "missing_rule",
+    "locations": [
+      "vllm_omni/diffusion/models/omnigen2/pipeline_omnigen2.py:684/__init__"
+    ],
+    "message": "missing checked-in rule table for diffusers.AutoencoderKL",
+    "missing_rules": [
+      "diffusers.AutoencoderKL"
+    ],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "OmniVoice": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "construction",
+    "locations": [
+      "vllm_omni/platforms/interface.py:238/get_diffusion_attn_backend_cls"
+    ],
+    "message": "NotImplementedError: ",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "OmniVoicePipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "construction",
+    "locations": [
+      "vllm_omni/platforms/interface.py:238/get_diffusion_attn_backend_cls"
+    ],
+    "message": "NotImplementedError: ",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "OvisImagePipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": null,
+    "failure": "missing_resource",
+    "locations": [
+      "OvisImagePipeline"
+    ],
+    "message": "no checkpoint-free resource config",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "not_attempted"
+  },
+  "PAN2ModularPipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "missing_rule",
+    "locations": [
+      "vllm_omni/diffusion/models/pan2/pipeline_pan2.py:602/__init__"
+    ],
+    "message": "missing checked-in rule table for transformers.Qwen3_5TextModel",
+    "missing_rules": [
+      "transformers.Qwen3_5TextModel"
+    ],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "PhysisH3Pipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "construction",
+    "locations": [
+      "vllm_omni/diffusion/models/physis/h3/pipeline_physis_h3.py:71/__init__"
+    ],
+    "message": "ValueError: Physis H3 requires step_replicas=4 and a PP world size divisible by 4 (at least 4 GPUs)",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "PhysisLTXPipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "construction",
+    "locations": [
+      "vllm_omni/diffusion/models/physis/ltx/pipeline_physis_ltx.py:73/__init__"
+    ],
+    "message": "ValueError: Physis LTX requires step_replicas=4 and a PP world size divisible by 4 (at least 4 GPUs)",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "PhysisWanPipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "construction",
+    "locations": [
+      "vllm_omni/diffusion/models/physis/wan/pipeline_physis_wan.py:169/__init__"
+    ],
+    "message": "KeyError: 'physis_profile'",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "Pi05Pipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "construction",
+    "locations": [
+      "vllm_omni/diffusion/models/pi/pi05/pipeline_pi05.py:155/_load_tokenizer"
+    ],
+    "message": "OSError: We couldn't connect to 'https://huggingface.co' to load the files, and couldn't find them in the cached files.\nCheck your internet connection or see how to run the library in offline mode at 'https://huggingface.co/docs/transformers/installation#offline-mode'.",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "Pi0Pipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "construction",
+    "locations": [
+      "vllm_omni/diffusion/models/pi/pi0/pipeline_pi0.py:120/_load_tokenizer"
+    ],
+    "message": "OSError: We couldn't connect to 'https://huggingface.co' to load the files, and couldn't find them in the cached files.\nCheck your internet connection or see how to run the library in offline mode at 'https://huggingface.co/docs/transformers/installation#offline-mode'.",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "Praxis1Pipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": null,
+    "failure": "missing_resource",
+    "locations": [
+      "Praxis1Pipeline"
+    ],
+    "message": "no checkpoint-free resource config",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "not_attempted"
+  },
+  "QwenImage21Pipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "missing_rule",
+    "locations": [
+      "vllm_omni/diffusion/models/qwen_image_21/pipeline_qwen_image_21.py:441/__init__"
+    ],
+    "message": "missing checked-in rule table for transformers.Qwen3VLForConditionalGeneration",
+    "missing_rules": [
+      "transformers.Qwen3VLForConditionalGeneration"
+    ],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "QwenImageDMD2Pipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "missing_rule",
+    "locations": [
+      "vllm_omni/diffusion/models/qwen_image/pipeline_qwen_image.py:353/__init__"
+    ],
+    "message": "missing checked-in rule table for transformers.Qwen2_5_VLForConditionalGeneration",
+    "missing_rules": [
+      "transformers.Qwen2_5_VLForConditionalGeneration"
+    ],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "QwenImageEditPipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "missing_rule",
+    "locations": [
+      "vllm_omni/diffusion/models/qwen_image/pipeline_qwen_image_edit.py:270/__init__"
+    ],
+    "message": "missing checked-in rule table for transformers.Qwen2_5_VLForConditionalGeneration",
+    "missing_rules": [
+      "transformers.Qwen2_5_VLForConditionalGeneration"
+    ],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "QwenImageEditPlusPipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "missing_rule",
+    "locations": [
+      "vllm_omni/diffusion/models/qwen_image/pipeline_qwen_image_edit_plus.py:239/__init__"
+    ],
+    "message": "missing checked-in rule table for transformers.Qwen2_5_VLForConditionalGeneration",
+    "missing_rules": [
+      "transformers.Qwen2_5_VLForConditionalGeneration"
+    ],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "QwenImageLayeredPipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "missing_rule",
+    "locations": [
+      "vllm_omni/diffusion/models/qwen_image/pipeline_qwen_image_layered.py:243/__init__"
+    ],
+    "message": "missing checked-in rule table for transformers.Qwen2_5_VLForConditionalGeneration",
+    "missing_rules": [
+      "transformers.Qwen2_5_VLForConditionalGeneration"
+    ],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "QwenImagePipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "missing_rule",
+    "locations": [
+      "vllm_omni/diffusion/models/qwen_image/pipeline_qwen_image.py:353/__init__"
+    ],
+    "message": "missing checked-in rule table for transformers.Qwen2_5_VLForConditionalGeneration",
+    "missing_rules": [
+      "transformers.Qwen2_5_VLForConditionalGeneration"
+    ],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "RegenerateH3Pipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": null,
+    "failure": "missing_resource",
+    "locations": [
+      "RegenerateH3Pipeline"
+    ],
+    "message": "no checkpoint-free resource config",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "not_attempted"
+  },
+  "Sam3DBodyPipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": null,
+    "failure": "missing_resource",
+    "locations": [
+      "Sam3DBodyPipeline"
+    ],
+    "message": "no checkpoint-free resource config",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "not_attempted"
+  },
+  "Sam3Model": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": null,
+    "failure": "missing_resource",
+    "locations": [
+      "Sam3Model"
+    ],
+    "message": "no checkpoint-free resource config",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "not_attempted"
+  },
+  "Sam3VideoModel": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": null,
+    "failure": "missing_resource",
+    "locations": [
+      "Sam3VideoModel"
+    ],
+    "message": "no checkpoint-free resource config",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "not_attempted"
+  },
+  "SanaImageToVideoPipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "missing_rule",
+    "locations": [
+      "vllm_omni/diffusion/models/sana_video/pipeline_sana_video.py:423/_load_components"
+    ],
+    "message": "missing checked-in rule table for transformers.Gemma2Model",
+    "missing_rules": [
+      "transformers.Gemma2Model"
+    ],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "SanaVideoPipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "missing_rule",
+    "locations": [
+      "vllm_omni/diffusion/models/sana_video/pipeline_sana_video.py:423/_load_components"
+    ],
+    "message": "missing checked-in rule table for transformers.Gemma2Model",
+    "missing_rules": [
+      "transformers.Gemma2Model"
+    ],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "SanaWmPipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "construction",
+    "locations": [
+      "vllm_omni/diffusion/models/sana_wm/pipeline_sana_wm.py:173/validate_sana_wm_local_paths"
+    ],
+    "message": "FileNotFoundError: Missing SANA-WM checkpoint files: <resource>/transformer/diffusion_pytorch_model.safetensors, <resource>/vae/diffusion_pytorch_model.safetensors",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "SeedVR2Pipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "construction",
+    "locations": [
+      "vllm_omni/platforms/interface.py:238/get_diffusion_attn_backend_cls"
+    ],
+    "message": "NotImplementedError: ",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "SenseNovaU1Pipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "construction",
+    "locations": [
+      "vllm_omni/platforms/interface.py:238/get_diffusion_attn_backend_cls"
+    ],
+    "message": "NotImplementedError: ",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "StableAudio3Pipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": null,
+    "failure": "missing_resource",
+    "locations": [
+      "StableAudio3Pipeline"
+    ],
+    "message": "no checkpoint-free resource config",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "not_attempted"
+  },
+  "StableAudioPipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": null,
+    "failure": "missing_resource",
+    "locations": [
+      "StableAudioPipeline"
+    ],
+    "message": "no checkpoint-free resource config",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "not_attempted"
+  },
+  "StableDiffusion3Pipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": null,
+    "failure": "missing_resource",
+    "locations": [
+      "StableDiffusion3Pipeline"
+    ],
+    "message": "no checkpoint-free resource config",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "not_attempted"
+  },
+  "StableDiffusionXLPipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "missing_rule",
+    "locations": [
+      "vllm_omni/diffusion/models/sdxl/pipeline_sdxl.py:100/__init__"
+    ],
+    "message": "missing checked-in rule table for transformers.CLIPTextModel",
+    "missing_rules": [
+      "transformers.CLIPTextModel"
+    ],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "TaoMateH3Pipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "construction",
+    "locations": [],
+    "message": "native H3 unified does not support: task_type (select fl2va)",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "TaoMateR1Pipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "construction",
+    "locations": [],
+    "message": "native H3 unified does not support: task_type (select fl2va)",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "VideoDepthAnythingPipeline": {
+    "components": [
+      [
+        "model",
+        "dit"
+      ]
+    ],
+    "dtype_violations": [],
+    "error_type": null,
+    "failure": null,
+    "locations": [],
+    "message": null,
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "success"
+  },
+  "ViduS3Pipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": null,
+    "failure": "missing_resource",
+    "locations": [
+      "ViduS3Pipeline"
+    ],
+    "message": "no checkpoint-free resource config",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "not_attempted"
+  },
+  "WanDMDPipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "missing_rule",
+    "locations": [
+      "vllm_omni/diffusion/models/wan2_2/pipeline_wan2_2.py:611/__init__"
+    ],
+    "message": "missing checked-in rule table for vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan.DistributedAutoencoderKLWan",
+    "missing_rules": [
+      "vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan.DistributedAutoencoderKLWan"
+    ],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "WanI2VDMD2Pipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "missing_rule",
+    "locations": [
+      "vllm_omni/diffusion/models/wan2_2/pipeline_wan2_2_i2v.py:319/__init__"
+    ],
+    "message": "missing checked-in rule table for vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan.DistributedAutoencoderKLWan",
+    "missing_rules": [
+      "vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan.DistributedAutoencoderKLWan"
+    ],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "WanImageToVideoPipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "missing_rule",
+    "locations": [
+      "vllm_omni/diffusion/models/wan2_2/pipeline_wan2_2_i2v.py:319/__init__"
+    ],
+    "message": "missing checked-in rule table for vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan.DistributedAutoencoderKLWan",
+    "missing_rules": [
+      "vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan.DistributedAutoencoderKLWan"
+    ],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "WanPipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "missing_rule",
+    "locations": [
+      "vllm_omni/diffusion/models/wan2_2/pipeline_wan2_2.py:611/__init__"
+    ],
+    "message": "missing checked-in rule table for vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan.DistributedAutoencoderKLWan",
+    "missing_rules": [
+      "vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan.DistributedAutoencoderKLWan"
+    ],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "WanS2VPipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "read_trap",
+    "locations": [
+      "vllm_omni/diffusion/models/wan2_2/pipeline_wan2_2_s2v.py:507/_load_wan_t5_as_umt5"
+    ],
+    "message": "checkpoint read rejected: torch.load",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "WanT2VDMD2Pipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "missing_rule",
+    "locations": [
+      "vllm_omni/diffusion/models/wan2_2/pipeline_wan2_2.py:611/__init__"
+    ],
+    "message": "missing checked-in rule table for vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan.DistributedAutoencoderKLWan",
+    "missing_rules": [
+      "vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan.DistributedAutoencoderKLWan"
+    ],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "WanVACEPipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "missing_rule",
+    "locations": [
+      "vllm_omni/diffusion/models/wan2_2/pipeline_wan2_2.py:611/__init__"
+    ],
+    "message": "missing checked-in rule table for vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan.DistributedAutoencoderKLWan",
+    "missing_rules": [
+      "vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan.DistributedAutoencoderKLWan"
+    ],
+    "ownership_violations": [],
+    "status": "failed"
+  },
+  "ZImagePipeline": {
+    "components": [],
+    "dtype_violations": [],
+    "error_type": "ConstructionError",
+    "failure": "construction",
+    "locations": [
+      "vllm_omni/platforms/interface.py:238/get_diffusion_attn_backend_cls"
+    ],
+    "message": "NotImplementedError: ",
+    "missing_rules": [],
+    "ownership_violations": [],
+    "status": "failed"
+  }
+}
